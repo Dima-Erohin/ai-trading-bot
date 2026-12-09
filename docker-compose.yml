@@ -1,0 +1,42 @@
+services:
+  kronos-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: kronos-api
+    command: ["python", "api_server.py", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./reports:/app/reports
+      - ./weights:/app/weights:ro
+    environment:
+      - TZ=UTC
+      - HOST=0.0.0.0
+      - PORT=8000
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+    restart: unless-stopped
+
+  autonomous-trader:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: kronos-autonomous-trader
+    command: ["python", "scheduler.py", "--daemon", "--api-url", "http://kronos-api:8000"]
+    depends_on:
+      kronos-api:
+        condition: service_healthy
+    volumes:
+      - ./reports:/app/reports
+      - ./weights:/app/weights:ro
+    environment:
+      - TZ=UTC
+      - KRONOS_API_URL=http://kronos-api:8000
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+    restart: unless-stopped

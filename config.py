@@ -1,0 +1,130 @@
+import os
+from pathlib import Path
+
+# Базовые директории
+BASE_DIR = Path(__file__).resolve().parent
+
+
+def _load_dotenv(env_path: Path) -> None:
+    """Легкая загрузка переменных окружения из .env без внешних зависимостей."""
+    if not env_path.is_file():
+        return
+    try:
+        for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key:
+                os.environ.setdefault(key, val)
+    except Exception:
+        pass
+
+
+_load_dotenv(BASE_DIR / ".env")
+
+WEIGHTS_DIR = BASE_DIR / "weights"
+KRONOS_DIR = BASE_DIR / "Kronos"
+REPORTS_DIR = BASE_DIR / "reports"
+REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+
+# Источник рыночных котировок: "yfinance" или "mt5" (автоматически "mt5" при --broker mt5)
+DATA_SOURCE = os.getenv("DATA_SOURCE", "yfinance").strip().lower()
+
+# Пути к локальным весам моделей
+TOKENIZER_PATH = str(WEIGHTS_DIR / "Kronos-Tokenizer-base")
+SMALL_MODEL_PATH = str(WEIGHTS_DIR / "Kronos-small")
+BASE_MODEL_PATH = str(WEIGHTS_DIR / "Kronos-base")
+
+# 50 валютных пар Forex (Yahoo Finance тикеры: Majors, Minors, Crosses, Liquid Exotics)
+FOREX_PAIRS = [
+    # 7 Основных валютных пар (Majors)
+    "EURUSD=X", "GBPUSD=X", "USDJPY=X", "USDCHF=X", "AUDUSD=X", "USDCAD=X", "NZDUSD=X",
+    
+    # 21 Кросс-курсы (Crosses / Minors)
+    "EURGBP=X", "EURJPY=X", "GBPJPY=X", "AUDJPY=X", "EURAUD=X", "EURCAD=X", "EURNZD=X",
+    "EURCHF=X", "GBPCHF=X", "GBPAUD=X", "GBPCAD=X", "GBPNZD=X", "AUDCAD=X", "AUDCHF=X",
+    "AUDNZD=X", "CADJPY=X", "CHFJPY=X", "CADCHF=X", "NZDJPY=X", "NZDCAD=X", "NZDCHF=X",
+    
+    # 22 Ликвидные кросс и экзотические пары
+    "USDSEK=X", "USDNOK=X", "USDSGD=X", "USDZAR=X", "USDMXN=X", "USDTRY=X", "USDPLN=X",
+    "USDCNH=X", "USDHKD=X", "EURSEK=X", "EURNOK=X", "EURPLN=X", "EURTRY=X", "EURZAR=X",
+    "GBPSEK=X", "GBPNOK=X", "GBPZAR=X", "SGDJPY=X", "ZARJPY=X", "TRYJPY=X", "NOKJPY=X", "SEKJPY=X"
+]
+
+# Параметры таймфреймов: Intraday каскад 1h -> 15m (классический MTF шаг 4:1)
+MACRO_TIMEFRAME = "1h"
+MACRO_LOOKBACK = 496       # 496 свечей 1h (~20.7 дней истории)
+MACRO_PRED_LEN = 16        # 16 свечей прогноза (16 часов вперед — 1-1.5 торговые сессии)
+MAX_CONTEXT_WINDOW = MACRO_LOOKBACK + MACRO_PRED_LEN  # 512 (полное контекстное окно Kronos)
+
+MICRO_TIMEFRAME = "15m"
+MICRO_LOOKBACK = 400       # 400 свечей 15m (~4.2 торговых дня структуры)
+MICRO_PRED_LEN = 16        # 16 свечей прогноза 15m (следующие 4 часа для снайперского входа)
+
+# Количество пар для скрининга и отбора
+NUM_PAIRS_SCAN = 10        # Сканируем 10 валютных пар на 1h младшей моделью
+TOP_CANDIDATES_COUNT = 3   # Отбираем топ-3 пары для глубокого анализа старшей моделью
+
+# Торговые пороги для рынка Forex (Intraday 16h + 15m снайпер)
+MIN_EXPECTED_RETURN_PCT = 0.14   # Минимальный ожидаемый 16h ход (%) для определения тренда
+MIN_MACRO_RETURN_PCT = 0.18      # Минимальный 16h потенциал (%) для подтвержденного сигнала
+MIN_SCREENER_ATR_MOVE = 0.45     # Минимальный ход в единицах 16h-волатильности для приоритета в Screener
+MIN_CONFIDENCE_SCORE = 60.0      # Минимальный уровень уверенности модели (0 - 100) для LONG/SHORT
+MIN_RISK_REWARD_RATIO = 1.8      # Минимально допустимый Risk/Reward (1:1.8) для intraday LONG/SHORT
+MAX_RISK_REWARD_RATIO = 3.5      # Верхняя граница реалистичного R:R (1:3.5)
+
+# Автоматическое масштабирование Stop-Loss и Take-Profit под волатильность каждой пары
+MIN_SL_ATR_1H_MULT = 0.85        # Минимум 0.85 * ATR_1h (естественная 15m-структура, шире 5m шума)
+MAX_SL_ATR_1H_MULT = 1.35        # Максимум 1.35 * ATR_1h (сохраняет рабочий R:R 1:2..1:3.5 на 16h цели)
+MAX_TP_ADR_MULT = 0.70           # Intraday TP не превышает 70% среднего дневного хода (10-дн. ADR)
+ADR_LOOKBACK_DAYS = 10           # Глубина расчета среднего дневного диапазона (ADR) в днях
+
+# Параметры инференса Kronos и ансамбля сэмплов
+TEMPERATURE = 0.5
+TOP_P = 0.9
+SAMPLE_COUNT = 1
+SCREENER_SAMPLE_COUNT = 3
+ANALYZER_SAMPLE_COUNT = 5
+MIN_SAMPLE_CONSENSUS = 0.70      # Минимальная согласованность сэмплов по направлению (70%)
+MAX_IQR_ATR_RATIO = 1.50         # Максимальный разброс IQR прогноза относительно ATR
+MAX_MAE_ATR_RATIO = 0.85         # Максимальная ошибка MAE относительно ATR
+MIN_MACRO_R2 = 0.35              # Минимальный R^2 линейности макро-траектории
+
+# Фильтры рыночного режима и качества данных
+BLOCK_WEEKEND = True             # Блокировать торговлю в выходные (Пт 22:00 — Вс 22:00 UTC)
+BLOCK_ROLLOVER = True            # Блокировать торговлю в окно ролловера (21:00–23:00 UTC)
+DROP_INCOMPLETE_BAR = True       # Отбрасывать незакрытую текущую live-свечу перед прогнозом
+
+# Webhook для уведомлений (n8n / Telegram)
+WEBHOOK_URL = os.getenv("TRADING_BOT_WEBHOOK_URL", "")
+
+# ---------------------------------------------------------------------------
+# Параметры автономного 24/7 торгового контура (Paper / Demo / Live)
+# ---------------------------------------------------------------------------
+INITIAL_BALANCE = 10000.0        # Начальный виртуальный баланс для PaperBroker (USD)
+RISK_PER_TRADE_PCT = 1.0         # Фиксированный риск на сделку (% от баланса)
+MAX_OPEN_POSITIONS = 3           # Максимум одновременных позиций и лимиток
+MAX_PER_CURRENCY = 1             # Анти-корреляция: не более 1 сделки на одну валюту
+DAILY_MAX_LOSS_PCT = 2.0         # Дневной Kill-Switch (% просадки от начала дня)
+MAX_CONSECUTIVE_LOSSES = 3       # Kill-Switch по серии стопов подряд
+
+LIMIT_ORDER_TTL_HOURS = 4.0      # Срок жизни отложенной лимитки WAIT_PULLBACK (часы)
+LIMIT_CANCEL_PROGRESS_PCT = 0.50 # Отмена неисполненной лимитки, если цена прошла >50% к TP
+BREAKEVEN_TRIGGER_R = 1.0        # Перевод SL в безубыток при достижении +1.0 R
+MAX_HOLD_HOURS = 16.0            # Time-Exit: принудительное закрытие через 16 часов
+REVERSAL_CONSENSUS_THRESHOLD = 0.80  # Порог консенсуса Kronos-base для закрытия по развороту
+
+# Экономический календарь (блокировка валюты вокруг High-impact новостей)
+NEWS_BLOCK_BEFORE_HOURS = 3.0
+NEWS_BLOCK_AFTER_HOURS = 1.0
+
+# Расписание AI-контура (часы UTC, запуск в HH:00:15 UTC)
+AI_SCAN_HOURS_UTC = (0, 6, 7, 8, 10, 12, 14, 16)
+TRADE_TICK_INTERVAL_SEC = 60     # Интервал проверки открытых позиций и лимиток (сек)
+
+# MetaTrader 5 (Windows)
+MT5_TERMINAL_PATH = r"C:\Programs\MetaTrader5\terminal64.exe"
+MT5_MAGIC_NUMBER = 20261209

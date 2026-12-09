@@ -1,0 +1,18 @@
+# Core ML / Kronos
+numpy>=2.0.0
+pandas>=2.2.0
+torch>=2.2.0
+einops>=0.8.0
+huggingface-hub>=0.25.0
+safetensors>=0.4.0
+tqdm>=4.66.0
+
+# Market data, API & Notifications
+yfinance>=0.2.50
+fastapi>=0.115.0
+uvicorn>=0.32.0
+pydantic>=2.9.0
+requests>=2.32.0
+
+# Optional (Windows only, Python 3.11/3.12):
+# MetaTrader5>=5.0.45

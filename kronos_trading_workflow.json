@@ -1,0 +1,215 @@
+{
+  "name": "Kronos Forex AI Trading Bot - Hourly MTF (1h to 5m) Telegram Alerts",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 1
+            }
+          ]
+        }
+      },
+      "id": "2a2b3c4d-0001-4000-8000-000000000001",
+      "name": "Every 1 Hour",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        180,
+        300
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "2a2b3c4d-0002-4000-8000-000000000002",
+      "name": "Manual Run (Test)",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        180,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "http://172.17.0.1:8000/api/scan",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\n  \"num_pairs\": 50,\n  \"top_n\": 5\n}",
+        "options": {
+          "timeout": 900000
+        }
+      },
+      "id": "2a2b3c4d-0003-4000-8000-000000000003",
+      "name": "Kronos Forex API (1h -> 5m)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 5000,
+      "position": [
+        420,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Обработка каскадного ответа от Kronos Forex API\nconst resp = $input.first().json || {};\n\nconst telegramMessage = String(resp.telegram_message || \"Сигналы не сформированы\").slice(0, 4096);\nconst actionableCount = Number(resp.actionable_signals_count || 0);\nconst waitingCount = Number(resp.waiting_signals_count || 0);\nconst signals = Array.isArray(resp.signals) ? resp.signals : [];\n\n// Проверка наличия хотя бы одного активного сигнала LONG, SHORT или WAIT_PULLBACK\nconst hasSignals = signals.some(s => ['LONG', 'SHORT', 'WAIT_PULLBACK'].includes(s.action));\n\nreturn [{\n  json: {\n    market: resp.market || \"FOREX\",\n    timestamp: resp.timestamp || \"\",\n    elapsed_seconds: resp.elapsed_seconds ?? 0,\n    scanned_pairs_count: resp.scanned_pairs_count ?? 0,\n    actionable_signals_count: actionableCount,\n    waiting_signals_count: waitingCount,\n    has_signals: hasSignals,\n    telegram_message: telegramMessage,\n    signals: signals\n  },\n  pairedItem: { item: 0 }\n}];"
+      },
+      "id": "2a2b3c4d-0004-4000-8000-000000000004",
+      "name": "Process Forex Signals",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "has-actionable-signals-check",
+              "leftValue": "={{ $json.has_signals }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "2a2b3c4d-0005-4000-8000-000000000005",
+      "name": "Has Actionable Forex Signals?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        880,
+        380
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://api.telegram.org/bot' + ($env.TELEGRAM_BOT_TOKEN || 'YOUR_TELEGRAM_BOT_TOKEN') + '/sendMessage' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_CHAT_ID || 'YOUR_TELEGRAM_CHAT_ID', text: String($json.telegram_message || 'Сигналы не сформированы').slice(0, 4096), parse_mode: 'HTML', disable_web_page_preview: true }) }}",
+        "options": {}
+      },
+      "id": "2a2b3c4d-0006-4000-8000-000000000006",
+      "name": "Send Forex Signals to Telegram",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "position": [
+        1120,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://api.telegram.org/bot' + ($env.TELEGRAM_BOT_TOKEN || 'YOUR_TELEGRAM_BOT_TOKEN') + '/sendMessage' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ chat_id: $env.TELEGRAM_CHAT_ID || 'YOUR_TELEGRAM_CHAT_ID', text: String($json.telegram_message || ('ℹ️ <b>Kronos Forex:</b> Завершен часовой анализ ' + ($json.scanned_pairs_count ?? 0) + ' валютных пар. Активных точек входа не выявлено.')).slice(0, 4096), parse_mode: 'HTML', disable_web_page_preview: true }) }}",
+        "options": {}
+      },
+      "id": "2a2b3c4d-0007-4000-8000-000000000007",
+      "name": "Send Hourly Forex Flat Digest",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "position": [
+        1120,
+        480
+      ]
+    }
+  ],
+  "connections": {
+    "Every 1 Hour": {
+      "main": [
+        [
+          {
+            "node": "Kronos Forex API (1h -> 5m)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Manual Run (Test)": {
+      "main": [
+        [
+          {
+            "node": "Kronos Forex API (1h -> 5m)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Kronos Forex API (1h -> 5m)": {
+      "main": [
+        [
+          {
+            "node": "Process Forex Signals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Process Forex Signals": {
+      "main": [
+        [
+          {
+            "node": "Has Actionable Forex Signals?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Actionable Forex Signals?": {
+      "main": [
+        [
+          {
+            "node": "Send Forex Signals to Telegram",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Hourly Forex Flat Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

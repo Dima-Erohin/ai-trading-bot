@@ -1,0 +1,21 @@
+# Python / Virtual Environments
+.venv/
+.venv_*/
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Logs & runtime state
+*.log
+.env
+reports/*.json
+reports/*.db
+reports/*.db-wal
+reports/*.db-shm
+!reports/.gitkeep
+
+# Local model weights & exported historical datasets (too large for git)
+weights/
+data_history/
+*.tar.gz
+*.zip
