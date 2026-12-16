@@ -435,10 +435,23 @@ def run_gpu_backtest(
     max_scans: Optional[int] = None,
     use_amp: bool = True,
     mock_model: bool = False,
+    weights_dir: Optional[Path] = None,
+    disable_breakeven: bool = False,
 ) -> Dict[str, Any]:
     t_start = time.time()
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_file = out_dir / "checkpoint_trades.jsonl"
+
+    # Поддержка альтернативной папки весов (например weights_finetuned/)
+    if weights_dir is not None:
+        wdir = Path(weights_dir)
+        if (wdir / "Kronos-small").is_dir():
+            config.SMALL_MODEL_PATH = str(wdir / "Kronos-small")
+        if (wdir / "Kronos-base").is_dir():
+            config.BASE_MODEL_PATH = str(wdir / "Kronos-base")
+        if (wdir / "Kronos-Tokenizer-base").is_dir():
+            config.TOKENIZER_PATH = str(wdir / "Kronos-Tokenizer-base")
+        logger.info(f"Используются веса из {wdir} (small={config.SMALL_MODEL_PATH}, base={config.BASE_MODEL_PATH})")
 
     data_1h, data_15m, meta_by_sym = load_history_dataset(data_dir)
     if not data_1h:
@@ -582,6 +595,7 @@ def run_gpu_backtest(
                 decision_time_utc=t_utc,
                 spread_pips=sp_pips,
                 slippage_pips=slippage_pips,
+                breakeven_trigger_r=(9999.0 if disable_breakeven else config.BREAKEVEN_TRIGGER_R),
             )
             if trade is not None:
                 regime = classify_market_regime(slice_1h[sym], t_utc)
@@ -679,6 +693,8 @@ def main():
     parser.add_argument("--max-scans", type=int, default=None, help="Ограничить число сканов (для быстрого теста)")
     parser.add_argument("--no-amp", action="store_true", help="Отключить GPU bfloat16/float16 autocast")
     parser.add_argument("--mock-model", action="store_true", help="Самопроверка конвейера без загрузки весов Kronos")
+    parser.add_argument("--weights-dir", type=str, default=None, help="Папка с весами (например weights_finetuned)")
+    parser.add_argument("--no-breakeven", action="store_true", help="Отключить перенос SL в безубыток (+1R)")
     args = parser.parse_args()
 
     ts_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -697,6 +713,8 @@ def main():
         max_scans=args.max_scans,
         use_amp=not args.no_amp,
         mock_model=args.mock_model,
+        weights_dir=Path(args.weights_dir) if args.weights_dir else None,
+        disable_breakeven=args.no_breakeven,
     )
 
 

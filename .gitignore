@@ -16,6 +16,7 @@ reports/*.db-shm
 
 # Local model weights & exported historical datasets (too large for git)
 weights/
+weights_finetuned/
 data_history/
 *.tar.gz
 *.zip

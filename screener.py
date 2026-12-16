@@ -206,8 +206,11 @@ class Screener:
             logger.error("[Screener] Нет пар с требуемой глубиной 488 свечей.")
             return []
 
-        # Уменьшаем батч при multi-sample инференсе для стабильного потребления RAM на CPU
-        batch_size = 5 if config.SCREENER_SAMPLE_COUNT > 1 else 10
+        # На GPU используем крупный батч для максимальной утилизации VRAM, на CPU — компактный
+        if "cuda" in str(self.device):
+            batch_size = 32
+        else:
+            batch_size = 5 if config.SCREENER_SAMPLE_COUNT > 1 else 10
         all_ensembles: List[Dict[str, Any]] = []
 
         with torch.no_grad():
