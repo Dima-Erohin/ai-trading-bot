@@ -1,7 +1,9 @@
 import logging
+import math
 from typing import Any, Dict, List, Optional, Tuple
 
 import config
+from market_regime import KNOWN_INDICES, KNOWN_METALS, strip_broker_suffix
 
 try:
     from data_provider import DataProvider as _DataProvider
@@ -11,7 +13,7 @@ except ImportError:
 logger = logging.getLogger("RiskManager")
 
 # Ориентировочные курсы базовых валют к USD для аппроксимации стоимости пипса по кросс-парам,
-# когда в calculate_position_size передана только котировка самой пары без внешних курсов.
+# когда в calculate_position_size не переданы живые курсы или спецификации брокера (MT5).
 _APPROX_USD_RATES: Dict[str, float] = {
     "USD": 1.0,
     "EUR": 1.08,
@@ -33,7 +35,46 @@ _APPROX_USD_RATES: Dict[str, float] = {
     "TRY": 0.028,
 }
 
+# Стандартные размеры контрактов (единиц базового актива в 1.00 лоте)
+_METAL_CONTRACT_UNITS: Dict[str, float] = {
+    "XAU": 100.0,    # 100 троицких унций ($10 за пипс 0.1 на XAUUSD)
+    "XAG": 5000.0,   # 5000 унций ($50 за пипс 0.01 на XAGUSD)
+    "XPT": 100.0,
+    "XPD": 100.0,
+}
+
+# Базовая валюта котировки/региона для индексов и нефти (для анти-корреляции и оценки стоимости пункта)
+_INDEX_HOME_CURRENCY: Dict[str, str] = {
+    "US500": "USD", "SPX500": "USD", "SPX": "USD",
+    "USTEC": "USD", "NAS100": "USD", "NDX": "USD",
+    "US30": "USD", "DOW30": "USD", "DJI": "USD",
+    "US2000": "USD", "USOIL": "USD", "UKOIL": "USD",
+    "DE40": "EUR", "GER40": "EUR", "DAX": "EUR",
+    "EUSTX50": "EUR", "EU50": "EUR", "FRA40": "EUR", "ESP35": "EUR", "IT40": "EUR", "NETH25": "EUR",
+    "UK100": "GBP", "FTSE": "GBP",
+    "JPN225": "JPY",
+    "HK50": "HKD",
+    "AUS200": "AUD",
+    "CA60": "CAD",
+    "SWI20": "CHF",
+}
+
 _CLOSED_STATUSES = frozenset({"CLOSED", "CANCELLED", "CANCELED", "EXPIRED", "REJECTED"})
+
+
+def _is_pos_finite(val: Any) -> bool:
+    try:
+        f = float(val)
+        return math.isfinite(f) and f > 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+def _floor_lot(raw_lots: float, step: float = 0.01) -> float:
+    safe_step = step if (math.isfinite(step) and step > 0) else 0.01
+    steps = math.floor((raw_lots + 1e-12) / safe_step)
+    decimals = max(0, len(f"{safe_step:.8f}".rstrip("0").split(".")[-1]))
+    return round(max(0.0, steps * safe_step), decimals)
 
 
 class RiskManager:
@@ -82,26 +123,45 @@ class RiskManager:
             if max_per_currency is None
             else max_per_currency
         )
+        self.max_total_open_risk_pct: float = float(
+            getattr(config, "MAX_TOTAL_OPEN_RISK_PCT", self.daily_max_loss_pct)
+        )
+        self.min_sl_pips: float = float(getattr(config, "MIN_SL_PIPS", 3.0))
+        self.max_lot_risk_overshoot: float = float(getattr(config, "MAX_LOT_RISK_OVERSHOOT", 1.35))
 
     @staticmethod
     def extract_currencies(ticker: str) -> Tuple[str, str]:
         """
-        Извлекает базовую и котируемую валюты из тикера Forex.
-        Примеры: 'EURUSD=X' -> ('EUR', 'USD'), 'EUR/USD' -> ('EUR', 'USD'), 'USDJPY=X' -> ('USD', 'JPY').
+        Извлекает (base, quote) из тикера Forex, металла или индекса, устойчиво к брокерским суффиксам.
+        Примеры:
+        - 'EURUSD=X' / 'EURUSDm' / 'EURUSD.a' -> ('EUR', 'USD')
+        - 'XAUUSD.m' -> ('XAU', 'USD')
+        - 'US500.cash' -> ('US500', 'USD'), 'DE40' -> ('DE40', 'EUR')
         """
         if not ticker or not isinstance(ticker, str):
             raise ValueError(f"Некорректный тикер: {ticker!r}")
 
-        clean = ticker.strip().upper()
-        if clean.endswith("=X"):
-            clean = clean[:-2]
-        for sep in ("/", "-", "_", " "):
-            clean = clean.replace(sep, "")
-
+        clean = strip_broker_suffix(ticker)
+        if clean in _INDEX_HOME_CURRENCY:
+            return clean, _INDEX_HOME_CURRENCY[clean]
+        if clean in KNOWN_INDICES:
+            return clean, "USD"
         if len(clean) == 6 and clean.isalpha():
             return clean[:3], clean[3:]
 
-        raise ValueError(f"Не удалось извлечь пару валют из тикера: {ticker!r}")
+        raise ValueError(f"Не удалось извлечь пару/актив из тикера: {ticker!r}")
+
+    @staticmethod
+    def _extract_exposure_buckets(ticker: str) -> Tuple[str, ...]:
+        """Возвращает набор валют/факторов риска для анти-корреляции (для XAU* всегда добавляет USD)."""
+        base, quote = RiskManager.extract_currencies(ticker)
+        buckets = [base]
+        if quote != base:
+            buckets.append(quote)
+        # Кроссы золота/серебра (XAUEUR, XAUGBP) сильно коррелируют с USD
+        if base in KNOWN_METALS and "USD" not in buckets:
+            buckets.append("USD")
+        return tuple(buckets)
 
     @staticmethod
     def _extract_item_ticker(item: Dict[str, Any]) -> str:
@@ -134,30 +194,52 @@ class RiskManager:
         ticker: str,
         entry_price: float,
         usd_rates: Optional[Dict[str, float]] = None,
+        symbol_specs: Optional[Dict[str, Any]] = None,
     ) -> float:
         """
-        Оценивает стоимость 1 пипса в USD для 1.00 стандартного лота (100 000 ед. базовой валюты).
+        Оценивает стоимость 1 пипса в валюте счёта (по умолчанию USD) для 1.00 стандартного лота.
+        При наличии живых спецификаций брокера (MT5 trade_tick_value / trade_tick_size) использует их напрямую.
         """
         pip_size = self._get_pip_size(ticker)
 
-        # Котируемая валюта USD (EURUSD, GBPUSD, AUDUSD, NZDUSD): 100_000 * 0.0001 = $10/пипс
+        # 1. Приоритет — точная спецификация брокера (MT5 symbol_info: уже в валюте депозита!)
+        if symbol_specs:
+            tick_val = symbol_specs.get("tick_value")
+            tick_sz = symbol_specs.get("tick_size")
+            if _is_pos_finite(tick_val) and _is_pos_finite(tick_sz):
+                return float(tick_val) * (pip_size / float(tick_sz))
+
+        # Определяем размер контракта по классу актива (Forex 100k, XAU 100oz, XAG 5000oz, Индексы 1)
+        if base in _METAL_CONTRACT_UNITS:
+            contract_units = _METAL_CONTRACT_UNITS[base]
+        elif base in KNOWN_INDICES or base in _INDEX_HOME_CURRENCY:
+            contract_units = float((symbol_specs or {}).get("contract_size") or 1.0)
+        else:
+            contract_units = float((symbol_specs or {}).get("contract_size") or self.STANDARD_LOT_UNITS)
+
+        # 2. Котируемая валюта USD (EURUSD, XAUUSD, US500 и т.д.)
         if quote == "USD":
-            return self.STANDARD_LOT_UNITS * pip_size
+            return contract_units * pip_size
 
-        # Базовая валюта USD (USDJPY, USDCHF, USDCAD, ...): (pip_size / entry_price) * 100_000
+        # 3. Базовая валюта USD (USDJPY, USDCHF, USDCAD, ...)
         if base == "USD":
-            return (pip_size / entry_price) * self.STANDARD_LOT_UNITS
+            return (pip_size / entry_price) * contract_units
 
-        # Если переданы точные курсы валют к USD
+        # 4. Переданные живые курсы валют к USD
         if usd_rates:
-            if quote in usd_rates and usd_rates[quote] > 0:
-                return self.STANDARD_LOT_UNITS * pip_size * float(usd_rates[quote])
-            if base in usd_rates and usd_rates[base] > 0:
-                return float(usd_rates[base]) * (pip_size / entry_price) * self.STANDARD_LOT_UNITS
+            if quote in usd_rates and _is_pos_finite(usd_rates[quote]):
+                return contract_units * pip_size * float(usd_rates[quote])
+            if base in usd_rates and _is_pos_finite(usd_rates[base]):
+                return float(usd_rates[base]) * (pip_size / entry_price) * contract_units
 
-        # Кросс-пары: используем цену входа и ориентировочный USD-курс базовой валюты
+        # 5. Кросс-пары и металлы в не-USD валюте (XAUEUR, EURGBP, GBPJPY):
+        # используем курс КОТИРУЕМОЙ валюты к USD (для XAUEUR: 100 * 0.1 * EURUSD ≈ $10.8/пипс, без завышения лота!)
+        quote_usd = _APPROX_USD_RATES.get(quote)
+        if quote_usd is not None and quote_usd > 0:
+            return contract_units * pip_size * quote_usd
+
         base_usd = _APPROX_USD_RATES.get(base, 1.0)
-        return base_usd * (pip_size / entry_price) * self.STANDARD_LOT_UNITS
+        return base_usd * (pip_size / entry_price) * contract_units
 
     def calculate_position_size(
         self,
@@ -167,19 +249,26 @@ class RiskManager:
         sl_pips: float,
         risk_pct: Optional[float] = None,
         usd_rates: Optional[Dict[str, float]] = None,
+        symbol_specs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Рассчитывает объем позиции в лотах под фиксированный процент риска от баланса.
+        Округляет строго ВНИЗ (floor) к volume_step и отклоняет сделку, если volume_min
+        превышает целевой риск более чем в max_lot_risk_overshoot раз.
         """
         eff_risk_pct = self.risk_per_trade_pct if risk_pct is None else float(risk_pct)
-        if balance <= 0:
-            raise ValueError(f"Баланс должен быть > 0, получено: {balance}")
-        if entry_price <= 0:
-            raise ValueError(f"Цена входа должна быть > 0, получено: {entry_price}")
-        if sl_pips <= 0:
-            raise ValueError(f"Stop-Loss в пипсах должен быть > 0, получено: {sl_pips}")
-        if eff_risk_pct <= 0:
-            raise ValueError(f"Процент риска должен быть > 0, получено: {eff_risk_pct}")
+        if not _is_pos_finite(balance):
+            raise ValueError(f"Баланс должен быть конечным числом > 0, получено: {balance}")
+        if not _is_pos_finite(entry_price):
+            raise ValueError(f"Цена входа должна быть конечным числом > 0, получено: {entry_price}")
+        if not _is_pos_finite(sl_pips):
+            raise ValueError(f"Stop-Loss в пипсах должен быть конечным числом > 0, получено: {sl_pips}")
+        if not _is_pos_finite(eff_risk_pct):
+            raise ValueError(f"Процент риска должен быть конечным числом > 0, получено: {eff_risk_pct}")
+        if float(sl_pips) < self.min_sl_pips:
+            raise ValueError(
+                f"Слишком узкий Stop-Loss ({float(sl_pips):.2f}p < минимума {self.min_sl_pips:.2f}p)"
+            )
 
         base, quote = self.extract_currencies(ticker)
         risk_amount = float(balance) * (eff_risk_pct / 100.0)
@@ -189,14 +278,34 @@ class RiskManager:
             ticker=ticker,
             entry_price=float(entry_price),
             usd_rates=usd_rates,
+            symbol_specs=symbol_specs,
         )
+        if not _is_pos_finite(pip_value_per_lot):
+            raise ValueError(f"Некорректная стоимость пипса для {ticker}: {pip_value_per_lot}")
+
+        specs = symbol_specs or {}
+        vol_min = float(specs.get("volume_min") or self.MIN_LOT_SIZE)
+        vol_max = min(float(specs.get("volume_max") or self.MAX_LOT_SIZE), self.MAX_LOT_SIZE)
+        vol_step = float(specs.get("volume_step") or 0.01)
 
         raw_lots = risk_amount / (float(sl_pips) * pip_value_per_lot)
-        lot_size = round(max(self.MIN_LOT_SIZE, min(raw_lots, self.MAX_LOT_SIZE)), 2)
+        if raw_lots < vol_min:
+            actual_min_risk = vol_min * float(sl_pips) * pip_value_per_lot
+            if actual_min_risk > risk_amount * self.max_lot_risk_overshoot:
+                raise ValueError(
+                    f"Минимальный лот {vol_min} превышает лимит риска "
+                    f"(${actual_min_risk:.2f} > ${risk_amount:.2f} * {self.max_lot_risk_overshoot:.2f})"
+                )
+            lot_size = vol_min
+            effective_risk_amount = actual_min_risk
+        else:
+            clamped = min(raw_lots, vol_max)
+            lot_size = max(vol_min, _floor_lot(clamped, vol_step))
+            effective_risk_amount = lot_size * float(sl_pips) * pip_value_per_lot
 
         return {
             "lot_size": lot_size,
-            "risk_amount": round(risk_amount, 2),
+            "risk_amount": round(effective_risk_amount, 2),
             "pip_value_per_lot": round(pip_value_per_lot, 4),
         }
 
@@ -207,11 +316,10 @@ class RiskManager:
         pending_orders: Optional[List[Dict[str, Any]]],
     ) -> Tuple[bool, str]:
         """
-        Проверяет экспозицию по отдельным валютам среди открытых позиций и отложенных ордеров.
-        Возвращает (allowed: bool, reason: str): False если по базовой или котируемой валюте
-        уже достигнут лимит max_per_currency.
+        Проверяет экспозицию по отдельным валютам/активам среди открытых позиций и отложенных ордеров.
+        Возвращает (allowed: bool, reason: str).
         """
-        base, quote = self.extract_currencies(ticker)
+        target_buckets = self._extract_exposure_buckets(ticker)
         currency_counts: Dict[str, int] = {}
 
         entries: List[Tuple[Dict[str, Any], bool]] = [
@@ -226,20 +334,20 @@ class RiskManager:
             if not item_ticker:
                 continue
             try:
-                item_base, item_quote = self.extract_currencies(item_ticker)
+                item_buckets = self._extract_exposure_buckets(item_ticker)
             except ValueError:
-                logger.warning(f"Пропуск некорректного тикера в списке экспозиции: {item_ticker!r}")
-                continue
-            currency_counts[item_base] = currency_counts.get(item_base, 0) + 1
-            if item_quote != item_base:
-                currency_counts[item_quote] = currency_counts.get(item_quote, 0) + 1
+                logger.warning(f"Неизвестный тикер в списке экспозиции: {item_ticker!r}")
+                raw_key = strip_broker_suffix(item_ticker)
+                item_buckets = (raw_key,) if raw_key else ()
+            for b in item_buckets:
+                currency_counts[b] = currency_counts.get(b, 0) + 1
 
-        for ccy in (base, quote):
+        for ccy in target_buckets:
             current = currency_counts.get(ccy, 0)
             if current >= self.max_per_currency:
                 return (
                     False,
-                    f"Анти-корреляция: по валюте {ccy} уже открыто/ожидает {current} "
+                    f"Анти-корреляция: по валюте/активу {ccy} уже открыто/ожидает {current} "
                     f"(лимит {self.max_per_currency})",
                 )
 
@@ -264,15 +372,15 @@ class RiskManager:
             )
 
         daily_start_balance = state.get("daily_start_balance")
-        if daily_start_balance is not None and float(daily_start_balance) > 0:
+        if _is_pos_finite(daily_start_balance):
             start_bal = float(daily_start_balance)
             current_equity = state.get("equity")
-            if current_equity is None:
+            if not _is_pos_finite(current_equity):
                 current_equity = state.get("balance")
 
-            if current_equity is not None:
+            if _is_pos_finite(current_equity):
                 drawdown_pct = ((float(current_equity) - start_bal) / start_bal) * 100.0
-            elif state.get("daily_pnl") is not None:
+            elif state.get("daily_pnl") is not None and math.isfinite(float(state["daily_pnl"])):
                 drawdown_pct = (float(state["daily_pnl"]) / start_bal) * 100.0
             else:
                 drawdown_pct = 0.0
@@ -295,15 +403,18 @@ class RiskManager:
         open_positions: Optional[List[Dict[str, Any]]],
         pending_orders: Optional[List[Dict[str, Any]]],
         risk_pct: Optional[float] = None,
+        usd_rates: Optional[Dict[str, float]] = None,
+        symbol_specs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Комплексная проверка допуска новой сделки:
         1) Kill-Switch
-        2) Валидация параметров и баланса
-        3) Дубликат тикера среди открытых/отложенных
+        2) Валидация параметров и баланса (с проверкой math.isfinite)
+        3) Дубликат тикера среди открытых/отложенных (устойчиво к суффиксам)
         4) Лимит max_open_positions (open + pending)
-        5) Анти-корреляция валют
-        6) Расчет размера позиции
+        5) Анти-корреляция валют и металлов/индексов
+        6) Лимит совокупного открытого риска относительно баланса и остатка дневного бюджета
+        7) Расчет размера позиции (floor, без молчаливого раздувания volume_min)
         """
         def _reject(reason: str) -> Dict[str, Any]:
             return {
@@ -321,6 +432,7 @@ class RiskManager:
             cand_pair = self.extract_currencies(ticker)
         except ValueError as exc:
             return _reject(str(exc))
+        cand_norm = strip_broker_suffix(ticker)
 
         state = account_state or {}
         raw_balance = state.get("balance")
@@ -329,11 +441,12 @@ class RiskManager:
         if raw_balance is None:
             raw_balance = state.get("daily_start_balance")
 
-        if raw_balance is None or float(raw_balance) <= 0:
+        if not _is_pos_finite(raw_balance):
             return _reject("Некорректный или нулевой баланс счета")
+        balance_val = float(raw_balance)
 
-        if entry_price <= 0 or sl_pips <= 0:
-            return _reject("Цена входа и Stop-Loss (в пипсах) должны быть > 0")
+        if not _is_pos_finite(entry_price) or not _is_pos_finite(sl_pips):
+            return _reject("Цена входа и Stop-Loss (в пипсах) должны быть конечными числами > 0")
 
         active_open = [
             p for p in (open_positions or []) if self._is_active_entry(p, is_pending=False)
@@ -342,11 +455,16 @@ class RiskManager:
             o for o in (pending_orders or []) if self._is_active_entry(o, is_pending=True)
         ]
 
-        # Проверка на дубликат тикера
+        # Проверка на дубликат тикера (по нормализованному коду без суффикса)
         for item in active_open + active_pending:
             item_ticker = self._extract_item_ticker(item)
             if not item_ticker:
                 continue
+            item_norm = strip_broker_suffix(item_ticker)
+            if item_norm and cand_norm and item_norm == cand_norm:
+                return _reject(
+                    f"Дубликат тикера: по инструменту {cand_norm} уже есть активная сделка или ордер"
+                )
             try:
                 if self.extract_currencies(item_ticker) == cand_pair:
                     return _reject(
@@ -371,14 +489,30 @@ class RiskManager:
         # Расчет лота
         try:
             sizing = self.calculate_position_size(
-                balance=float(raw_balance),
+                balance=balance_val,
                 ticker=ticker,
                 entry_price=float(entry_price),
                 sl_pips=float(sl_pips),
                 risk_pct=risk_pct,
+                usd_rates=usd_rates,
+                symbol_specs=symbol_specs,
             )
         except ValueError as exc:
             return _reject(str(exc))
+
+        # Проверка совокупного открытого риска относительно MAX_TOTAL_OPEN_RISK_PCT
+        existing_risk = sum(
+            float(item.get("risk_amount") or 0.0)
+            for item in active_open + active_pending
+            if _is_pos_finite(item.get("risk_amount"))
+        )
+        max_open_risk_usd = balance_val * (self.max_total_open_risk_pct / 100.0)
+        if max_open_risk_usd > 0 and (existing_risk + float(sizing["risk_amount"])) > max_open_risk_usd + 1e-6:
+            return _reject(
+                f"Превышен лимит совокупного открытого риска: "
+                f"${existing_risk + float(sizing['risk_amount']):.2f} > ${max_open_risk_usd:.2f} "
+                f"({self.max_total_open_risk_pct:.1f}% баланса)"
+            )
 
         return {
             "approved": True,

@@ -1,4 +1,6 @@
 import logging
+import os
+import time
 from datetime import datetime, timezone
 from typing import Any, List, Dict, Tuple, Optional
 import pandas as pd
@@ -6,13 +8,21 @@ import numpy as np
 import yfinance as yf
 
 import config
+from market_regime import (
+    KNOWN_INDICES,
+    KNOWN_METALS,
+    compute_trading_hours_between,
+    get_forex_ny_close_hour_utc,
+    is_forex_weekend_closed,
+    strip_broker_suffix,
+)
 
 logger = logging.getLogger("DataProvider")
 
 
 class DataProvider:
     """
-    Провайдер рыночных данных для валютных пар Forex.
+    Провайдер рыночных данных для валютных пар Forex, металлов и индексов.
     Поддерживает два источника:
     - "yfinance" (Yahoo Finance)
     - "mt5" (прямые свечи и котировки терминала MetaTrader 5 на Windows)
@@ -27,15 +37,14 @@ class DataProvider:
         self.source = (source or getattr(config, "DATA_SOURCE", "yfinance")).strip().lower()
         self.mt5_broker = mt5_broker
         self._mt5_symbol_cache: Optional[List[str]] = None
+        self._mt5_utc_offset_hours: Optional[float] = None
 
     @staticmethod
     def get_display_symbol(ticker: str) -> str:
         """
-        Преобразует тикер ('EURUSD=X', 'XAUUSD', 'US500', 'USTEC') в читаемый вид.
+        Преобразует тикер ('EURUSD=X', 'EURUSDm', 'XAUUSD.m', 'US500.cash') в читаемый вид.
         """
-        raw = ticker.strip().upper().replace("=X", "")
-        if any(raw.startswith(p) for p in ("XAU", "XAG", "XPT", "XPD")) and len(raw) == 6:
-            return f"{raw[:3]}/{raw[3:]}"
+        raw = strip_broker_suffix(ticker)
         if len(raw) == 6 and raw.isalpha():
             return f"{raw[:3]}/{raw[3:]}"
         return raw
@@ -43,19 +52,19 @@ class DataProvider:
     @staticmethod
     def get_pip_size(symbol: str) -> float:
         """
-        Размер 1 пипса / пункта:
+        Размер 1 пипса / пункта (устойчиво к брокерским суффиксам вида EURUSD.1 / EURUSDm):
         - Золото / платина / палладий (XAU, XPT, XPD): 0.1
         - Серебро (XAG): 0.01
-        - Индексы (US500, USTEC, US30, DE40, UK100, JPN225 и т.д.): 1.0
+        - Индексы и нефть (US500, USTEC, US30, DE40, UK100, DAX, SPX, USOIL и т.д.): 1.0
         - Валютные пары с JPY: 0.01
         - Стандартные валютные пары Forex: 0.0001
         """
-        s = symbol.strip().upper().replace("=X", "").replace("/", "")
+        s = strip_broker_suffix(symbol)
         if s.startswith(("XAU", "XPT", "XPD")):
             return 0.1
         if s.startswith("XAG"):
             return 0.01
-        if any(ch.isdigit() for ch in s) or s in ("USTEC", "NAS100", "SPX500", "DOW30"):
+        if s in KNOWN_INDICES or any(ch.isdigit() for ch in s):
             return 1.0
         if "JPY" in s:
             return 0.01
@@ -66,12 +75,12 @@ class DataProvider:
         """
         Количество знаков после запятой для отображения котировки.
         """
-        s = symbol.strip().upper().replace("=X", "").replace("/", "")
+        s = strip_broker_suffix(symbol)
         if s.startswith(("XAU", "XPT", "XPD")):
             return 2
         if s.startswith("XAG"):
             return 3
-        if any(ch.isdigit() for ch in s) or s in ("USTEC", "NAS100", "SPX500", "DOW30"):
+        if s in KNOWN_INDICES or any(ch.isdigit() for ch in s):
             return 2
         if "JPY" in s:
             return 3
@@ -92,31 +101,119 @@ class DataProvider:
         except ImportError as exc:
             raise RuntimeError("Пакет MetaTrader5 не установлен в текущем окружении.") from exc
 
-        if mt5.terminal_info() is None:
-            term_path = getattr(config, "MT5_TERMINAL_PATH", None)
-            ok = mt5.initialize(path=term_path) if term_path else mt5.initialize()
-            if not ok:
-                raise RuntimeError(f"Не удалось инициализировать MT5 для загрузки свечей: {mt5.last_error()}")
+        with config.MT5_IPC_LOCK:
+            if mt5.terminal_info() is None:
+                term_path = os.getenv("MT5_TERMINAL_PATH", "").strip() or getattr(config, "MT5_TERMINAL_PATH", None)
+                ok = mt5.initialize(path=term_path) if term_path else mt5.initialize()
+                if not ok:
+                    raise RuntimeError(f"Не удалось инициализировать MT5 для загрузки свечей: {mt5.last_error()}")
         return mt5
+
+    def detect_mt5_server_utc_offset_hours(self, mt5: Any, probe_symbol: Optional[str] = None) -> float:
+        """
+        Определяет смещение серверного времени MT5 относительно UTC (в часах, обычно +2 зимой / +3 летом).
+        Можно переопределить через env MT5_SERVER_UTC_OFFSET_HOURS.
+        """
+        env_override = getattr(config, "MT5_SERVER_UTC_OFFSET_HOURS", None)
+        if env_override is not None:
+            return float(env_override)
+        if self._mt5_utc_offset_hours is not None:
+            return self._mt5_utc_offset_hours
+
+        candidates = []
+        if probe_symbol:
+            candidates.append(probe_symbol)
+        for fallback in ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD"):
+            resolved = self._resolve_mt5_symbol(mt5, fallback)
+            if resolved and resolved not in candidates:
+                candidates.append(resolved)
+
+        now_epoch = time.time()
+        now_dt = datetime.now(timezone.utc)
+
+        with config.MT5_IPC_LOCK:
+            for sym in candidates:
+                tick = mt5.symbol_info_tick(sym)
+                if tick is not None and getattr(tick, "time", 0) > 0:
+                    diff_sec = float(tick.time) - now_epoch
+                    # В будни тик свежий (< 15ч от текущего UTC) — прямое измерение смещения
+                    if abs(diff_sec) <= 15 * 3600:
+                        offset = float(round(diff_sec / 3600.0))
+                        if -12.0 <= offset <= 14.0:
+                            self._mt5_utc_offset_hours = offset
+                            logger.info(f"[MT5] Автоопределено смещение сервера MT5: UTC{offset:+.0f}h (по тику {sym})")
+                            return offset
+
+            # Фолбэк (например, в выходные, когда последний тик был в пятницу):
+            # сравниваем час последнего пятничного H1-бара с часом закрытия NY в UTC
+            for sym in candidates:
+                rates = mt5.copy_rates_from_pos(sym, mt5.TIMEFRAME_H1, 0, 48)
+                if rates is not None and len(rates) > 0:
+                    last_bar_epoch = int(rates[-1]["time"])
+                    last_bar_dt = datetime.fromtimestamp(last_bar_epoch, tz=timezone.utc)
+                    ny_close_utc = get_forex_ny_close_hour_utc(now_dt)
+                    # Последний H1-бар перед закрытием в NY имеет время открытия = (server_close_hour - 1)
+                    inferred = float((last_bar_dt.hour + 1) - ny_close_utc)
+                    if inferred > 14.0:
+                        inferred -= 24.0
+                    elif inferred < -12.0:
+                        inferred += 24.0
+                    self._mt5_utc_offset_hours = inferred
+                    logger.info(f"[MT5] Определено смещение сервера MT5 по последнему H1 бару ({sym}): UTC{inferred:+.0f}h")
+                    return inferred
+
+        logger.warning("[MT5] Не удалось автоопределить смещение сервера MT5; используется UTC+0h (задайте MT5_SERVER_UTC_OFFSET_HOURS).")
+        return 0.0
 
     def _resolve_mt5_symbol(self, mt5: Any, ticker: str) -> Optional[str]:
         if self.mt5_broker is not None and hasattr(self.mt5_broker, "resolve_symbol"):
             return self.mt5_broker.resolve_symbol(ticker)
 
-        if self._mt5_symbol_cache is None:
-            syms = mt5.symbols_get()
-            self._mt5_symbol_cache = [s.name for s in syms] if syms else []
+        with config.MT5_IPC_LOCK:
+            if not self._mt5_symbol_cache:
+                syms = mt5.symbols_get()
+                if syms:
+                    self._mt5_symbol_cache = [s.name for s in syms]
+                else:
+                    return None
 
-        base = ticker.strip().upper().replace("=X", "").replace("/", "")
-        for name in self._mt5_symbol_cache:
-            if name.upper() == base:
-                mt5.symbol_select(name, True)
-                return name
-        candidates = [n for n in self._mt5_symbol_cache if n.upper().startswith(base) and len(n) <= len(base) + 6]
-        if candidates:
-            candidates.sort(key=len)
-            mt5.symbol_select(candidates[0], True)
-            return candidates[0]
+            base = strip_broker_suffix(ticker)
+            trade_mode_disabled = getattr(mt5, "SYMBOL_TRADE_MODE_DISABLED", 0)
+            trade_mode_full = getattr(mt5, "SYMBOL_TRADE_MODE_FULL", 4)
+
+            def _is_usable(sym_name: str) -> Tuple[bool, int]:
+                info = mt5.symbol_info(sym_name)
+                if info is None:
+                    return False, 0
+                mode = int(getattr(info, "trade_mode", trade_mode_full))
+                if mode == trade_mode_disabled:
+                    return False, 0
+                return True, (2 if mode == trade_mode_full else 1)
+
+            for name in self._mt5_symbol_cache:
+                if name.upper() == base:
+                    ok_mode, _ = _is_usable(name)
+                    if ok_mode and mt5.symbol_select(name, True):
+                        return name
+
+            # Только допустимые брокерские суффиксы (разделитель или короткий буквенный суффикс, исключая US30 -> US300)
+            scored: List[Tuple[int, int, str]] = []
+            for n in self._mt5_symbol_cache:
+                nu = n.upper()
+                if not nu.startswith(base) or len(nu) > len(base) + 6:
+                    continue
+                tail = nu[len(base):]
+                if tail and base[-1].isdigit() and tail[0].isdigit():
+                    continue
+                ok_mode, prio = _is_usable(n)
+                if ok_mode:
+                    scored.append((-prio, len(n), n))
+
+            if scored:
+                scored.sort()
+                for _, _, cand in scored:
+                    if mt5.symbol_select(cand, True):
+                        return cand
         return None
 
     def get_forex_pairs_list(self, limit: Optional[int] = None) -> List[str]:
@@ -188,7 +285,15 @@ class DataProvider:
         else:
             now_ts = pd.Timestamp(now_utc)
 
-        age_hours = max(0.0, (now_ts - last_ts).total_seconds() / 3600.0)
+        raw_age_hours = (now_ts - last_ts).total_seconds() / 3600.0
+        if raw_age_hours < -0.5:
+            logger.warning(
+                f"Аномалия меток времени ({timeframe}): последняя свеча {last_ts} UTC "
+                f"на {-raw_age_hours:.2f}ч в будущем относительно {now_ts} UTC (проверьте UTC-смещение брокера!)."
+            )
+            return False, round(raw_age_hours, 2)
+
+        age_hours = max(0.0, raw_age_hours)
 
         tf = timeframe.strip().lower()
         if tf in ("5m", "5min"):
@@ -201,21 +306,8 @@ class DataProvider:
             bar_hours = cls._get_timeframe_delta(timeframe).total_seconds() / 3600.0
             max_age_hours = max(3.0, bar_hours * 3.0)
 
-        # Вычитаем часы, попавшие на выходное закрытие Forex (Пт 22:00 — Вс 22:00 UTC)
-        effective_age_hours = age_hours
-        if now_ts > last_ts:
-            weekend_closed_hours = 0.0
-            # Находим все пятницы 22:00 UTC, которые могут пересекать [last_ts, now_ts]
-            first_day = last_ts.normalize() - pd.Timedelta(days=last_ts.weekday())
-            fri_close = first_day + pd.Timedelta(days=4, hours=22)
-            while fri_close < now_ts:
-                sun_open = fri_close + pd.Timedelta(hours=48)
-                overlap_start = max(last_ts, fri_close)
-                overlap_end = min(now_ts, sun_open)
-                if overlap_end > overlap_start:
-                    weekend_closed_hours += (overlap_end - overlap_start).total_seconds() / 3600.0
-                fri_close += pd.Timedelta(days=7)
-            effective_age_hours = max(0.0, age_hours - weekend_closed_hours)
+        # Вычитаем часы, попавшие на выходное закрытие Forex (с учётом US DST)
+        effective_age_hours = compute_trading_hours_between(last_ts.to_pydatetime(), now_ts.to_pydatetime()) if now_ts > last_ts else 0.0
 
         is_fresh = effective_age_hours <= max_age_hours
         if not is_fresh:
@@ -226,14 +318,33 @@ class DataProvider:
 
         return is_fresh, round(age_hours, 2)
 
+    @staticmethod
+    def _sanitize_ohlc_df(df: pd.DataFrame) -> pd.DataFrame:
+        """Сортирует по времени, убирает дубликаты, NaN/Inf/<=0 и исправляет/отбрасывает инверсии OHLC."""
+        cols = ["open", "high", "low", "close"]
+        df = df.copy()
+        df.replace([np.inf, -np.inf], np.nan, inplace=True)
+        df.dropna(subset=cols + ["timestamps"], inplace=True)
+        df = df[(df[cols] > 0).all(axis=1)]
+        # Инвариант OHLC: high >= max(open, close) >= min(open, close) >= low и high >= low
+        df = df[df["high"] >= df["low"]]
+        max_oc = df[["open", "close"]].max(axis=1)
+        min_oc = df[["open", "close"]].min(axis=1)
+        df["high"] = np.maximum(df["high"].to_numpy(dtype=np.float64), max_oc.to_numpy(dtype=np.float64))
+        df["low"] = np.minimum(df["low"].to_numpy(dtype=np.float64), min_oc.to_numpy(dtype=np.float64))
+        df.sort_values("timestamps", inplace=True)
+        df.drop_duplicates(subset=["timestamps"], keep="last", inplace=True)
+        return df
+
     def _fetch_ohlcv_mt5(
         self,
         symbols: List[str],
         timeframe: str = "1h",
         lookback: int = 496,
         drop_incomplete_bar: bool = True,
+        enforce_freshness: bool = False,
     ) -> Dict[str, pd.DataFrame]:
-        """Прямая загрузка исторических свечей OHLC из терминала MetaTrader 5."""
+        """Прямая загрузка исторических свечей OHLC из терминала MetaTrader 5 с переводом в истинный UTC."""
         mt5 = self._ensure_mt5_ready()
         tf_clean = timeframe.strip().lower()
         tf_map = {
@@ -248,13 +359,15 @@ class DataProvider:
             "1d": mt5.TIMEFRAME_D1,
         }
         mt5_tf = tf_map.get(tf_clean, mt5.TIMEFRAME_H1)
-        start_pos = 1 if drop_incomplete_bar else 0
+        bar_delta = self._get_timeframe_delta(timeframe)
+        fetch_count = lookback + 12  # запас на отбрасывание live-бара и дефектных строк
 
         logger.info(
             f"[MT5] Загрузка котировок для {len(symbols)} пар на таймфрейме {timeframe} "
             f"(глубина {lookback} свечей, drop_incomplete_bar={drop_incomplete_bar})..."
         )
         results: Dict[str, pd.DataFrame] = {}
+        now_naive_utc = datetime.now(timezone.utc).replace(tzinfo=None)
 
         for ticker in symbols:
             try:
@@ -263,24 +376,41 @@ class DataProvider:
                     logger.warning(f"[MT5] Символ {ticker} отсутствует у брокера, пропускаем.")
                     continue
 
-                rates = mt5.copy_rates_from_pos(broker_sym, mt5_tf, start_pos, lookback)
+                offset_hours = self.detect_mt5_server_utc_offset_hours(mt5, probe_symbol=broker_sym)
+                offset_sec = int(round(offset_hours * 3600))
+
+                with config.MT5_IPC_LOCK:
+                    # Берём с pos=0 и отрезаем ТОЛЬКО действительно незакрытый бар по истинному UTC
+                    rates = mt5.copy_rates_from_pos(broker_sym, mt5_tf, 0, fetch_count)
+
                 if rates is None or len(rates) < lookback:
                     got = 0 if rates is None else len(rates)
                     logger.warning(f"[MT5] Недостаточно баров для {broker_sym} ({timeframe}): {got} из {lookback}")
                     continue
 
                 df = pd.DataFrame(rates)
-                df["timestamps"] = pd.to_datetime(df["time"], unit="s", utc=True).dt.tz_localize(None)
+                utc_epoch = df["time"].astype(np.int64) - offset_sec
+                df["timestamps"] = pd.to_datetime(utc_epoch, unit="s", utc=True).dt.tz_localize(None)
                 df = df[["open", "high", "low", "close", "timestamps"]].copy()
-                df.replace([np.inf, -np.inf], np.nan, inplace=True)
-                df.dropna(subset=["open", "high", "low", "close"], inplace=True)
-                df = df[(df[["open", "high", "low", "close"]] > 0).all(axis=1)]
+                df = self._sanitize_ohlc_df(df)
+
+                if drop_incomplete_bar:
+                    while not df.empty and (pd.Timestamp(df["timestamps"].iloc[-1]) + bar_delta > now_naive_utc):
+                        dropped_ts = df["timestamps"].iloc[-1]
+                        df = df.iloc[:-1]
+                        logger.debug(f"[MT5] {broker_sym} ({timeframe}): отброшена незакрытая свеча {dropped_ts} UTC")
 
                 if len(df) < lookback:
                     logger.warning(f"[MT5] После очистки для {broker_sym} ({timeframe}) осталось {len(df)} из {lookback}")
                     continue
 
                 df = df.iloc[-lookback:].reset_index(drop=True)
+                if enforce_freshness:
+                    is_fresh, _ = self.check_data_freshness(df, timeframe)
+                    if not is_fresh:
+                        logger.warning(f"[MT5] Пропуск {broker_sym} ({timeframe}): котировки устарели.")
+                        continue
+
                 df["volume"] = 0.0
                 df["amount"] = 0.0
                 feature_cols = ["open", "high", "low", "close", "volume", "amount"]
@@ -296,8 +426,9 @@ class DataProvider:
         self,
         symbols: List[str],
         timeframe: str = "1h",
-        lookback: int = 488,
+        lookback: int = config.MACRO_LOOKBACK,
         drop_incomplete_bar: bool = True,
+        enforce_freshness: bool = False,
     ) -> Dict[str, pd.DataFrame]:
         """
         Пакетная выгрузка OHLCV данных для списка валютных пар на заданном таймфрейме.
@@ -311,6 +442,7 @@ class DataProvider:
                 timeframe=timeframe,
                 lookback=lookback,
                 drop_incomplete_bar=drop_incomplete_bar,
+                enforce_freshness=enforce_freshness,
             )
 
         logger.info(f"Загрузка Forex котировок для {len(symbols)} пар на таймфрейме {timeframe} (глубина {lookback} свечей)...")
@@ -346,6 +478,8 @@ class DataProvider:
         is_multi = isinstance(raw_data.columns, pd.MultiIndex)
         lvl0 = raw_data.columns.get_level_values(0) if is_multi else None
         lvl1 = raw_data.columns.get_level_values(1) if is_multi else None
+        bar_delta = self._get_timeframe_delta(timeframe)
+        now_naive_utc = datetime.now(timezone.utc).replace(tzinfo=None)
 
         for ticker in symbols:
             try:
@@ -375,34 +509,32 @@ class DataProvider:
                     logger.warning(f"Отсутствуют обязательные OHLC колонки для {ticker} на {timeframe}")
                     continue
 
-                # Очистка от NaN, ±Inf и некорректных <= 0 цен
                 df = df[required_cols].copy()
-                df.replace([np.inf, -np.inf], np.nan, inplace=True)
-                df.dropna(subset=required_cols, inplace=True)
-                df = df[(df[required_cols] > 0).all(axis=1)]
+                df["timestamps"] = pd.to_datetime(df.index, utc=True).tz_localize(None)
+                df = self._sanitize_ohlc_df(df)
+
+                # Сначала строго отбрасываем ВСЕ незакрытые live-свечи (и дублирующие тиковые строки Yahoo),
+                # и только ПОСЛЕ этого проверяем len(df) >= lookback — исключает утечку при len == lookback!
+                if drop_incomplete_bar:
+                    while not df.empty and (pd.Timestamp(df["timestamps"].iloc[-1]) + bar_delta > now_naive_utc):
+                        dropped_ts = df["timestamps"].iloc[-1]
+                        df = df.iloc[:-1]
+                        logger.debug(
+                            f"{ticker} ({timeframe}): отброшена незакрытая live-свеча {dropped_ts} UTC"
+                        )
 
                 if len(df) < lookback:
                     logger.warning(f"Недостаточно данных для {ticker} на {timeframe}: получено {len(df)} из {lookback}")
                     continue
 
-                # Отбрасываем незакрытую текущую live-свечу, если она еще формируется
-                if drop_incomplete_bar and len(df) > lookback:
-                    bar_delta = self._get_timeframe_delta(timeframe)
-                    last_bar_utc = pd.to_datetime(df.index[-1], utc=True).tz_localize(None)
-                    now_naive_utc = datetime.now(timezone.utc).replace(tzinfo=None)
-                    if last_bar_utc + bar_delta > now_naive_utc:
-                        df = df.iloc[:-1]
-                        logger.debug(
-                            f"{ticker} ({timeframe}): отброшена незакрытая live-свеча {last_bar_utc} UTC"
-                        )
+                # Берем ровно последние lookback закрытых свечей
+                df = df.iloc[-lookback:].reset_index(drop=True)
 
-                # Берем ровно последние lookback свечей
-                df = df.iloc[-lookback:].copy()
-
-                # Нормализация timestamps к tz-naive UTC
-                ts_utc = pd.to_datetime(df.index, utc=True).tz_localize(None)
-                df["timestamps"] = ts_utc
-                df.reset_index(drop=True, inplace=True)
+                if enforce_freshness:
+                    is_fresh, _ = self.check_data_freshness(df, timeframe)
+                    if not is_fresh:
+                        logger.warning(f"Пропуск {ticker} ({timeframe}): котировки yfinance устарели.")
+                        continue
 
                 # На Forex Yahoo Finance возвращает нулевой или спорадический тиковый объем;
                 # фиксируем 0.0 для консистентной нормализации в Kronos без ложных выбросов.
@@ -423,16 +555,9 @@ class DataProvider:
     @staticmethod
     def _is_forex_weekend_closed(ts: pd.Timestamp) -> bool:
         """
-        Рынок Forex закрыт с пятницы ~22:00 UTC до воскресенья ~22:00 UTC.
+        Рынок Forex закрыт на выходные с учётом US DST (Пт 21:00/22:00 UTC .. Вс 21:00/22:00 UTC).
         """
-        wd = ts.weekday()  # Mon=0 .. Fri=4, Sat=5, Sun=6
-        if wd == 5:
-            return True
-        if wd == 4 and ts.hour >= 22:
-            return True
-        if wd == 6 and ts.hour < 22:
-            return True
-        return False
+        return is_forex_weekend_closed(ts.to_pydatetime())
 
     @classmethod
     def prepare_timestamps(cls, df: pd.DataFrame, pred_len: int = 24, freq: str = "1h") -> Tuple[pd.Series, pd.Series]:

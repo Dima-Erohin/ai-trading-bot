@@ -108,7 +108,7 @@ class TradeDatabase:
     ордеров, открытых/закрытых позиций и журнала событий торгового бота.
     """
 
-    DEFAULT_INITIAL_BALANCE = 10000.0
+    DEFAULT_INITIAL_BALANCE = float(getattr(config, "INITIAL_BALANCE", 10000.0))
 
     def __init__(
         self,
@@ -116,7 +116,7 @@ class TradeDatabase:
         initial_balance: float = DEFAULT_INITIAL_BALANCE,
     ) -> None:
         if db_path is None:
-            resolved = config.BASE_DIR / "reports" / "trading_bot.db"
+            resolved = config.get_default_db_path("paper")
         else:
             resolved = db_path
 
@@ -146,7 +146,7 @@ class TradeDatabase:
             self._conn.execute("PRAGMA busy_timeout = 30000;")
             if not self._is_memory:
                 self._conn.execute("PRAGMA journal_mode = WAL;")
-                self._conn.execute("PRAGMA synchronous = NORMAL;")
+                self._conn.execute("PRAGMA synchronous = FULL;")
 
             self._conn.executescript(
                 """
@@ -228,8 +228,23 @@ class TradeDatabase:
 
                 CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events_log(timestamp_utc);
                 CREATE INDEX IF NOT EXISTS idx_events_type ON events_log(event_type);
+
+                CREATE TABLE IF NOT EXISTS bot_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT,
+                    updated_at_utc TEXT NOT NULL
+                );
                 """
             )
+            # Защита от дублирования позиции на один order_id (мягкая миграция для старых БД)
+            try:
+                self._conn.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_order_id_unique "
+                    "ON positions(order_id) WHERE order_id IS NOT NULL;"
+                )
+            except sqlite3.IntegrityError:
+                logger.warning("В существующей БД обнаружены дублирующиеся positions.order_id; уникальный индекс пропущен.")
+            self._conn.execute("PRAGMA user_version = 2;")
 
             with self.transaction():
                 now_iso = _format_utc()
@@ -264,7 +279,7 @@ class TradeDatabase:
                 try:
                     yield self._conn
                     self._conn.execute("COMMIT")
-                except Exception:
+                except BaseException:
                     try:
                         self._conn.execute("ROLLBACK")
                     except sqlite3.Error:
@@ -279,7 +294,7 @@ class TradeDatabase:
                 try:
                     yield self._conn
                     self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
-                except Exception:
+                except BaseException:
                     try:
                         self._conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
                         self._conn.execute(f"RELEASE SAVEPOINT {sp_name}")
@@ -407,7 +422,7 @@ class TradeDatabase:
 
         with self.transaction():
             state = self.get_account_state()
-            if state["daily_date_utc"] == target_date:
+            if target_date <= state["daily_date_utc"]:
                 return False
 
             pause_reason = state.get("pause_reason")
@@ -430,6 +445,44 @@ class TradeDatabase:
                 updated_at_utc=now_iso,
             )
             return True
+
+    # ------------------------------------------------------------------
+    # Persistent Key-Value Bot State (last_scan_slot, kill_switch_override, etc.)
+    # ------------------------------------------------------------------
+
+    def get_state(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        """Возвращает сохранённое значение по ключу из таблицы bot_state."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM bot_state WHERE key = ?",
+                (str(key),),
+            ).fetchone()
+            if row is None or row["value"] is None:
+                return default
+            return str(row["value"])
+
+    def set_state(
+        self,
+        key: str,
+        value: Optional[str],
+        now_utc: Optional[Union[datetime, str]] = None,
+    ) -> None:
+        """Атомарно сохраняет или удаляет значение в таблице bot_state."""
+        now_iso = _format_utc(now_utc)
+        with self.transaction():
+            if value is None:
+                self._conn.execute("DELETE FROM bot_state WHERE key = ?", (str(key),))
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO bot_state (key, value, updated_at_utc)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (str(key), str(value), now_iso),
+                )
 
     # ------------------------------------------------------------------
     # Orders CRUD

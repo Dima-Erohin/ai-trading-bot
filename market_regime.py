@@ -1,4 +1,5 @@
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional, Tuple
 
 
@@ -74,12 +75,22 @@ SPREAD_PIPS: Dict[str, float] = {
 
     # Индексы (в пунктах, pip_size=1.0)
     "US500": 0.6,
+    "SPX500": 0.6,
+    "SPX": 0.6,
     "USTEC": 1.5,
+    "NAS100": 1.5,
+    "NDX": 1.5,
     "US30": 2.0,
+    "DOW30": 2.0,
+    "DJI": 2.0,
     "US2000": 0.8,
     "DE40": 1.5,
+    "GER40": 1.5,
+    "DAX": 1.5,
     "UK100": 1.2,
+    "FTSE": 1.2,
     "EUSTX50": 1.5,
+    "EU50": 1.5,
     "FRA40": 1.5,
     "ESP35": 4.0,
     "JPN225": 8.0,
@@ -89,24 +100,94 @@ SPREAD_PIPS: Dict[str, float] = {
     "SWI20": 3.0,
     "IT40": 8.0,
     "NETH25": 0.5,
+    "USOIL": 3.0,
+    "UKOIL": 3.0,
 }
 
 DEFAULT_STANDARD_SPREAD_PIPS: float = 2.0
 DEFAULT_EXOTIC_SPREAD_PIPS: float = 20.0
 
 _G10_CURRENCIES = frozenset({"USD", "EUR", "GBP", "JPY", "CHF", "AUD", "CAD", "NZD"})
+KNOWN_CURRENCIES = frozenset({
+    "USD", "EUR", "GBP", "JPY", "CHF", "AUD", "CAD", "NZD",
+    "SEK", "NOK", "SGD", "ZAR", "MXN", "TRY", "PLN", "CNH", "CNY", "HKD",
+    "DKK", "HUF", "CZK", "ILS", "THB", "KRW", "INR", "BRL",
+})
+KNOWN_METALS = frozenset({"XAU", "XAG", "XPT", "XPD"})
+KNOWN_INDICES = frozenset({
+    "US500", "SPX500", "SPX", "USTEC", "NAS100", "NDX", "US30", "DOW30", "DJI",
+    "US2000", "DE40", "GER40", "DAX", "UK100", "FTSE", "EUSTX50", "EU50",
+    "FRA40", "ESP35", "JPN225", "HK50", "AUS200", "CA60", "SWI20", "IT40",
+    "NETH25", "USOIL", "UKOIL",
+})
+_YAHOO_ALIAS_MAP: Dict[str, str] = {
+    "GC=F": "XAUUSD",
+    "SI=F": "XAGUSD",
+    "^GSPC": "US500",
+    "^NDX": "USTEC",
+    "^DJI": "US30",
+    "^GDAXI": "DE40",
+    "^FTSE": "UK100",
+    "^N225": "JPN225",
+    "CL=F": "USOIL",
+    "BZ=F": "UKOIL",
+}
+_INDEX_LIST_BY_LEN = sorted(KNOWN_INDICES, key=len, reverse=True)
+
+
+def strip_broker_suffix(ticker: str) -> str:
+    """
+    Нормализует тикер к чистому базовому коду без брокерских суффиксов:
+    'EURUSD=X' -> 'EURUSD', 'EUR/USD' -> 'EURUSD', 'EURUSDm' -> 'EURUSD',
+    'EURUSD.1' -> 'EURUSD', 'XAUUSD_raw' -> 'XAUUSD', 'US500.cash' -> 'US500'.
+    """
+    raw = str(ticker or "").strip().upper()
+    if not raw:
+        return ""
+    if raw in _YAHOO_ALIAS_MAP:
+        return _YAHOO_ALIAS_MAP[raw]
+
+    clean = raw.replace("/", "")
+    if clean.endswith("=X"):
+        clean = clean[:-2]
+
+    # Отрезаем разделительные суффиксы брокера: EURUSD.m, EURUSD.1, XAUUSD_raw, US500-cash, EURUSD#
+    base = re.split(r"[._\-#+]", clean, maxsplit=1)[0]
+    if not base:
+        base = clean
+
+    if base in KNOWN_INDICES:
+        return base
+
+    # Проверка на 6-символьную пару Forex/Metal + слитный суффикс (EURUSDm, GBPUSD2, XAUUSDpro)
+    if len(base) >= 6:
+        head6 = base[:6]
+        tail = base[6:]
+        c1, c2 = head6[:3], head6[3:]
+        if (c1 in KNOWN_CURRENCIES or c1 in KNOWN_METALS) and c2 in KNOWN_CURRENCIES:
+            if not tail or (len(tail) <= 6 and (tail.isalnum())):
+                return head6
+
+    # Проверка на индекс со слитным суффиксом (US500M, DE40CASH, USTECM)
+    for idx_name in _INDEX_LIST_BY_LEN:
+        if base.startswith(idx_name):
+            tail = base[len(idx_name):]
+            if not tail or (len(tail) <= 6 and tail.isalpha()):
+                return idx_name
+
+    return base
 
 
 def _normalize_ticker(ticker: str) -> str:
-    """Нормализует тикер ('EUR/USD', 'EURUSD', 'EURUSD=X', 'XAUUSD', 'US500')."""
-    clean = ticker.strip().upper().replace("/", "")
-    if clean in SPREAD_PIPS:
-        return clean
-    if clean.endswith("=X") and clean[:-2] in SPREAD_PIPS:
-        return clean[:-2]
-    if not clean.endswith("=X") and len(clean) == 6 and clean.isalpha() and not clean.startswith(("XAU", "XAG", "XPT", "XPD")):
-        clean = f"{clean}=X"
-    return clean
+    """Нормализует тикер ('EUR/USD', 'EURUSDm', 'EURUSD=X', 'XAUUSD.m', 'US500.cash') к ключу SPREAD_PIPS."""
+    base = strip_broker_suffix(ticker)
+    if base in SPREAD_PIPS:
+        return base
+    if f"{base}=X" in SPREAD_PIPS:
+        return f"{base}=X"
+    if len(base) == 6 and base.isalpha() and base[:3] not in KNOWN_METALS:
+        return f"{base}=X"
+    return base
 
 
 def get_spread_pips(ticker: str) -> float:
@@ -140,29 +221,106 @@ def _to_utc(now_utc: Optional[datetime] = None) -> datetime:
     return now_utc.astimezone(timezone.utc)
 
 
+def _nth_sunday(year: int, month: int, n: int) -> datetime:
+    """Возвращает дату n-го воскресенья месяца (UTC 00:00)."""
+    first = datetime(year, month, 1, tzinfo=timezone.utc)
+    # Monday=0 .. Sunday=6
+    days_to_sun = (6 - first.weekday()) % 7
+    return first + timedelta(days=days_to_sun + 7 * (n - 1))
+
+
+def is_us_dst(dt_utc: Optional[datetime] = None) -> bool:
+    """
+    Точное определение летнего времени США (EDT, UTC-4) без зависимости от системной tzdata:
+    начинается во 2-е воскресенье марта в 07:00 UTC (02:00 EST),
+    заканчивается в 1-е воскресенье ноября в 06:00 UTC (02:00 EDT).
+    """
+    dt = _to_utc(dt_utc)
+    start_utc = _nth_sunday(dt.year, 3, 2) + timedelta(hours=7)
+    end_utc = _nth_sunday(dt.year, 11, 1) + timedelta(hours=6)
+    return start_utc <= dt < end_utc
+
+
+def get_forex_ny_close_hour_utc(dt_utc: Optional[datetime] = None) -> int:
+    """Час закрытия Нью-Йорка (17:00 NY) в UTC: 21 в EDT (лето), 22 в EST (зима)."""
+    return 21 if is_us_dst(dt_utc) else 22
+
+
+def is_forex_weekend_closed(dt_utc: Optional[datetime] = None) -> bool:
+    """
+    Возвращает True, если рынок Forex закрыт на выходные (с учётом US DST):
+    - Зима (EST): Пт >= 22:00 UTC .. Вс < 22:00 UTC
+    - Лето (EDT): Пт >= 21:00 UTC .. Вс < 21:00 UTC
+    """
+    dt = _to_utc(dt_utc)
+    wd = dt.weekday()  # Mon=0 .. Fri=4, Sat=5, Sun=6
+    close_hour = get_forex_ny_close_hour_utc(dt)
+    if wd == 5:
+        return True
+    if wd == 4 and dt.hour >= close_hour:
+        return True
+    if wd == 6 and dt.hour < close_hour:
+        return True
+    return False
+
+
+def compute_trading_hours_between(start_utc: datetime, end_utc: datetime) -> float:
+    """
+    Вычисляет количество ТОРГОВЫХ часов между start_utc и end_utc,
+    исключая 48-часовые окна выходного закрытия Forex (с учётом US DST).
+    """
+    s = _to_utc(start_utc)
+    e = _to_utc(end_utc)
+    if e <= s:
+        return 0.0
+
+    total_sec = (e - s).total_seconds()
+    closed_sec = 0.0
+
+    # Идём по пятницам, покрывающим интервал [s - 7d, e]
+    monday = (s - timedelta(days=s.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    fri_date = monday + timedelta(days=4)
+    if fri_date > s + timedelta(days=7):
+        fri_date -= timedelta(days=7)
+    # Также проверим предыдущую пятницу, если s приходится на выходные (Сб/Вс)
+    fri_cursor = fri_date - timedelta(days=7)
+
+    while fri_cursor < e:
+        close_h = get_forex_ny_close_hour_utc(fri_cursor + timedelta(hours=12))
+        fri_close = fri_cursor + timedelta(hours=close_h)
+        sun_open = fri_close + timedelta(hours=48)
+        ov_start = max(s, fri_close)
+        ov_end = min(e, sun_open)
+        if ov_end > ov_start:
+            closed_sec += (ov_end - ov_start).total_seconds()
+        fri_cursor += timedelta(days=7)
+
+    return max(0.0, (total_sec - closed_sec) / 3600.0)
+
+
 def get_market_session(now_utc: Optional[datetime] = None) -> str:
     """
-    Определяет текущую торговую сессию Forex по UTC:
-    - WEEKEND:  Пт >= 22:00 UTC .. Вс < 22:00 UTC
-    - ROLLOVER: 21:00 <= hour < 23:00 UTC в будни (и Вс 22:00–23:00 UTC)
-    - ASIAN:    00:00–07:00 UTC (и 23:00–24:00 UTC)
+    Определяет текущую торговую сессию Forex по UTC (с учётом US DST для закрытия NY/ролловера):
+    - WEEKEND:  Пт >= NY_close .. Вс < NY_close (21:00 UTC летом / 22:00 UTC зимой)
+    - ROLLOVER: [NY_close - 1h .. NY_close + 1h) в будни и [NY_close .. NY_close + 1h) в Вс
+    - ASIAN:    после ролловера .. 07:00 UTC
     - LONDON:   07:00–12:00 UTC
     - OVERLAP:  12:00–16:00 UTC (пик ликвидности Лондон + Нью-Йорк)
-    - NEW_YORK: 16:00–21:00 UTC
+    - NEW_YORK: 16:00 .. начало ролловера
     """
     dt = _to_utc(now_utc)
-    wd = dt.weekday()  # Mon=0 .. Fri=4, Sat=5, Sun=6
-    hour = dt.hour
-
-    # Выходные: с пятницы 22:00 UTC до воскресенья 22:00 UTC
-    if wd == 5 or (wd == 4 and hour >= 22) or (wd == 6 and hour < 22):
+    if is_forex_weekend_closed(dt):
         return "WEEKEND"
 
-    # Банковский ролловер: 21:00–23:00 UTC в будни и 22:00–23:00 UTC в воскресенье
-    if 21 <= hour < 23:
+    hour = dt.hour
+    close_h = get_forex_ny_close_hour_utc(dt)  # 21 (EDT) или 22 (EST)
+    rollover_start = close_h - 1               # 20 (EDT) или 21 (EST)
+    rollover_end = close_h + 1                 # 22 (EDT) или 23 (EST)
+
+    if rollover_start <= hour < rollover_end:
         return "ROLLOVER"
 
-    if hour >= 23 or hour < 7:
+    if hour >= rollover_end or hour < 7:
         return "ASIAN"
     if 7 <= hour < 12:
         return "LONDON"
@@ -180,20 +338,22 @@ def is_tradable_session(
     Проверяет, разрешена ли торговля в текущую сессию.
     Возвращает (allowed, session_name, reason).
     """
-    session = get_market_session(now_utc)
+    dt = _to_utc(now_utc)
+    session = get_market_session(dt)
+    close_h = get_forex_ny_close_hour_utc(dt)
 
     if session == "WEEKEND" and block_weekend:
         return (
             False,
             session,
-            "Рынок Forex закрыт на выходные (Пт 22:00 — Вс 22:00 UTC)",
+            f"Рынок Forex закрыт на выходные (Пт {close_h:02d}:00 — Вс {close_h:02d}:00 UTC)",
         )
 
     if session == "ROLLOVER" and block_rollover:
         return (
             False,
             session,
-            "Окно банковского ролловера (21:00–23:00 UTC): расширенные спреды и низкая ликвидность",
+            f"Окно банковского ролловера ({close_h - 1:02d}:00–{close_h + 1:02d}:00 UTC): расширенные спреды и низкая ликвидность",
         )
 
     return (True, session, f"Торговая сессия {session} активна")

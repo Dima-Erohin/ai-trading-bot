@@ -1,11 +1,17 @@
 import inspect
 import logging
 import math
+import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import config
-from market_regime import get_spread_pips
+from market_regime import (
+    compute_trading_hours_between,
+    get_market_session,
+    get_spread_pips,
+    strip_broker_suffix,
+)
 
 logger = logging.getLogger("TradeManager")
 
@@ -105,11 +111,8 @@ def _to_optional_float(value: Any) -> Optional[float]:
 
 
 def _normalize_ticker_key(ticker: str) -> str:
-    """Нормализует тикер для сопоставления ('EUR/USD', 'EURUSD', 'EURUSD=X')."""
-    clean = str(ticker or "").strip().upper().replace("/", "")
-    if len(clean) == 6 and not clean.endswith("=X"):
-        clean = f"{clean}=X"
-    return clean
+    """Нормализует тикер для сопоставления ('EUR/USD', 'EURUSDm', 'EURUSD=X', 'XAUUSD.m', 'US500')."""
+    return strip_broker_suffix(ticker)
 
 
 def _extract_quote_prices(
@@ -217,6 +220,7 @@ class TradeManager:
             else getattr(config, "NEWS_BLOCK_AFTER_HOURS", getattr(config, "NEWS_AFTER_HOURS", None))
         )
         self._manual_paused: bool = False
+        self._lock = threading.RLock()
 
     def _maybe_reset_daily_state(self, now: datetime) -> None:
         """Сбрасывает дневную статистику в SQLite при наступлении нового дня UTC (если broker.db доступен)."""
@@ -283,38 +287,60 @@ class TradeManager:
 
     def pause(self, reason: str = "MANUAL: Пауза пользователем") -> None:
         """Ставит открытие новых сделок на паузу (сопровождение открытых позиций продолжается)."""
-        self._manual_paused = True
-        norm_reason = reason if str(reason).strip().upper().startswith("MANUAL") else f"MANUAL: {reason}"
-        db = getattr(self.broker, "db", None)
-        if db is not None and callable(getattr(db, "update_account_state", None)):
-            db.update_account_state(
-                is_paused=True,
-                pause_reason=norm_reason,
-                updated_at_utc=_to_utc(),
-            )
+        with self._lock:
+            self._manual_paused = True
+            norm_reason = reason if str(reason).strip().upper().startswith("MANUAL") else f"MANUAL: {reason}"
+            db = getattr(self.broker, "db", None)
+            if db is not None and callable(getattr(db, "update_account_state", None)):
+                db.update_account_state(
+                    is_paused=True,
+                    pause_reason=norm_reason,
+                    updated_at_utc=_to_utc(),
+                )
 
-    def resume(self) -> None:
-        """Снимает ручную/дневную паузу торговли."""
-        self._manual_paused = False
-        db = getattr(self.broker, "db", None)
-        if db is not None and callable(getattr(db, "update_account_state", None)):
-            db.update_account_state(
-                is_paused=False,
-                pause_reason=None,
-                updated_at_utc=_to_utc(),
-            )
+    def resume(self, reset_kill_switch: bool = True) -> None:
+        """
+        Снимает ручную/дневную паузу торговли.
+        При reset_kill_switch=True сбрасывает consecutive_losses и обновляет базовый дневной баланс,
+        чтобы RiskManager.check_kill_switch() не продолжал блокировать сделки после ручного /resume.
+        """
+        with self._lock:
+            self._manual_paused = False
+            db = getattr(self.broker, "db", None)
+            if db is not None and callable(getattr(db, "update_account_state", None)):
+                now = _to_utc()
+                if reset_kill_switch:
+                    state = self.broker.get_account_info() or {}
+                    cur_bal = float(state.get("equity") or state.get("balance") or state.get("daily_start_balance") or 0.0)
+                    kwargs: Dict[str, Any] = {
+                        "is_paused": False,
+                        "pause_reason": None,
+                        "consecutive_losses": 0,
+                        "daily_pnl": 0.0,
+                        "updated_at_utc": now,
+                    }
+                    if cur_bal > 0.0:
+                        kwargs["daily_start_balance"] = cur_bal
+                    db.update_account_state(**kwargs)
+                else:
+                    db.update_account_state(
+                        is_paused=False,
+                        pause_reason=None,
+                        updated_at_utc=now,
+                    )
 
     def get_status(self) -> Dict[str, Any]:
         """Возвращает агрегированный снимок состояния счета, позиций и ордеров."""
-        state = dict(self.broker.get_account_info() or {})
-        open_positions = list(self.broker.get_open_positions() or [])
-        pending_orders = list(self.broker.get_pending_orders() or [])
-        state["is_paused"] = bool(self._manual_paused or state.get("is_paused", False))
-        state["open_positions"] = open_positions
-        state["pending_orders"] = pending_orders
-        state["open_positions_count"] = len(open_positions)
-        state["pending_orders_count"] = len(pending_orders)
-        return state
+        with self._lock:
+            state = dict(self.broker.get_account_info() or {})
+            open_positions = list(self.broker.get_open_positions() or [])
+            pending_orders = list(self.broker.get_pending_orders() or [])
+            state["is_paused"] = bool(self._manual_paused or state.get("is_paused", False))
+            state["open_positions"] = open_positions
+            state["pending_orders"] = pending_orders
+            state["open_positions_count"] = len(open_positions)
+            state["pending_orders_count"] = len(pending_orders)
+            return state
 
     def _check_news_filter(self, ticker: str, now: datetime) -> Tuple[bool, str]:
         """Вызывает news_filter.is_currency_blocked_by_news с учетом сигнатуры реализации."""
@@ -377,19 +403,24 @@ class TradeManager:
         now: datetime,
     ) -> List[Dict[str, Any]]:
         """
-        Закрывает открытые позиции с exit_reason='REVERSAL', если по тому же тикеру пришел
-        противоположный сигнал LONG/SHORT с directional_consensus >= reversal_consensus_threshold.
+        Закрывает открытые позиции и отменяет встречные PENDING лимитки с причиной 'REVERSAL',
+        если по тому же тикеру пришел сильный противоположный макро-сигнал
+        (LONG/SHORT, включая WAIT_PULLBACK/NEUTRAL с macro_direction и консенсусом >= threshold).
         """
         events: List[Dict[str, Any]] = []
         open_positions = list(self.broker.get_open_positions() or [])
-        if not open_positions:
+        pending_orders = list(self.broker.get_pending_orders() or [])
+        if not open_positions and not pending_orders:
             return events
 
-        # Сопоставляем тикер -> самый сильный сигнал разворота (LONG/SHORT)
+        # Сопоставляем тикер -> самый сильный сигнал разворота (учитываем macro_direction/direction/action)
         reversal_signals: Dict[str, Tuple[str, float, Dict[str, Any]]] = {}
         for sig in signals:
             action = str(sig.get("action", "")).strip().upper()
-            if action not in ("LONG", "SHORT"):
+            macro_dir = str(
+                sig.get("macro_direction") or sig.get("direction") or (action if action in ("LONG", "SHORT") else "")
+            ).strip().upper()
+            if macro_dir not in ("LONG", "SHORT"):
                 continue
             ticker = str(sig.get("ticker", "")).strip()
             if not ticker:
@@ -403,11 +434,55 @@ class TradeManager:
             key = _normalize_ticker_key(ticker)
             prev = reversal_signals.get(key)
             if prev is None or consensus > prev[1]:
-                reversal_signals[key] = (action, consensus, sig)
+                reversal_signals[key] = (macro_dir, consensus, sig)
 
         if not reversal_signals:
             return events
 
+        # 1. Отменяем встречные отложенные лимитки
+        for order in pending_orders:
+            ord_ticker = str(order.get("ticker", "")).strip()
+            ord_dir = str(order.get("direction", "")).strip().upper()
+            match = reversal_signals.get(_normalize_ticker_key(ord_ticker))
+            if match is None:
+                continue
+            sig_dir, sig_consensus, _ = match
+            if ord_dir in ("LONG", "SHORT") and ord_dir != sig_dir:
+                order_id = order["id"]
+                symbol = str(order.get("symbol") or _get_display_symbol(ord_ticker))
+                try:
+                    if self.broker.cancel_order(order_id, "REVERSAL", now_utc=now):
+                        msg = f"[REVERSAL] Отменена встречная лимитка {ord_dir} {symbol} (#{order_id}) при развороте в {sig_dir}"
+                        logger.info(msg)
+                        events.append(
+                            _make_event(
+                                "ORDER_CANCELLED",
+                                ord_ticker,
+                                symbol,
+                                msg,
+                                {
+                                    "order_id": order_id,
+                                    "direction": ord_dir,
+                                    "opposing_action": sig_dir,
+                                    "directional_consensus": sig_consensus,
+                                    "reason": "REVERSAL",
+                                },
+                            )
+                        )
+                except Exception as exc:
+                    err_msg = f"[ERROR] Ошибка REVERSAL отмены лимитки {symbol} (#{order_id}): {exc}"
+                    logger.error(err_msg)
+                    events.append(
+                        _make_event(
+                            "ORDER_ERROR",
+                            ord_ticker,
+                            symbol,
+                            err_msg,
+                            {"operation": "REVERSAL_CANCEL", "order_id": order_id, "error": str(exc)},
+                        )
+                    )
+
+        # 2. Закрываем встречные открытые позиции
         positions_to_close: List[Tuple[Dict[str, Any], str, float, Dict[str, Any]]] = []
         for pos in open_positions:
             pos_ticker = str(pos.get("ticker", "")).strip()
@@ -471,291 +546,343 @@ class TradeManager:
 
         return events
 
+    def _reconcile_broker(self, now: datetime) -> List[Dict[str, Any]]:
+        """Выполняет синхронизацию состояния брокера (MT5 -> SQLite), если поддерживается."""
+        reconcile_fn = getattr(self.broker, "reconcile_state", None)
+        if not callable(reconcile_fn):
+            return []
+        try:
+            return list(reconcile_fn(now_utc=now) or [])
+        except Exception as exc:
+            logger.warning(f"[TradeManager] Ошибка reconcile_state брокера: {exc}")
+            return []
+
     def process_ai_signals(
         self,
         signals: List[Dict[str, Any]],
         now_utc: Optional[datetime] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Обрабатывает пачку AI-сигналов:
-        1. Опциональная защита от разворота по открытым позициям (REVERSAL).
-        2. Проверка новостного фильтра и риск-менеджера (с обновлением позиций/ордеров после каждого ордера).
+        Обрабатывает пачку AI-сигналов (потокобезопасно под self._lock):
+        0. Синхронизация состояния брокера (MT5 -> SQLite).
+        1. Опциональная защита от разворота по открытым позициям и лимиткам (REVERSAL).
+        2. Проверка уверенности (включая WAIT_PULLBACK), новостного фильтра и риск-менеджера.
         3. Выставление Market (LONG/SHORT) и Limit (WAIT_PULLBACK) ордеров.
         """
         if not signals:
             return []
 
-        now = _to_utc(now_utc)
-        self._maybe_reset_daily_state(now)
-        events: List[Dict[str, Any]] = []
+        with self._lock:
+            now = _to_utc(now_utc)
+            self._maybe_reset_daily_state(now)
+            events: List[Dict[str, Any]] = []
 
-        # 1. Защита от разворота до открытия новых позиций
-        rev_events = self._apply_reversal_protection(signals, now)
-        events.extend(rev_events)
-        if any(e.get("type") == "POSITION_CLOSED" for e in rev_events):
-            ks_ev = self._maybe_trigger_kill_switch(now)
-            if ks_ev is not None:
-                events.append(ks_ev)
+            # 0. Синхронизируем состояние брокера перед принятием решений
+            sync_events = self._reconcile_broker(now)
+            events.extend(sync_events)
 
-        # Получаем актуальное состояние счета, позиций и ордеров
-        account_state = self.broker.get_account_info() or {}
-        open_positions = list(self.broker.get_open_positions() or [])
-        pending_orders = list(self.broker.get_pending_orders() or [])
+            # 1. Защита от разворота до открытия новых позиций
+            rev_events = self._apply_reversal_protection(signals, now)
+            events.extend(rev_events)
+            if any(e.get("type") == "POSITION_CLOSED" for e in events):
+                ks_ev = self._maybe_trigger_kill_switch(now)
+                if ks_ev is not None:
+                    events.append(ks_ev)
 
-        for sig in signals:
-            action = str(sig.get("action", "")).strip().upper()
-            if action not in ("LONG", "SHORT", "WAIT_PULLBACK"):
-                continue
+            # Получаем актуальное состояние счета, позиций и ордеров
+            account_state = self.broker.get_account_info() or {}
+            open_positions = list(self.broker.get_open_positions() or [])
+            pending_orders = list(self.broker.get_pending_orders() or [])
+            min_conf = float(getattr(config, "MIN_CONFIDENCE_SCORE", 60.0))
 
-            ticker = str(sig.get("ticker", "")).strip()
-            if not ticker:
-                continue
-            symbol = str(sig.get("symbol") or _get_display_symbol(ticker))
-
-            if not _is_valid_price(sig.get("stop_loss")) or not _is_valid_price(sig.get("take_profit")):
-                logger.warning(f"[TradeManager] Пропуск {symbol} ({action}): невалидные SL/TP.")
-                continue
-
-            stop_loss = float(sig["stop_loss"])
-            take_profit = float(sig["take_profit"])
-            raw_entry = _to_optional_float(sig.get("entry_price"))
-            pullback_entry = _to_optional_float(sig.get("pullback_entry"))
-
-            if action in ("LONG", "SHORT"):
-                if not _is_valid_price(raw_entry):
-                    logger.warning(f"[TradeManager] Пропуск {symbol} ({action}): невалидный entry_price.")
-                    continue
-                direction = action
-                order_entry = float(raw_entry)
-                if direction == "LONG" and not (stop_loss < order_entry < take_profit):
-                    logger.warning(f"[TradeManager] Пропуск {symbol} (LONG): нарушена геометрия SL < Entry < TP.")
-                    continue
-                if direction == "SHORT" and not (take_profit < order_entry < stop_loss):
-                    logger.warning(f"[TradeManager] Пропуск {symbol} (SHORT): нарушена геометрия TP < Entry < SL.")
-                    continue
-            else:
-                # WAIT_PULLBACK
-                if not _is_valid_price(pullback_entry):
-                    logger.warning(f"[TradeManager] Пропуск {symbol} (WAIT_PULLBACK): невалидный pullback_entry.")
-                    continue
-                ref_entry = float(raw_entry) if _is_valid_price(raw_entry) else float(pullback_entry)
-                if take_profit > ref_entry:
-                    direction = "LONG"
-                elif take_profit < ref_entry:
-                    direction = "SHORT"
-                else:
-                    logger.warning(f"[TradeManager] Пропуск {symbol} (WAIT_PULLBACK): TP равен entry_price.")
+            for sig in signals:
+                action = str(sig.get("action", "")).strip().upper()
+                if action not in ("LONG", "SHORT", "WAIT_PULLBACK"):
                     continue
 
-                order_entry = float(pullback_entry)
-                if direction == "LONG" and not (stop_loss < order_entry < take_profit):
-                    logger.warning(f"[TradeManager] Пропуск {symbol} (WAIT_PULLBACK LONG): нарушена геометрия SL < Limit < TP.")
+                ticker = str(sig.get("ticker", "")).strip()
+                if not ticker:
                     continue
-                if direction == "SHORT" and not (take_profit < order_entry < stop_loss):
-                    logger.warning(f"[TradeManager] Пропуск {symbol} (WAIT_PULLBACK SHORT): нарушена геометрия TP < Limit < SL.")
-                    continue
+                symbol = str(sig.get("symbol") or _get_display_symbol(ticker))
 
-            # Проверка новостного фильтра
-            if self.news_filter is not None:
-                blocked, news_reason = self._check_news_filter(ticker, now)
-                if blocked:
-                    msg = f"[NEWS BLOCK] {symbol} ({action}): {news_reason}"
-                    logger.info(msg)
-                    events.append(
-                        _make_event(
-                            "SIGNAL_BLOCKED_NEWS",
-                            ticker,
-                            symbol,
-                            msg,
-                            {"action": action, "direction": direction, "reason": news_reason},
-                        )
-                    )
+                # Защитная проверка уверенности (включая WAIT_PULLBACK) и predicted_stop_hit
+                sig_conf = _to_optional_float(sig.get("confidence_score"))
+                if sig_conf is not None and sig_conf < min_conf:
+                    logger.info(f"[TradeManager] Пропуск {symbol} ({action}): уверенность {sig_conf:.1f}% < {min_conf:.0f}%.")
+                    continue
+                if bool(sig.get("predicted_stop_hit", False)):
+                    logger.info(f"[TradeManager] Пропуск {symbol} ({action}): predicted_stop_hit=True.")
                     continue
 
-            # Расчет спреда и SL в пипсах для оценки риска
-            pip_size = _get_pip_size(ticker)
-            decimals = _get_price_decimals(symbol)
-            spread_pips = (
-                float(sig["spread_pips"])
-                if sig.get("spread_pips") is not None
-                else float(get_spread_pips(ticker))
-            )
+                if not _is_valid_price(sig.get("stop_loss")) or not _is_valid_price(sig.get("take_profit")):
+                    logger.warning(f"[TradeManager] Пропуск {symbol} ({action}): невалидные SL/TP.")
+                    continue
 
-            if action in ("LONG", "SHORT") and _to_optional_float(sig.get("risk_pips")) is not None and float(sig["risk_pips"]) > 0:
-                sl_pips = float(sig["risk_pips"])
-            else:
-                raw_sl_pips = abs(order_entry - stop_loss) / pip_size
-                sl_pips = round(max(raw_sl_pips + max(spread_pips, 0.0), 0.1), 1)
+                stop_loss = float(sig["stop_loss"])
+                take_profit = float(sig["take_profit"])
+                raw_entry = _to_optional_float(sig.get("entry_price"))
+                pullback_entry = _to_optional_float(sig.get("pullback_entry"))
 
-            # Оценка RiskManager
-            approval = self.risk_manager.evaluate_trade_approval(
-                ticker=ticker,
-                entry_price=order_entry,
-                sl_pips=sl_pips,
-                account_state=account_state,
-                open_positions=open_positions,
-                pending_orders=pending_orders,
-            ) or {}
-
-            approved = bool(approval.get("approved", False))
-            reject_reason = str(approval.get("reason") or "Отклонено риск-менеджером")
-            if approved and (self._manual_paused or account_state.get("is_paused")):
-                approved = False
-                reject_reason = str(account_state.get("pause_reason") or "Торговля на паузе")
-
-            lot_size = float(approval.get("lot_size") or 0.0)
-            risk_amount = float(approval.get("risk_amount") or 0.0)
-
-            if not approved or lot_size <= 0.0:
-                if approved and lot_size <= 0.0:
-                    reject_reason = "Рассчитанный лот <= 0"
-                msg = f"[RISK REJECT] {symbol} ({action}): {reject_reason}"
-                logger.info(msg)
-                events.append(
-                    _make_event(
-                        "SIGNAL_REJECTED_RISK",
-                        ticker,
-                        symbol,
-                        msg,
-                        {
-                            "action": action,
-                            "direction": direction,
-                            "reason": reject_reason,
-                            "lot_size": lot_size,
-                            "risk_amount": risk_amount,
-                        },
-                    )
-                )
-                continue
-
-            meta = {
-                "signal_action": action,
-                "rank": sig.get("rank"),
-                "confidence_score": sig.get("confidence_score"),
-                "risk_reward_ratio": sig.get("risk_reward_ratio"),
-                "pullback_rrr": sig.get("pullback_rrr"),
-                "directional_consensus": sig.get("directional_consensus"),
-                "reason": sig.get("reason"),
-            }
-
-            try:
                 if action in ("LONG", "SHORT"):
-                    order_res = self.broker.place_market_order(
-                        ticker=ticker,
-                        symbol=symbol,
-                        direction=direction,
-                        entry_price=order_entry,
-                        stop_loss=stop_loss,
-                        take_profit=take_profit,
-                        lot_size=lot_size,
-                        risk_amount=risk_amount,
-                        risk_pips=sl_pips,
-                        spread_pips=spread_pips,
-                        now_utc=now,
-                        meta=meta,
-                    )
-                    if not order_res or (isinstance(order_res, dict) and order_res.get("success") is False):
-                        raise RuntimeError(str(order_res))
-
-                    msg = (
-                        f"[MARKET] Открыт {direction} {symbol} @ {order_entry:.{decimals}f} | "
-                        f"SL: {stop_loss:.{decimals}f} | TP: {take_profit:.{decimals}f} | "
-                        f"Лот: {lot_size:.2f} | Риск: ${risk_amount:.2f} ({sl_pips:.1f}p)"
-                    )
-                    logger.info(msg)
-                    events.append(
-                        _make_event(
-                            "ORDER_FILLED",
-                            ticker,
-                            symbol,
-                            msg,
-                            {
-                                "order_type": "MARKET",
-                                "direction": direction,
-                                "price": order_entry,
-                                "entry_price": order_entry,
-                                "stop_loss": stop_loss,
-                                "take_profit": take_profit,
-                                "lots": lot_size,
-                                "lot_size": lot_size,
-                                "risk_amount": risk_amount,
-                                "risk_pips": sl_pips,
-                                "spread_pips": spread_pips,
-                                "reason": sig.get("reason") or "Market entry",
-                                "order": order_res,
-                            },
-                        )
-                    )
+                    if not _is_valid_price(raw_entry):
+                        logger.warning(f"[TradeManager] Пропуск {symbol} ({action}): невалидный entry_price.")
+                        continue
+                    direction = action
+                    order_entry = float(raw_entry)
+                    if direction == "LONG" and not (stop_loss < order_entry < take_profit):
+                        logger.warning(f"[TradeManager] Пропуск {symbol} (LONG): нарушена геометрия SL < Entry < TP.")
+                        continue
+                    if direction == "SHORT" and not (take_profit < order_entry < stop_loss):
+                        logger.warning(f"[TradeManager] Пропуск {symbol} (SHORT): нарушена геометрия TP < Entry < SL.")
+                        continue
                 else:
-                    expires_at = now + timedelta(hours=self.limit_order_ttl_hours)
-                    order_res = self.broker.place_limit_order(
-                        ticker=ticker,
-                        symbol=symbol,
-                        direction=direction,
-                        limit_price=order_entry,
-                        stop_loss=stop_loss,
-                        take_profit=take_profit,
-                        lot_size=lot_size,
-                        risk_amount=risk_amount,
-                        risk_pips=sl_pips,
-                        spread_pips=spread_pips,
-                        expires_at_utc=expires_at,
-                        now_utc=now,
-                        meta=meta,
-                    )
-                    if not order_res or (isinstance(order_res, dict) and order_res.get("success") is False):
-                        raise RuntimeError(str(order_res))
+                    # WAIT_PULLBACK
+                    if not _is_valid_price(pullback_entry):
+                        logger.warning(f"[TradeManager] Пропуск {symbol} (WAIT_PULLBACK): невалидный pullback_entry.")
+                        continue
+                    ref_entry = float(raw_entry) if _is_valid_price(raw_entry) else float(pullback_entry)
+                    if take_profit > ref_entry:
+                        direction = "LONG"
+                    elif take_profit < ref_entry:
+                        direction = "SHORT"
+                    else:
+                        logger.warning(f"[TradeManager] Пропуск {symbol} (WAIT_PULLBACK): TP равен entry_price.")
+                        continue
 
-                    msg = (
-                        f"[LIMIT] Выставлен {direction} Limit {symbol} @ {order_entry:.{decimals}f} | "
-                        f"SL: {stop_loss:.{decimals}f} | TP: {take_profit:.{decimals}f} | "
-                        f"Лот: {lot_size:.2f} | TTL до {expires_at.strftime('%H:%M UTC')}"
-                    )
-                    logger.info(msg)
-                    events.append(
-                        _make_event(
-                            "ORDER_PLACED",
-                            ticker,
-                            symbol,
-                            msg,
-                            {
-                                "order_type": "LIMIT",
-                                "direction": direction,
-                                "price": order_entry,
-                                "limit_price": order_entry,
-                                "stop_loss": stop_loss,
-                                "take_profit": take_profit,
-                                "lots": lot_size,
-                                "lot_size": lot_size,
-                                "risk_amount": risk_amount,
-                                "risk_pips": sl_pips,
-                                "spread_pips": spread_pips,
-                                "expires_at_utc": expires_at.isoformat(),
-                                "reason": f"Limit TTL {self.limit_order_ttl_hours:.1f}h",
-                                "order": order_res,
-                            },
+                    order_entry = float(pullback_entry)
+                    if direction == "LONG" and not (stop_loss < order_entry < take_profit):
+                        logger.warning(f"[TradeManager] Пропуск {symbol} (WAIT_PULLBACK LONG): нарушена геометрия SL < Limit < TP.")
+                        continue
+                    if direction == "SHORT" and not (take_profit < order_entry < stop_loss):
+                        logger.warning(f"[TradeManager] Пропуск {symbol} (WAIT_PULLBACK SHORT): нарушена геометрия TP < Limit < SL.")
+                        continue
+
+                # Проверка новостного фильтра
+                if self.news_filter is not None:
+                    blocked, news_reason = self._check_news_filter(ticker, now)
+                    if blocked:
+                        msg = f"[NEWS BLOCK] {symbol} ({action}): {news_reason}"
+                        logger.info(msg)
+                        events.append(
+                            _make_event(
+                                "SIGNAL_BLOCKED_NEWS",
+                                ticker,
+                                symbol,
+                                msg,
+                                {"action": action, "direction": direction, "reason": news_reason},
+                            )
                         )
-                    )
+                        continue
 
-                # Обязательно перечитываем позиции и отложенные ордера после каждой сделки
-                account_state = self.broker.get_account_info() or account_state
-                open_positions = list(self.broker.get_open_positions() or [])
-                pending_orders = list(self.broker.get_pending_orders() or [])
-
-            except Exception as exc:
-                err_msg = f"[ERROR] Ошибка выставления {action} {symbol}: {exc}"
-                logger.error(err_msg)
-                events.append(
-                    _make_event(
-                        "ORDER_ERROR",
-                        ticker,
-                        symbol,
-                        err_msg,
-                        {"action": action, "direction": direction, "error": str(exc)},
-                    )
+                # Расчет спреда и SL в пипсах для оценки риска
+                pip_size = _get_pip_size(ticker)
+                decimals = _get_price_decimals(symbol)
+                spread_pips = (
+                    float(sig["spread_pips"])
+                    if sig.get("spread_pips") is not None
+                    else float(get_spread_pips(ticker))
                 )
 
-        return events
+                if action in ("LONG", "SHORT") and _to_optional_float(sig.get("risk_pips")) is not None and float(sig["risk_pips"]) > 0:
+                    sl_pips = float(sig["risk_pips"])
+                else:
+                    raw_sl_pips = abs(order_entry - stop_loss) / pip_size
+                    sl_pips = round(max(raw_sl_pips + max(spread_pips, 0.0), 0.1), 1)
+
+                # Передаём живые спецификации символа от брокера (если поддерживаются)
+                sym_specs = None
+                specs_fn = getattr(self.broker, "get_symbol_risk_specs", None)
+                if callable(specs_fn):
+                    try:
+                        sym_specs = specs_fn(ticker)
+                    except Exception:
+                        sym_specs = None
+
+                eval_kwargs: Dict[str, Any] = {
+                    "ticker": ticker,
+                    "entry_price": order_entry,
+                    "sl_pips": sl_pips,
+                    "account_state": account_state,
+                    "open_positions": open_positions,
+                    "pending_orders": pending_orders,
+                }
+                try:
+                    if "symbol_specs" in inspect.signature(self.risk_manager.evaluate_trade_approval).parameters:
+                        eval_kwargs["symbol_specs"] = sym_specs
+                except (TypeError, ValueError):
+                    pass
+
+                approval = self.risk_manager.evaluate_trade_approval(**eval_kwargs) or {}
+
+                approved = bool(approval.get("approved", False))
+                reject_reason = str(approval.get("reason") or "Отклонено риск-менеджером")
+                if approved and (self._manual_paused or account_state.get("is_paused")):
+                    approved = False
+                    reject_reason = str(account_state.get("pause_reason") or "Торговля на паузе")
+
+                lot_size = float(approval.get("lot_size") or 0.0)
+                risk_amount = float(approval.get("risk_amount") or 0.0)
+
+                if not approved or lot_size <= 0.0:
+                    if approved and lot_size <= 0.0:
+                        reject_reason = "Рассчитанный лот <= 0"
+                    msg = f"[RISK REJECT] {symbol} ({action}): {reject_reason}"
+                    logger.info(msg)
+                    events.append(
+                        _make_event(
+                            "SIGNAL_REJECTED_RISK",
+                            ticker,
+                            symbol,
+                            msg,
+                            {
+                                "action": action,
+                                "direction": direction,
+                                "reason": reject_reason,
+                                "lot_size": lot_size,
+                                "risk_amount": risk_amount,
+                            },
+                        )
+                    )
+                    continue
+
+                meta = {
+                    "signal_action": action,
+                    "signal_market_price": float(raw_entry) if _is_valid_price(raw_entry) else order_entry,
+                    "rank": sig.get("rank"),
+                    "confidence_score": sig.get("confidence_score"),
+                    "risk_reward_ratio": sig.get("risk_reward_ratio"),
+                    "pullback_rrr": sig.get("pullback_rrr"),
+                    "directional_consensus": sig.get("directional_consensus"),
+                    "reason": sig.get("reason"),
+                }
+
+                try:
+                    if action in ("LONG", "SHORT"):
+                        order_res = self.broker.place_market_order(
+                            ticker=ticker,
+                            symbol=symbol,
+                            direction=direction,
+                            entry_price=order_entry,
+                            stop_loss=stop_loss,
+                            take_profit=take_profit,
+                            lot_size=lot_size,
+                            risk_amount=risk_amount,
+                            risk_pips=sl_pips,
+                            spread_pips=spread_pips,
+                            now_utc=now,
+                            meta=meta,
+                        )
+                        if not order_res or (isinstance(order_res, dict) and order_res.get("success") is False):
+                            raise RuntimeError(str(order_res))
+
+                        actual_entry = (
+                            _to_optional_float(order_res.get("fill_price"))
+                            or _to_optional_float(order_res.get("entry_price"))
+                            or order_entry
+                        ) if isinstance(order_res, dict) else order_entry
+                        actual_lot = (
+                            _to_optional_float(order_res.get("lot_size")) or lot_size
+                        ) if isinstance(order_res, dict) else lot_size
+
+                        msg = (
+                            f"[MARKET] Открыт {direction} {symbol} @ {actual_entry:.{decimals}f} | "
+                            f"SL: {stop_loss:.{decimals}f} | TP: {take_profit:.{decimals}f} | "
+                            f"Лот: {actual_lot:.2f} | Риск: ${risk_amount:.2f} ({sl_pips:.1f}p)"
+                        )
+                        logger.info(msg)
+                        events.append(
+                            _make_event(
+                                "ORDER_FILLED",
+                                ticker,
+                                symbol,
+                                msg,
+                                {
+                                    "order_type": "MARKET",
+                                    "direction": direction,
+                                    "price": actual_entry,
+                                    "entry_price": actual_entry,
+                                    "stop_loss": stop_loss,
+                                    "take_profit": take_profit,
+                                    "lots": actual_lot,
+                                    "lot_size": actual_lot,
+                                    "risk_amount": risk_amount,
+                                    "risk_pips": sl_pips,
+                                    "spread_pips": spread_pips,
+                                    "reason": sig.get("reason") or "Market entry",
+                                    "order": order_res,
+                                },
+                            )
+                        )
+                    else:
+                        expires_at = now + timedelta(hours=self.limit_order_ttl_hours)
+                        order_res = self.broker.place_limit_order(
+                            ticker=ticker,
+                            symbol=symbol,
+                            direction=direction,
+                            limit_price=order_entry,
+                            stop_loss=stop_loss,
+                            take_profit=take_profit,
+                            lot_size=lot_size,
+                            risk_amount=risk_amount,
+                            risk_pips=sl_pips,
+                            spread_pips=spread_pips,
+                            expires_at_utc=expires_at,
+                            now_utc=now,
+                            meta=meta,
+                        )
+                        if not order_res or (isinstance(order_res, dict) and order_res.get("success") is False):
+                            raise RuntimeError(str(order_res))
+
+                        msg = (
+                            f"[LIMIT] Выставлен {direction} Limit {symbol} @ {order_entry:.{decimals}f} | "
+                            f"SL: {stop_loss:.{decimals}f} | TP: {take_profit:.{decimals}f} | "
+                            f"Лот: {lot_size:.2f} | TTL до {expires_at.strftime('%H:%M UTC')}"
+                        )
+                        logger.info(msg)
+                        events.append(
+                            _make_event(
+                                "ORDER_PLACED",
+                                ticker,
+                                symbol,
+                                msg,
+                                {
+                                    "order_type": "LIMIT",
+                                    "direction": direction,
+                                    "price": order_entry,
+                                    "limit_price": order_entry,
+                                    "stop_loss": stop_loss,
+                                    "take_profit": take_profit,
+                                    "lots": lot_size,
+                                    "lot_size": lot_size,
+                                    "risk_amount": risk_amount,
+                                    "risk_pips": sl_pips,
+                                    "spread_pips": spread_pips,
+                                    "expires_at_utc": expires_at.isoformat(),
+                                    "reason": f"Limit TTL {self.limit_order_ttl_hours:.1f}h",
+                                    "order": order_res,
+                                },
+                            )
+                        )
+
+                    # Обязательно перечитываем позиции и отложенные ордера после каждой сделки
+                    account_state = self.broker.get_account_info() or account_state
+                    open_positions = list(self.broker.get_open_positions() or [])
+                    pending_orders = list(self.broker.get_pending_orders() or [])
+
+                except Exception as exc:
+                    err_msg = f"[ERROR] Ошибка выставления {action} {symbol}: {exc}"
+                    logger.error(err_msg)
+                    events.append(
+                        _make_event(
+                            "ORDER_ERROR",
+                            ticker,
+                            symbol,
+                            err_msg,
+                            {"action": action, "direction": direction, "error": str(exc)},
+                        )
+                    )
+
+            return events
 
     def _fill_limit_order(self, order: Dict[str, Any], now: datetime) -> Any:
         """Исполняет лимитный ордер через broker.fill_limit_order (если есть) или market + cancel."""
@@ -805,9 +932,11 @@ class TradeManager:
         pending_orders: List[Dict[str, Any]],
         quotes: Dict[str, Dict[str, Any]],
         now: datetime,
+        allow_client_triggers: bool = True,
     ) -> List[Dict[str, Any]]:
-        """Проверяет TTL, исполнение и уход цены >= 50% к TP для отложенных лимитных ордеров."""
+        """Проверяет TTL (в торговых часах), клиентское исполнение (только Paper) и уход цены >= 50% к TP."""
         events: List[Dict[str, Any]] = []
+        server_managed_limits = bool(getattr(self.broker, "manages_limit_orders_on_server", False))
 
         for order in pending_orders:
             order_id = order["id"]
@@ -818,139 +947,156 @@ class TradeManager:
             take_profit = float(order["take_profit"])
             stop_loss = float(order["stop_loss"])
             decimals = _get_price_decimals(symbol)
+            meta = order.get("meta") or {}
 
-            # 1. Истечение срока жизни (TTL)
-            expires_at = _parse_utc_datetime(order.get("expires_at_utc"))
-            if expires_at is not None and now >= expires_at:
-                cancelled = self.broker.cancel_order(order_id, "EXPIRED_TTL", now_utc=now)
-                if cancelled:
-                    msg = f"[CANCEL] Лимитка {direction} {symbol} (#{order_id}) отменена: EXPIRED_TTL"
-                    logger.info(msg)
-                    events.append(
-                        _make_event(
-                            "ORDER_CANCELLED",
-                            ticker,
-                            symbol,
-                            msg,
-                            {
-                                "order_id": order_id,
-                                "order_type": "LIMIT",
-                                "direction": direction,
-                                "price": entry_price,
-                                "entry_price": entry_price,
-                                "reason": "EXPIRED_TTL",
-                            },
+            try:
+                # 1. Истечение срока жизни (TTL считается в торговых часах без выходных)
+                created_at = _parse_utc_datetime(order.get("created_at_utc"))
+                expires_at = _parse_utc_datetime(order.get("expires_at_utc"))
+                ttl_expired = False
+                if created_at is not None:
+                    ttl_expired = compute_trading_hours_between(created_at, now) + 1e-9 >= self.limit_order_ttl_hours
+                elif expires_at is not None:
+                    ttl_expired = now >= expires_at
+
+                if ttl_expired:
+                    cancelled = self.broker.cancel_order(order_id, "EXPIRED_TTL", now_utc=now)
+                    if cancelled:
+                        msg = f"[CANCEL] Лимитка {direction} {symbol} (#{order_id}) отменена: EXPIRED_TTL"
+                        logger.info(msg)
+                        events.append(
+                            _make_event(
+                                "ORDER_CANCELLED",
+                                ticker,
+                                symbol,
+                                msg,
+                                {
+                                    "order_id": order_id,
+                                    "order_type": "LIMIT",
+                                    "direction": direction,
+                                    "price": entry_price,
+                                    "entry_price": entry_price,
+                                    "reason": "EXPIRED_TTL",
+                                },
+                            )
                         )
+                    continue
+
+                quote = quotes.get(ticker)
+                if not quote:
+                    logger.warning(f"[TradeManager] Нет котировки для лимитки {symbol} (#{order_id}).")
+                    continue
+
+                bid, ask, mid, high, low = _extract_quote_prices(quote)
+                bar_ts = _parse_utc_datetime(quote.get("bar_timestamp_utc"))
+                # Не используем high/low минутной/5m свечи, которая началась ДО создания ордера!
+                use_bar_extremes = (bar_ts is None or created_at is None or bar_ts >= created_at)
+                spread_est = max(0.0, (ask - bid)) if (ask is not None and bid is not None) else 0.0
+
+                # 2. Проверка касания цены лимитного входа — ТОЛЬКО для клиентских брокеров (PaperBroker)!
+                # Для MT5Broker лимитки исполняются сервером MT5 и синхронизируются в reconcile_state(),
+                # что полностью исключает двойное открытие позиций!
+                if not server_managed_limits and allow_client_triggers:
+                    if direction == "LONG":
+                        # BUY LIMIT исполняется по Ask <= limit_price (bar low в Bid -> Ask_low = low + spread)
+                        ask_low = (low + spread_est) if (use_bar_extremes and low is not None) else None
+                        reached_limit = (ask is not None and ask <= entry_price) or (
+                            ask_low is not None and ask_low <= entry_price
+                        )
+                    elif direction == "SHORT":
+                        # SELL LIMIT исполняется по Bid >= limit_price
+                        bid_high = high if use_bar_extremes else None
+                        reached_limit = (bid is not None and bid >= entry_price) or (
+                            bid_high is not None and bid_high >= entry_price
+                        )
+                    else:
+                        continue
+
+                    if reached_limit:
+                        fill_res = self._fill_limit_order(order, now)
+                        if not fill_res or (isinstance(fill_res, dict) and fill_res.get("success") is False):
+                            raise RuntimeError(str(fill_res))
+                        msg = (
+                            f"[FILLED] Исполнен лимитный {direction} {symbol} (#{order_id}) "
+                            f"@ {entry_price:.{decimals}f} | SL: {stop_loss:.{decimals}f} | TP: {take_profit:.{decimals}f}"
+                        )
+                        logger.info(msg)
+                        events.append(
+                            _make_event(
+                                "ORDER_FILLED",
+                                ticker,
+                                symbol,
+                                msg,
+                                {
+                                    "order_id": order_id,
+                                    "order_type": "LIMIT",
+                                    "direction": direction,
+                                    "price": entry_price,
+                                    "entry_price": entry_price,
+                                    "stop_loss": stop_loss,
+                                    "take_profit": take_profit,
+                                    "lots": order.get("lot_size"),
+                                    "lot_size": order.get("lot_size"),
+                                    "reason": "FILLED",
+                                    "fill_result": fill_res,
+                                },
+                            )
+                        )
+                        continue
+
+                # 3. Отмена, если цена ушла >= 50% пути к TP от РЫНОЧНОЙ цены момента сигнала (а не от pullback_entry!)
+                signal_ref_px = _to_optional_float(meta.get("signal_market_price"))
+                base_px = signal_ref_px if (signal_ref_px is not None and signal_ref_px > 0) else entry_price
+                progress: Optional[float] = None
+                if direction == "LONG":
+                    tp_dist = take_profit - base_px
+                    cur_px = bid if bid is not None else mid
+                    if tp_dist > 0.0 and cur_px is not None:
+                        progress = (cur_px - base_px) / tp_dist
+                else:
+                    tp_dist = base_px - take_profit
+                    cur_px = ask if ask is not None else mid
+                    if tp_dist > 0.0 and cur_px is not None:
+                        progress = (base_px - cur_px) / tp_dist
+
+                if progress is not None and progress + 1e-9 >= self.limit_cancel_progress_pct:
+                    cancelled = self.broker.cancel_order(order_id, "MISSED_MOVE_50PCT", now_utc=now)
+                    if cancelled:
+                        msg = (
+                            f"[CANCEL] Лимитка {direction} {symbol} (#{order_id}) отменена: "
+                            f"MISSED_MOVE_50PCT (пройдено {progress:.0%} пути к TP)"
+                        )
+                        logger.info(msg)
+                        events.append(
+                            _make_event(
+                                "ORDER_CANCELLED",
+                                ticker,
+                                symbol,
+                                msg,
+                                {
+                                    "order_id": order_id,
+                                    "order_type": "LIMIT",
+                                    "direction": direction,
+                                    "price": entry_price,
+                                    "entry_price": entry_price,
+                                    "take_profit": take_profit,
+                                    "progress_pct": round(progress, 4),
+                                    "reason": "MISSED_MOVE_50PCT",
+                                },
+                            )
+                        )
+            except Exception as exc:
+                err_msg = f"[ERROR] Ошибка обработки лимитки {symbol} (#{order_id}): {exc}"
+                logger.error(err_msg)
+                events.append(
+                    _make_event(
+                        "ORDER_ERROR",
+                        ticker,
+                        symbol,
+                        err_msg,
+                        {"operation": "PENDING_ORDER_TICK", "order_id": order_id, "error": str(exc)},
                     )
-                continue
-
-            quote = quotes.get(ticker)
-            if not quote:
-                logger.warning(f"[TradeManager] Нет котировки для лимитки {symbol} (#{order_id}).")
-                continue
-
-            bid, ask, mid, high, low = _extract_quote_prices(quote)
-
-            # 2. Проверка касания цены лимитного входа
-            if direction == "LONG":
-                reached_limit = (low is not None and low <= entry_price) or (
-                    ask is not None and ask <= entry_price
                 )
-            elif direction == "SHORT":
-                reached_limit = (high is not None and high >= entry_price) or (
-                    bid is not None and bid >= entry_price
-                )
-            else:
-                continue
-
-            if reached_limit:
-                try:
-                    fill_res = self._fill_limit_order(order, now)
-                    if not fill_res or (isinstance(fill_res, dict) and fill_res.get("success") is False):
-                        raise RuntimeError(str(fill_res))
-                    msg = (
-                        f"[FILLED] Исполнен лимитный {direction} {symbol} (#{order_id}) "
-                        f"@ {entry_price:.{decimals}f} | SL: {stop_loss:.{decimals}f} | TP: {take_profit:.{decimals}f}"
-                    )
-                    logger.info(msg)
-                    events.append(
-                        _make_event(
-                            "ORDER_FILLED",
-                            ticker,
-                            symbol,
-                            msg,
-                            {
-                                "order_id": order_id,
-                                "order_type": "LIMIT",
-                                "direction": direction,
-                                "price": entry_price,
-                                "entry_price": entry_price,
-                                "stop_loss": stop_loss,
-                                "take_profit": take_profit,
-                                "lots": order.get("lot_size"),
-                                "lot_size": order.get("lot_size"),
-                                "reason": "FILLED",
-                                "fill_result": fill_res,
-                            },
-                        )
-                    )
-                except Exception as exc:
-                    err_msg = f"[ERROR] Ошибка исполнения лимитки {symbol} (#{order_id}): {exc}"
-                    logger.error(err_msg)
-                    events.append(
-                        _make_event(
-                            "ORDER_ERROR",
-                            ticker,
-                            symbol,
-                            err_msg,
-                            {"operation": "LIMIT_FILL", "order_id": order_id, "error": str(exc)},
-                        )
-                    )
-                continue
-
-            # 3. Отмена, если цена ушла >= 50% пути к TP без активации лимитки
-            progress: Optional[float] = None
-            if direction == "LONG":
-                tp_dist = take_profit - entry_price
-                candidates = [p for p in (high, bid) if p is not None]
-                if not candidates and mid is not None:
-                    candidates = [mid]
-                if tp_dist > 0.0 and candidates:
-                    progress = (max(candidates) - entry_price) / tp_dist
-            else:
-                tp_dist = entry_price - take_profit
-                candidates = [p for p in (low, ask) if p is not None]
-                if not candidates and mid is not None:
-                    candidates = [mid]
-                if tp_dist > 0.0 and candidates:
-                    progress = (entry_price - min(candidates)) / tp_dist
-
-            if progress is not None and progress + 1e-9 >= self.limit_cancel_progress_pct:
-                cancelled = self.broker.cancel_order(order_id, "MISSED_MOVE_50PCT", now_utc=now)
-                if cancelled:
-                    msg = (
-                        f"[CANCEL] Лимитка {direction} {symbol} (#{order_id}) отменена: "
-                        f"MISSED_MOVE_50PCT (пройдено {progress:.0%} пути к TP)"
-                    )
-                    logger.info(msg)
-                    events.append(
-                        _make_event(
-                            "ORDER_CANCELLED",
-                            ticker,
-                            symbol,
-                            msg,
-                            {
-                                "order_id": order_id,
-                                "order_type": "LIMIT",
-                                "direction": direction,
-                                "price": entry_price,
-                                "entry_price": entry_price,
-                                "take_profit": take_profit,
-                                "progress_pct": round(progress, 4),
-                                "reason": "MISSED_MOVE_50PCT",
-                            },
-                        )
-                    )
 
         return events
 
@@ -962,7 +1108,7 @@ class TradeManager:
         now: datetime,
         extra_data: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Закрывает открытую позицию у брокера и формирует событие POSITION_CLOSED."""
+        """Закрывает открытую позицию у брокера и формирует событие POSITION_CLOSED с фактической ценой выхода."""
         pos_id = pos["id"]
         ticker = str(pos["ticker"])
         symbol = str(pos.get("symbol") or _get_display_symbol(ticker))
@@ -970,18 +1116,22 @@ class TradeManager:
         decimals = _get_price_decimals(symbol)
 
         close_res = self.broker.close_position(pos_id, exit_price, exit_reason, now_utc=now)
+        actual_exit = (
+            _to_optional_float(close_res.get("exit_price")) or exit_price
+        ) if isinstance(close_res, dict) else exit_price
+
         msg = (
             f"[CLOSE:{exit_reason}] Закрыт {direction} {symbol} (#{pos_id}) "
-            f"@ {exit_price:.{decimals}f}"
+            f"@ {actual_exit:.{decimals}f}"
         )
         logger.info(msg)
         data: Dict[str, Any] = {
             "position_id": pos_id,
             "direction": direction,
             "entry_price": pos.get("entry_price"),
-            "price": exit_price,
-            "close_price": exit_price,
-            "exit_price": exit_price,
+            "price": actual_exit,
+            "close_price": actual_exit,
+            "exit_price": actual_exit,
             "exit_reason": exit_reason,
             "reason": exit_reason,
             "close_result": close_res,
@@ -1004,9 +1154,11 @@ class TradeManager:
         open_positions: List[Dict[str, Any]],
         quotes: Dict[str, Dict[str, Any]],
         now: datetime,
+        allow_client_triggers: bool = True,
     ) -> List[Dict[str, Any]]:
-        """Проверяет SL -> TP (консервативно), Time-Exit и перевод в Breakeven (+1.0 R)."""
+        """Проверяет SL -> TP (для клиентских брокеров), Time-Exit (торговые часы) и Breakeven (+1.0 R)."""
         events: List[Dict[str, Any]] = []
+        server_managed_sl_tp = bool(getattr(self.broker, "manages_sl_tp_on_server", False))
 
         for pos in open_positions:
             pos_id = pos["id"]
@@ -1014,190 +1166,137 @@ class TradeManager:
             symbol = str(pos.get("symbol") or _get_display_symbol(ticker))
             direction = str(pos["direction"]).upper()
 
-            quote = quotes.get(ticker)
-            if not quote:
-                logger.warning(f"[TradeManager] Нет котировки для открытой позиции {symbol} (#{pos_id}).")
-                continue
-
-            bid, ask, mid, high, low = _extract_quote_prices(quote)
-            entry_price = float(pos["entry_price"])
-            current_sl = float(pos["current_sl"])
-            initial_sl = float(pos.get("initial_sl", current_sl))
-            take_profit = float(pos["take_profit"])
-            breakeven_moved = bool(pos.get("breakeven_moved", False))
-            decimals = _get_price_decimals(symbol)
-
-            # 1. Консервативная проверка: SL проверяется строго ДО TP
-            if direction == "LONG":
-                sl_hit = (low is not None and low <= current_sl) or (bid is not None and bid <= current_sl)
-                if sl_hit:
-                    reason = "BREAKEVEN" if breakeven_moved else "SL"
-                    events.append(self._close_and_record(pos, current_sl, reason, now))
+            try:
+                quote = quotes.get(ticker)
+                if not quote:
+                    logger.warning(f"[TradeManager] Нет котировки для открытой позиции {symbol} (#{pos_id}).")
                     continue
 
-                tp_hit = (high is not None and high >= take_profit) or (bid is not None and bid >= take_profit)
-                if tp_hit:
-                    events.append(self._close_and_record(pos, take_profit, "TP", now))
-                    continue
+                bid, ask, mid, high, low = _extract_quote_prices(quote)
+                entry_price = float(pos["entry_price"])
+                current_sl = float(pos["current_sl"])
+                initial_sl = float(pos.get("initial_sl", current_sl))
+                take_profit = float(pos["take_profit"])
+                breakeven_moved = bool(pos.get("breakeven_moved", False))
+                decimals = _get_price_decimals(symbol)
+                opened_at = _parse_utc_datetime(pos.get("opened_at_utc"))
+                bar_ts = _parse_utc_datetime(quote.get("bar_timestamp_utc"))
+                use_bar_extremes = (bar_ts is None or opened_at is None or bar_ts >= opened_at)
+                spread_est = max(0.0, (ask - bid)) if (ask is not None and bid is not None) else 0.0
 
-            elif direction == "SHORT":
-                sl_hit = (high is not None and high >= current_sl) or (ask is not None and ask >= current_sl)
-                if sl_hit:
-                    reason = "BREAKEVEN" if breakeven_moved else "SL"
-                    events.append(self._close_and_record(pos, current_sl, reason, now))
-                    continue
+                # 1. Клиентская проверка SL -> TP (только для PaperBroker; у MT5 серверные SL/TP)
+                if not server_managed_sl_tp and allow_client_triggers:
+                    if direction == "LONG":
+                        # LONG закрывается по Bid
+                        bid_low = low if use_bar_extremes else None
+                        bid_high = high if use_bar_extremes else None
+                        sl_hit = (bid is not None and bid <= current_sl) or (bid_low is not None and bid_low <= current_sl)
+                        if sl_hit:
+                            reason = "BREAKEVEN" if breakeven_moved else "SL"
+                            events.append(self._close_and_record(pos, current_sl, reason, now))
+                            continue
 
-                tp_hit = (low is not None and low <= take_profit) or (ask is not None and ask <= take_profit)
-                if tp_hit:
-                    events.append(self._close_and_record(pos, take_profit, "TP", now))
-                    continue
-            else:
-                continue
+                        tp_hit = (bid is not None and bid >= take_profit) or (bid_high is not None and bid_high >= take_profit)
+                        if tp_hit:
+                            events.append(self._close_and_record(pos, take_profit, "TP", now))
+                            continue
 
-            # 2. Time-Exit (16h по умолчанию)
-            opened_at = _parse_utc_datetime(pos.get("opened_at_utc"))
-            if opened_at is not None:
-                held_hours = (now - opened_at).total_seconds() / 3600.0
-                if held_hours + 1e-9 >= self.max_hold_hours:
-                    exit_price = self._get_market_exit_price(ticker, direction, quotes, fallback_price=mid)
-                    if exit_price is not None:
-                        events.append(
-                            self._close_and_record(
-                                pos,
-                                exit_price,
-                                "TIME_EXIT",
-                                now,
-                                extra_data={"held_hours": round(held_hours, 2)},
-                            )
-                        )
+                    elif direction == "SHORT":
+                        # SHORT закрывается по Ask = Bid + spread
+                        ask_high = (high + spread_est) if (use_bar_extremes and high is not None) else None
+                        ask_low = (low + spread_est) if (use_bar_extremes and low is not None) else None
+                        sl_hit = (ask is not None and ask >= current_sl) or (ask_high is not None and ask_high >= current_sl)
+                        if sl_hit:
+                            reason = "BREAKEVEN" if breakeven_moved else "SL"
+                            events.append(self._close_and_record(pos, current_sl, reason, now))
+                            continue
+
+                        tp_hit = (ask is not None and ask <= take_profit) or (ask_low is not None and ask_low <= take_profit)
+                        if tp_hit:
+                            events.append(self._close_and_record(pos, take_profit, "TP", now))
+                            continue
+                    else:
                         continue
 
-            # 3. Перевод в безубыток (+1.0 R -> entry ± spread)
-            if not breakeven_moved:
-                initial_risk = (
-                    (entry_price - initial_sl) if direction == "LONG" else (initial_sl - entry_price)
-                )
-                ref_price = (bid if bid is not None else mid) if direction == "LONG" else (ask if ask is not None else mid)
-
-                if initial_risk > 0.0 and ref_price is not None:
-                    favorable_move = (
-                        (ref_price - entry_price) if direction == "LONG" else (entry_price - ref_price)
-                    )
-                    r_multiple = favorable_move / initial_risk
-                    if r_multiple + 1e-9 >= self.breakeven_trigger_r:
-                        pip_size = _get_pip_size(ticker)
-                        spread_pips = (
-                            float(pos["spread_pips"])
-                            if pos.get("spread_pips") is not None
-                            else float(get_spread_pips(ticker))
-                        )
-                        spread_price = max(0.0, spread_pips) * pip_size
-                        raw_be_sl = (
-                            (entry_price + spread_price)
-                            if direction == "LONG"
-                            else (entry_price - spread_price)
-                        )
-                        be_sl = round(raw_be_sl, decimals + 1)
-
-                        improves_sl = (be_sl > current_sl) if direction == "LONG" else (be_sl < current_sl)
-                        if improves_sl:
-                            updated = self.broker.modify_position_sl(pos_id, be_sl, breakeven_moved=True)
-                            if updated:
-                                msg = (
-                                    f"[BREAKEVEN] Позиция {direction} {symbol} (#{pos_id}) достигла "
-                                    f"+{r_multiple:.2f}R -> SL перенесен в {be_sl:.{decimals}f} (entry ± spread)"
+                # 2. Time-Exit (16 ТОРГОВЫХ часов по умолчанию — выходные исключаются!)
+                if opened_at is not None and allow_client_triggers:
+                    held_trading_hours = compute_trading_hours_between(opened_at, now)
+                    if held_trading_hours + 1e-9 >= self.max_hold_hours:
+                        exit_price = self._get_market_exit_price(ticker, direction, quotes, fallback_price=mid)
+                        if exit_price is not None:
+                            events.append(
+                                self._close_and_record(
+                                    pos,
+                                    exit_price,
+                                    "TIME_EXIT",
+                                    now,
+                                    extra_data={"held_hours": round(held_trading_hours, 2)},
                                 )
-                                logger.info(msg)
-                                events.append(
-                                    _make_event(
-                                        "BREAKEVEN_MOVED",
-                                        ticker,
-                                        symbol,
-                                        msg,
-                                        {
-                                            "position_id": pos_id,
-                                            "direction": direction,
-                                            "price": ref_price,
-                                            "entry_price": entry_price,
-                                            "old_sl": current_sl,
-                                            "new_sl": be_sl,
-                                            "stop_loss": be_sl,
-                                            "r_multiple": round(r_multiple, 3),
-                                            "spread_pips": spread_pips,
-                                            "reason": f"+{r_multiple:.2f}R -> entry ± spread",
-                                        },
+                            )
+                            continue
+
+                # 3. Перевод в безубыток (+1.0 R -> entry ± spread)
+                if not breakeven_moved:
+                    initial_risk = (
+                        (entry_price - initial_sl) if direction == "LONG" else (initial_sl - entry_price)
+                    )
+                    ref_price = (bid if bid is not None else mid) if direction == "LONG" else (ask if ask is not None else mid)
+
+                    if initial_risk > 0.0 and ref_price is not None:
+                        favorable_move = (
+                            (ref_price - entry_price) if direction == "LONG" else (entry_price - ref_price)
+                        )
+                        r_multiple = favorable_move / initial_risk
+                        if r_multiple + 1e-9 >= self.breakeven_trigger_r:
+                            pip_size = _get_pip_size(ticker)
+                            spread_pips = (
+                                float(pos["spread_pips"])
+                                if pos.get("spread_pips") is not None
+                                else float(get_spread_pips(ticker))
+                            )
+                            spread_price = max(0.0, spread_pips) * pip_size
+                            raw_be_sl = (
+                                (entry_price + spread_price)
+                                if direction == "LONG"
+                                else (entry_price - spread_price)
+                            )
+                            be_sl = round(raw_be_sl, decimals + 1)
+
+                            improves_sl = (
+                                (current_sl < be_sl < take_profit)
+                                if direction == "LONG"
+                                else (take_profit < be_sl < current_sl)
+                            )
+                            if improves_sl:
+                                updated = self.broker.modify_position_sl(pos_id, be_sl, breakeven_moved=True)
+                                if updated:
+                                    msg = (
+                                        f"[BREAKEVEN] Позиция {direction} {symbol} (#{pos_id}) достигла "
+                                        f"+{r_multiple:.2f}R -> SL перенесен в {be_sl:.{decimals}f} (entry ± spread)"
                                     )
-                                )
-
-        return events
-
-    def tick(self, now_utc: Optional[datetime] = None) -> List[Dict[str, Any]]:
-        """
-        Один цикл сопровождения всех активных лимитных ордеров и открытых позиций.
-        """
-        now = _to_utc(now_utc)
-        self._maybe_reset_daily_state(now)
-        pending_orders = list(self.broker.get_pending_orders() or [])
-        open_positions = list(self.broker.get_open_positions() or [])
-
-        tickers = list(
-            dict.fromkeys(
-                [str(o["ticker"]) for o in pending_orders if o.get("ticker")]
-                + [str(p["ticker"]) for p in open_positions if p.get("ticker")]
-            )
-        )
-        if not tickers:
-            return []
-
-        quotes = self.broker.get_quotes(tickers) or {}
-
-        events: List[Dict[str, Any]] = []
-        events.extend(self._process_pending_orders(pending_orders, quotes, now))
-        pos_events = self._process_open_positions(open_positions, quotes, now)
-        events.extend(pos_events)
-        if any(e.get("type") == "POSITION_CLOSED" for e in pos_events):
-            ks_ev = self._maybe_trigger_kill_switch(now)
-            if ks_ev is not None:
-                events.append(ks_ev)
-        return events
-
-    def emergency_close_all(self, now_utc: Optional[datetime] = None) -> List[Dict[str, Any]]:
-        """
-        Экстренно отменяет все отложенные ордера и закрывает все открытые позиции с exit_reason='MANUAL'.
-        """
-        now = _to_utc(now_utc)
-        events: List[Dict[str, Any]] = []
-
-        pending_orders = list(self.broker.get_pending_orders() or [])
-        open_positions = list(self.broker.get_open_positions() or [])
-
-        for order in pending_orders:
-            order_id = order["id"]
-            ticker = str(order.get("ticker", ""))
-            symbol = str(order.get("symbol") or _get_display_symbol(ticker))
-            direction = str(order.get("direction", "")).upper()
-            try:
-                cancelled = self.broker.cancel_order(order_id, "MANUAL", now_utc=now)
-                if cancelled:
-                    msg = f"[MANUAL] Отменен лимитный ордер {direction} {symbol} (#{order_id})"
-                    logger.info(msg)
-                    events.append(
-                        _make_event(
-                            "ORDER_CANCELLED",
-                            ticker,
-                            symbol,
-                            msg,
-                            {
-                                "order_id": order_id,
-                                "order_type": "LIMIT",
-                                "direction": direction,
-                                "price": order.get("entry_price"),
-                                "reason": "MANUAL",
-                            },
-                        )
-                    )
+                                    logger.info(msg)
+                                    events.append(
+                                        _make_event(
+                                            "BREAKEVEN_MOVED",
+                                            ticker,
+                                            symbol,
+                                            msg,
+                                            {
+                                                "position_id": pos_id,
+                                                "direction": direction,
+                                                "price": ref_price,
+                                                "entry_price": entry_price,
+                                                "old_sl": current_sl,
+                                                "new_sl": be_sl,
+                                                "stop_loss": be_sl,
+                                                "r_multiple": round(r_multiple, 3),
+                                                "spread_pips": spread_pips,
+                                                "reason": f"+{r_multiple:.2f}R -> entry ± spread",
+                                            },
+                                        )
+                                    )
             except Exception as exc:
-                err_msg = f"[ERROR] Ошибка экстренной отмены ордера {symbol} (#{order_id}): {exc}"
+                err_msg = f"[ERROR] Ошибка сопровождения позиции {symbol} (#{pos_id}): {exc}"
                 logger.error(err_msg)
                 events.append(
                     _make_event(
@@ -1205,52 +1304,157 @@ class TradeManager:
                         ticker,
                         symbol,
                         err_msg,
-                        {"operation": "MANUAL_CANCEL", "order_id": order_id, "error": str(exc)},
+                        {"operation": "OPEN_POSITION_TICK", "position_id": pos_id, "error": str(exc)},
                     )
                 )
 
-        if open_positions:
-            pos_tickers = list(dict.fromkeys(str(p["ticker"]) for p in open_positions if p.get("ticker")))
-            quotes: Dict[str, Dict[str, Any]] = {}
-            if pos_tickers:
-                try:
-                    quotes = self.broker.get_quotes(pos_tickers) or {}
-                except Exception as exc:
-                    logger.warning(f"[TradeManager] Не удалось получить котировки при emergency_close_all: {exc}")
-
-            for pos in open_positions:
-                pos_id = pos["id"]
-                ticker = str(pos.get("ticker", ""))
-                symbol = str(pos.get("symbol") or _get_display_symbol(ticker))
-                direction = str(pos.get("direction", "")).upper()
-                fallback_px = _to_optional_float(pos.get("entry_price"))
-                exit_price = self._get_market_exit_price(ticker, direction, quotes, fallback_price=fallback_px)
-                if exit_price is None:
-                    err_msg = f"[ERROR] Нет цены для экстренного закрытия {symbol} (#{pos_id})"
-                    logger.error(err_msg)
-                    events.append(
-                        _make_event(
-                            "ORDER_ERROR",
-                            ticker,
-                            symbol,
-                            err_msg,
-                            {"operation": "MANUAL_CLOSE", "position_id": pos_id, "error": "Missing quote"},
-                        )
-                    )
-                    continue
-                try:
-                    events.append(self._close_and_record(pos, exit_price, "MANUAL", now))
-                except Exception as exc:
-                    err_msg = f"[ERROR] Ошибка экстренного закрытия {symbol} (#{pos_id}): {exc}"
-                    logger.error(err_msg)
-                    events.append(
-                        _make_event(
-                            "ORDER_ERROR",
-                            ticker,
-                            symbol,
-                            err_msg,
-                            {"operation": "MANUAL_CLOSE", "position_id": pos_id, "error": str(exc)},
-                        )
-                    )
-
         return events
+
+    def tick(self, now_utc: Optional[datetime] = None) -> List[Dict[str, Any]]:
+        """
+        Один цикл сопровождения всех активных лимитных ордеров и открытых позиций (потокобезопасно).
+        Учитывает выходные/ролловер, синхронизирует MT5 и проверяет Kill-Switch по плавающей просадке.
+        """
+        with self._lock:
+            now = _to_utc(now_utc)
+            self._maybe_reset_daily_state(now)
+            events: List[Dict[str, Any]] = []
+
+            # 1. Сначала синхронизируем состояние брокера (MT5 -> SQLite)
+            events.extend(self._reconcile_broker(now))
+
+            # 2. В выходные рынок закрыт — не шлём ордера на закрытие/отмену в закрытый рынок
+            session = get_market_session(now)
+            if session == "WEEKEND" and bool(getattr(config, "BLOCK_WEEKEND", True)):
+                ks_ev = self._maybe_trigger_kill_switch(now)
+                if ks_ev is not None:
+                    events.append(ks_ev)
+                return events
+
+            allow_client_triggers = not (session == "ROLLOVER" and bool(getattr(config, "BLOCK_ROLLOVER", True)))
+
+            pending_orders = list(self.broker.get_pending_orders() or [])
+            open_positions = list(self.broker.get_open_positions() or [])
+
+            tickers = list(
+                dict.fromkeys(
+                    [str(o["ticker"]) for o in pending_orders if o.get("ticker")]
+                    + [str(p["ticker"]) for p in open_positions if p.get("ticker")]
+                )
+            )
+            if tickers:
+                quotes = self.broker.get_quotes(tickers) or {}
+                events.extend(
+                    self._process_pending_orders(
+                        pending_orders, quotes, now, allow_client_triggers=allow_client_triggers
+                    )
+                )
+                events.extend(
+                    self._process_open_positions(
+                        open_positions, quotes, now, allow_client_triggers=allow_client_triggers
+                    )
+                )
+
+            # 3. Проверяем Kill-Switch на КАЖДОМ тике (включая плавающую просадку equity!)
+            ks_ev = self._maybe_trigger_kill_switch(now)
+            if ks_ev is not None:
+                events.append(ks_ev)
+            return events
+
+    def emergency_close_all(self, now_utc: Optional[datetime] = None) -> List[Dict[str, Any]]:
+        """
+        Экстренно ставит торговлю на ручную паузу (чтобы идущий AI-скан не открыл новые сделки),
+        отменяет все отложенные ордера и закрывает все открытые позиции с exit_reason='MANUAL'.
+        """
+        with self._lock:
+            now = _to_utc(now_utc)
+            self.pause("MANUAL: Экстренное закрытие /close_all")
+            events: List[Dict[str, Any]] = []
+            events.extend(self._reconcile_broker(now))
+
+            pending_orders = list(self.broker.get_pending_orders() or [])
+            open_positions = list(self.broker.get_open_positions() or [])
+
+            for order in pending_orders:
+                order_id = order["id"]
+                ticker = str(order.get("ticker", ""))
+                symbol = str(order.get("symbol") or _get_display_symbol(ticker))
+                direction = str(order.get("direction", "")).upper()
+                try:
+                    cancelled = self.broker.cancel_order(order_id, "MANUAL", now_utc=now)
+                    if cancelled:
+                        msg = f"[MANUAL] Отменен лимитный ордер {direction} {symbol} (#{order_id})"
+                        logger.info(msg)
+                        events.append(
+                            _make_event(
+                                "ORDER_CANCELLED",
+                                ticker,
+                                symbol,
+                                msg,
+                                {
+                                    "order_id": order_id,
+                                    "order_type": "LIMIT",
+                                    "direction": direction,
+                                    "price": order.get("entry_price"),
+                                    "reason": "MANUAL",
+                                },
+                            )
+                        )
+                except Exception as exc:
+                    err_msg = f"[ERROR] Ошибка экстренной отмены ордера {symbol} (#{order_id}): {exc}"
+                    logger.error(err_msg)
+                    events.append(
+                        _make_event(
+                            "ORDER_ERROR",
+                            ticker,
+                            symbol,
+                            err_msg,
+                            {"operation": "MANUAL_CANCEL", "order_id": order_id, "error": str(exc)},
+                        )
+                    )
+
+            if open_positions:
+                pos_tickers = list(dict.fromkeys(str(p["ticker"]) for p in open_positions if p.get("ticker")))
+                quotes: Dict[str, Dict[str, Any]] = {}
+                if pos_tickers:
+                    try:
+                        quotes = self.broker.get_quotes(pos_tickers) or {}
+                    except Exception as exc:
+                        logger.warning(f"[TradeManager] Не удалось получить котировки при emergency_close_all: {exc}")
+
+                for pos in open_positions:
+                    pos_id = pos["id"]
+                    ticker = str(pos.get("ticker", ""))
+                    symbol = str(pos.get("symbol") or _get_display_symbol(ticker))
+                    direction = str(pos.get("direction", "")).upper()
+                    fallback_px = _to_optional_float(pos.get("entry_price"))
+                    exit_price = self._get_market_exit_price(ticker, direction, quotes, fallback_price=fallback_px)
+                    if exit_price is None:
+                        err_msg = f"[ERROR] Нет цены для экстренного закрытия {symbol} (#{pos_id})"
+                        logger.error(err_msg)
+                        events.append(
+                            _make_event(
+                                "ORDER_ERROR",
+                                ticker,
+                                symbol,
+                                err_msg,
+                                {"operation": "MANUAL_CLOSE", "position_id": pos_id, "error": "Missing quote"},
+                            )
+                        )
+                        continue
+                    try:
+                        events.append(self._close_and_record(pos, exit_price, "MANUAL", now))
+                    except Exception as exc:
+                        err_msg = f"[ERROR] Ошибка экстренного закрытия {symbol} (#{pos_id}): {exc}"
+                        logger.error(err_msg)
+                        events.append(
+                            _make_event(
+                                "ORDER_ERROR",
+                                ticker,
+                                symbol,
+                                err_msg,
+                                {"operation": "MANUAL_CLOSE", "position_id": pos_id, "error": str(exc)},
+                            )
+                        )
+
+            return events

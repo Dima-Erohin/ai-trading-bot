@@ -1,8 +1,32 @@
 import os
+import threading
 from pathlib import Path
 
 # Базовые директории
 BASE_DIR = Path(__file__).resolve().parent
+
+# Единый процесс-глобальный замок для потокобезопасного IPC с MetaTrader 5
+MT5_IPC_LOCK = threading.RLock()
+
+
+def _parse_dotenv_value(raw_val: str) -> str:
+    """Безопасно парсит значение из .env: учитывает кавычки и inline-комментарии."""
+    val = raw_val.strip()
+    if not val:
+        return ""
+    if val[0] in ('"', "'"):
+        quote = val[0]
+        end_idx = val.find(quote, 1)
+        if end_idx != -1:
+            return val[1:end_idx]
+        return val[1:]
+    # Без кавычек: отрезаем inline-комментарий вида "value # comment"
+    hash_idx = val.find(" #")
+    if hash_idx == -1:
+        hash_idx = val.find("\t#")
+    if hash_idx != -1:
+        val = val[:hash_idx]
+    return val.strip()
 
 
 def _load_dotenv(env_path: Path) -> None:
@@ -14,18 +38,24 @@ def _load_dotenv(env_path: Path) -> None:
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
+            if line.startswith("export "):
+                line = line[len("export "):].strip()
             key, val = line.split("=", 1)
             key = key.strip()
-            val = val.strip().strip('"').strip("'")
+            parsed_val = _parse_dotenv_value(val)
             if key:
-                os.environ.setdefault(key, val)
+                # Перезаписываем только отсутствующие или пустые (например, от docker-compose `${VAR:-}`)
+                if not os.environ.get(key):
+                    os.environ[key] = parsed_val
     except Exception:
         pass
 
 
 _load_dotenv(BASE_DIR / ".env")
 
-WEIGHTS_DIR = BASE_DIR / "weights"
+_ENV_WEIGHTS_DIR = os.getenv("KRONOS_WEIGHTS_DIR", "").strip()
+WEIGHTS_DIR = Path(_ENV_WEIGHTS_DIR) if _ENV_WEIGHTS_DIR else (BASE_DIR / "weights")
+BASE_WEIGHTS_DIR = BASE_DIR / "weights"
 KRONOS_DIR = BASE_DIR / "Kronos"
 REPORTS_DIR = BASE_DIR / "reports"
 REPORTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -33,10 +63,18 @@ REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 # Источник рыночных котировок: "yfinance" или "mt5" (автоматически "mt5" при --broker mt5)
 DATA_SOURCE = os.getenv("DATA_SOURCE", "yfinance").strip().lower()
 
-# Пути к локальным весам моделей
-TOKENIZER_PATH = str(WEIGHTS_DIR / "Kronos-Tokenizer-base")
-SMALL_MODEL_PATH = str(WEIGHTS_DIR / "Kronos-small")
-BASE_MODEL_PATH = str(WEIGHTS_DIR / "Kronos-base")
+
+def _resolve_weight_subdir(subdir: str) -> str:
+    candidate = WEIGHTS_DIR / subdir
+    if candidate.is_dir():
+        return str(candidate)
+    return str(BASE_WEIGHTS_DIR / subdir)
+
+
+# Пути к локальным весам моделей (поддержка KRONOS_WEIGHTS_DIR с фолбэком токенизатора на weights/)
+TOKENIZER_PATH = _resolve_weight_subdir("Kronos-Tokenizer-base")
+SMALL_MODEL_PATH = _resolve_weight_subdir("Kronos-small")
+BASE_MODEL_PATH = _resolve_weight_subdir("Kronos-base")
 
 # 50 валютных пар Forex (Yahoo Finance тикеры: Majors, Minors, Crosses, Liquid Exotics)
 FOREX_PAIRS = [
@@ -106,25 +144,43 @@ WEBHOOK_URL = os.getenv("TRADING_BOT_WEBHOOK_URL", "")
 # ---------------------------------------------------------------------------
 INITIAL_BALANCE = 10000.0        # Начальный виртуальный баланс для PaperBroker (USD)
 RISK_PER_TRADE_PCT = 1.0         # Фиксированный риск на сделку (% от баланса)
+MAX_TOTAL_OPEN_RISK_PCT = 2.0    # Макс. совокупный риск открытых позиций (% от баланса)
 MAX_OPEN_POSITIONS = 3           # Максимум одновременных позиций и лимиток
 MAX_PER_CURRENCY = 1             # Анти-корреляция: не более 1 сделки на одну валюту
 DAILY_MAX_LOSS_PCT = 2.0         # Дневной Kill-Switch (% просадки от начала дня)
 MAX_CONSECUTIVE_LOSSES = 3       # Kill-Switch по серии стопов подряд
+MIN_SL_PIPS = 3.0                # Минимальный допустимый SL (защита от 50-лотового входа на микро-SL)
+MAX_LOT_RISK_OVERSHOOT = 1.35    # Макс. допустимое превышение риска из-за volume_min (иначе отказ)
 
-LIMIT_ORDER_TTL_HOURS = 4.0      # Срок жизни отложенной лимитки WAIT_PULLBACK (часы)
+LIMIT_ORDER_TTL_HOURS = 4.0      # Срок жизни отложенной лимитки WAIT_PULLBACK (торговые часы)
 LIMIT_CANCEL_PROGRESS_PCT = 0.50 # Отмена неисполненной лимитки, если цена прошла >50% к TP
 BREAKEVEN_TRIGGER_R = 1.0        # Перевод SL в безубыток при достижении +1.0 R
-MAX_HOLD_HOURS = 16.0            # Time-Exit: принудительное закрытие через 16 часов
+MAX_HOLD_HOURS = 16.0            # Time-Exit: принудительное закрытие через 16 торговых часов
 REVERSAL_CONSENSUS_THRESHOLD = 0.80  # Порог консенсуса Kronos-base для закрытия по развороту
 
 # Экономический календарь (блокировка валюты вокруг High-impact новостей)
 NEWS_BLOCK_BEFORE_HOURS = 3.0
 NEWS_BLOCK_AFTER_HOURS = 1.0
+NEWS_FAIL_CLOSED = True          # Fail-closed при недоступном/устаревшем календаре новостей
 
 # Расписание AI-контура (часы UTC, запуск в HH:00:15 UTC)
 AI_SCAN_HOURS_UTC = (0, 6, 7, 8, 10, 12, 14, 16)
 TRADE_TICK_INTERVAL_SEC = 60     # Интервал проверки открытых позиций и лимиток (сек)
 
 # MetaTrader 5 (Windows)
-MT5_TERMINAL_PATH = r"C:\Programs\MetaTrader5\terminal64.exe"
-MT5_MAGIC_NUMBER = 20261209
+MT5_TERMINAL_PATH = os.getenv("MT5_TERMINAL_PATH", r"C:\Programs\MetaTrader5\terminal64.exe").strip()
+MT5_MAGIC_NUMBER = int(os.getenv("MT5_MAGIC_NUMBER", "20261209"))
+_ENV_MT5_UTC_OFFSET = os.getenv("MT5_SERVER_UTC_OFFSET_HOURS", "").strip()
+MT5_SERVER_UTC_OFFSET_HOURS = float(_ENV_MT5_UTC_OFFSET) if _ENV_MT5_UTC_OFFSET else None
+
+
+def get_default_db_path(broker_type: str = "paper", allow_live: bool = False) -> Path:
+    """
+    Возвращает изолированный путь к SQLite БД для каждого режима брокера,
+    чтобы Paper / MT5 Demo / MT5 Live никогда не смешивали балансы и позиции.
+    """
+    b = (broker_type or "paper").strip().lower()
+    if b == "mt5":
+        name = "mt5_live_trades.db" if allow_live else "mt5_demo_trades.db"
+        return REPORTS_DIR / name
+    return REPORTS_DIR / "autonomous_trades.db"

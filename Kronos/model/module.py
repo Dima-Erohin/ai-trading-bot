@@ -286,25 +286,41 @@ class RotaryPositionalEmbedding(nn.Module):
         super().__init__()
         inv_freq = 1.0 / (10000 ** (torch.arange(0, dim, 2).float() / dim))
         self.register_buffer("inv_freq", inv_freq)
-        self.seq_len_cached = None
-        self.cos_cached = None
-        self.sin_cached = None
 
-    def _update_cos_sin_cache(self, x, seq_len):
-        if seq_len != self.seq_len_cached:
-            self.seq_len_cached = seq_len
-            t = torch.arange(seq_len, device=x.device).type_as(self.inv_freq)
-            freqs = torch.einsum('i,j->ij', t, self.inv_freq)
-            emb = torch.cat((freqs, freqs), dim=-1).to(x.device)
-            self.cos_cached = emb.cos()[None, None, :, :]
-            self.sin_cached = emb.sin()[None, None, :, :]
-        return self.cos_cached, self.sin_cached
+    def _compute_cos_sin(self, seq_len: int, device: torch.device, dtype: torch.dtype):
+        """
+        Потокобезопасный, device/dtype-безопасный расчёт RoPE cos/sin (совместим с autocast bf16/fp16).
+        """
+        inv_freq = self.inv_freq.to(device=device, dtype=torch.float32)
+        t = torch.arange(seq_len, device=device, dtype=torch.float32)
+        freqs = torch.einsum("i,j->ij", t, inv_freq)
+        emb = torch.cat((freqs, freqs), dim=-1)
+        cos = emb.cos().to(dtype=dtype)[None, None, :, :]
+        sin = emb.sin().to(dtype=dtype)[None, None, :, :]
+        return cos, sin
 
     def forward(self, q, k):
-        cos, sin = self._update_cos_sin_cache(q, q.shape[-2])
+        q_len = q.shape[-2]
+        k_len = k.shape[-2]
+        max_len = max(q_len, k_len)
+        cos, sin = self._compute_cos_sin(max_len, device=q.device, dtype=q.dtype)
+
+        # Для кросс-внимания decode_s2 (q_len=1, k_len=L): q соответствует последней позиции L-1,
+        # а k — позициям 0..L-1, что точно совпадает с последней строкой train-режима (q_len == k_len).
+        if q_len <= k_len:
+            cos_q = cos[:, :, k_len - q_len:k_len, :]
+            sin_q = sin[:, :, k_len - q_len:k_len, :]
+            cos_k = cos[:, :, :k_len, :]
+            sin_k = sin[:, :, :k_len, :]
+        else:
+            cos_q = cos[:, :, :q_len, :]
+            sin_q = sin[:, :, :q_len, :]
+            cos_k = cos[:, :, :k_len, :]
+            sin_k = sin[:, :, :k_len, :]
+
         return (
-            (q * cos) + (self._rotate_half(q) * sin),
-            (k * cos) + (self._rotate_half(k) * sin),
+            (q * cos_q) + (self._rotate_half(q) * sin_q),
+            (k * cos_k) + (self._rotate_half(k) * sin_k),
         )
 
     def _rotate_half(self, x):
@@ -384,7 +400,10 @@ class MultiHeadCrossAttentionWithRoPE(nn.Module):
         else:
             attn_mask = None
 
-        is_causal_flag = self.training
+        # При полноразмерной последовательности (train и eval teacher-forcing: q_len == seq_len > 1)
+        # ОБЯЗАТЕЛЬНА каузальная маска, иначе в model.eval() происходит утечка будущего таргета s2_tgt!
+        # При авторегрессивном decode_s2 (q_len == 1) последний шаг видит весь накопленный контекст 0..seq_len-1.
+        is_causal_flag = (q_len > 1 and q_len == seq_len)
 
         attn_output = F.scaled_dot_product_attention(
             q, k, v,
@@ -451,7 +470,7 @@ class DependencyAwareLayer(nn.Module):
 
     def forward(self, hidden_states, sibling_embed, key_padding_mask=None):
         """hidden_states: [batch, seq_len, d_model]
-        sibling_embed: Embedding from another subtoken
+        sibling_embed: Embedding from another subtoken ([batch, seq_len, d_model] или [batch, 1, d_model])
         """
         attn_out = self.cross_attn(
             query=sibling_embed,
@@ -459,7 +478,12 @@ class DependencyAwareLayer(nn.Module):
             value=hidden_states,
             key_padding_mask=key_padding_mask
         )
-        return self.norm(hidden_states + attn_out)
+        # При decode_s2 (q_len == 1) берём только последний шаг hidden_states вместо лишнего broadcast на всю seq_len
+        if sibling_embed.shape[1] == 1 and hidden_states.shape[1] > 1:
+            residual = hidden_states[:, -1:, :]
+        else:
+            residual = hidden_states
+        return self.norm(residual + attn_out)
 
 
 class TransformerBlock(nn.Module):
@@ -518,7 +542,7 @@ class FixedEmbedding(nn.Module):
         super(FixedEmbedding, self).__init__()
 
         w = torch.zeros(c_in, d_model).float()
-        w.require_grad = False
+        w.requires_grad = False
 
         position = torch.arange(0, c_in).float().unsqueeze(1)
         div_term = (torch.arange(0, d_model, 2).float() * -(math.log(10000.0) / d_model)).exp()

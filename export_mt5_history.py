@@ -1,6 +1,6 @@
-"""
+r"""
 Выгрузка чистой исторической базы 1h + 15m свечей из MetaTrader 5 (Forex + Металлы + Индексы)
-для последующего GPU-бэктеста без look-ahead bias.
+в истинном UTC с медианным историческим спредом и проверкой целостности баров.
 
 Пример запуска на Windows ПК (при открытом и авторизованном MT5):
     .\.venv\Scripts\python.exe export_mt5_history.py --months 12
@@ -61,20 +61,38 @@ def build_default_universe() -> List[str]:
     return forex_clean + METALS_UNIVERSE + INDICES_UNIVERSE
 
 
-def _clean_rates(rates: Any, drop_last_live: bool = True) -> pd.DataFrame:
+def _clean_rates(
+    rates: Any,
+    bar_delta: pd.Timedelta,
+    now_naive_utc: datetime,
+    offset_sec: int = 0,
+    drop_last_live: bool = True,
+) -> pd.DataFrame:
     if rates is None or len(rates) == 0:
         return pd.DataFrame()
     df = pd.DataFrame(rates)
-    if drop_last_live and len(df) > 1:
-        df = df.iloc[:-1].copy()
-    df["timestamps"] = pd.to_datetime(df["time"], unit="s", utc=True).dt.tz_localize(None)
-    df = df[["timestamps", "open", "high", "low", "close"]].copy()
+    utc_epoch = df["time"].astype(np.int64) - int(offset_sec)
+    df["timestamps"] = pd.to_datetime(utc_epoch, unit="s", utc=True).dt.tz_localize(None)
+    keep_cols = ["timestamps", "open", "high", "low", "close"]
+    if "spread" in df.columns:
+        keep_cols.append("spread")
+    df = df[keep_cols].copy()
     df = df.replace([np.inf, -np.inf], np.nan)
     df = df.dropna(subset=["open", "high", "low", "close"])
     df = df[(df[["open", "high", "low", "close"]] > 0).all(axis=1)]
+    df = df[df["high"] >= df["low"]]
+    max_oc = df[["open", "close"]].max(axis=1)
+    min_oc = df[["open", "close"]].min(axis=1)
+    df["high"] = np.maximum(df["high"].to_numpy(dtype=np.float64), max_oc.to_numpy(dtype=np.float64))
+    df["low"] = np.minimum(df["low"].to_numpy(dtype=np.float64), min_oc.to_numpy(dtype=np.float64))
     df = df.drop_duplicates(subset=["timestamps"], keep="last")
     df = df.sort_values("timestamps").reset_index(drop=True)
-    return df
+
+    # Отрезаем хвостовой бар ТОЛЬКО если он реально ещё не закрылся по UTC
+    if drop_last_live:
+        while not df.empty and (pd.Timestamp(df["timestamps"].iloc[-1]) + bar_delta > now_naive_utc):
+            df = df.iloc[:-1]
+    return df.reset_index(drop=True)
 
 
 def export_history(
@@ -82,6 +100,7 @@ def export_history(
     months: int = 12,
     terminal_path: str = config.MT5_TERMINAL_PATH,
     symbols: List[str] = None,
+    utc_offset_hours: float = None,
 ) -> Dict[str, Any]:
     try:
         import MetaTrader5 as mt5
@@ -94,12 +113,25 @@ def export_history(
         sys.exit(1)
 
     try:
+        dp = DataProvider(source="mt5")
+        if utc_offset_hours is None:
+            offset_h = dp.detect_mt5_server_utc_offset_hours(mt5)
+        else:
+            offset_h = float(utc_offset_hours)
+        offset_sec = int(round(offset_h * 3600))
+        logger.info(f"Используется смещение сервера MT5 -> UTC: {offset_h:+.0f}h ({offset_sec:+d}s)")
+
         all_mt5_syms = [s.name for s in (mt5.symbols_get() or [])]
         mt5_lookup = {s.upper(): s for s in all_mt5_syms}
+        trade_mode_disabled = getattr(mt5, "SYMBOL_TRADE_MODE_DISABLED", 0)
 
         target_symbols = symbols or build_default_universe()
         now_utc = datetime.now(timezone.utc)
+        now_naive_utc = now_utc.replace(tzinfo=None)
         start_utc = now_utc - timedelta(days=int(months * 31))
+        # copy_rates_range принимает серверное время MT5
+        start_srv = start_utc + timedelta(seconds=offset_sec)
+        end_srv = now_utc + timedelta(seconds=offset_sec)
 
         dir_1h = out_dir / "1h"
         dir_15m = out_dir / "15m"
@@ -116,8 +148,18 @@ def export_history(
             key = raw_sym.strip().upper().replace("=X", "").replace("/", "")
             broker_sym = mt5_lookup.get(key)
             if not broker_sym:
-                # Поиск с суффиксом брокера
-                cands = [n for n in all_mt5_syms if n.upper().startswith(key) and len(n) <= len(key) + 5]
+                cands = []
+                for n in all_mt5_syms:
+                    nu = n.upper()
+                    if not nu.startswith(key) or len(nu) > len(key) + 5:
+                        continue
+                    tail = nu[len(key):]
+                    # Защита от коллизии US30 -> US300
+                    if tail and key[-1].isdigit() and tail[0].isdigit():
+                        continue
+                    sinfo = mt5.symbol_info(n)
+                    if sinfo is not None and int(getattr(sinfo, "trade_mode", 4)) != trade_mode_disabled:
+                        cands.append(n)
                 if cands:
                     cands.sort(key=len)
                     broker_sym = cands[0]
@@ -127,13 +169,12 @@ def export_history(
 
             mt5.symbol_select(broker_sym, True)
             info = mt5.symbol_info(broker_sym)
-            tick = mt5.symbol_info_tick(broker_sym)
 
-            rates_1h = mt5.copy_rates_range(broker_sym, mt5.TIMEFRAME_H1, start_utc, now_utc)
-            rates_15m = mt5.copy_rates_range(broker_sym, mt5.TIMEFRAME_M15, start_utc, now_utc)
+            rates_1h = mt5.copy_rates_range(broker_sym, mt5.TIMEFRAME_H1, start_srv, end_srv)
+            rates_15m = mt5.copy_rates_range(broker_sym, mt5.TIMEFRAME_M15, start_srv, end_srv)
 
-            df_1h = _clean_rates(rates_1h, drop_last_live=True)
-            df_15m = _clean_rates(rates_15m, drop_last_live=True)
+            df_1h = _clean_rates(rates_1h, pd.Timedelta(hours=1), now_naive_utc, offset_sec=offset_sec, drop_last_live=True)
+            df_15m = _clean_rates(rates_15m, pd.Timedelta(minutes=15), now_naive_utc, offset_sec=offset_sec, drop_last_live=True)
 
             if len(df_1h) < config.MACRO_LOOKBACK + 48 or len(df_15m) < config.MICRO_LOOKBACK + 64:
                 logger.warning(
@@ -141,14 +182,34 @@ def export_history(
                 )
                 continue
 
-            df_1h.to_csv(dir_1h / f"{key}.csv", index=False)
-            df_15m.to_csv(dir_15m / f"{key}.csv", index=False)
-
+            # Расчёт реалистичного медианного исторического спреда из поля `spread` баров 15m
             pip_size = DataProvider.get_pip_size(key)
-            if tick is not None and tick.bid > 0 and tick.ask > tick.bid:
-                live_spread_pips = round((float(tick.ask) - float(tick.bid)) / pip_size, 2)
+            ref_spread_pips = float(get_spread_pips(key))
+            point = float(getattr(info, "point", 0.0) or 0.0) if info else 0.0
+            median_spread_pips = None
+            if "spread" in df_15m.columns and point > 0:
+                sp_vals = pd.to_numeric(df_15m["spread"], errors="coerce").dropna()
+                sp_vals = sp_vals[sp_vals > 0]
+                if len(sp_vals) >= 100:
+                    median_spread_pips = round(float(sp_vals.median()) * point / pip_size, 2)
+
+            if median_spread_pips is not None and (0.3 * ref_spread_pips <= median_spread_pips <= 3.0 * ref_spread_pips):
+                spread_pips = median_spread_pips
             else:
-                live_spread_pips = get_spread_pips(key)
+                spread_pips = ref_spread_pips
+                if median_spread_pips is not None:
+                    logger.warning(
+                        f"  [SPREAD] {key}: аномальный медианный спред MT5 {median_spread_pips}p "
+                        f"(ожидалось ~{ref_spread_pips}p) — использован табличный спред."
+                    )
+
+            # Сохраняем чистый OHLC CSV (без вспомогательной колонки spread)
+            df_1h[["timestamps", "open", "high", "low", "close"]].to_csv(dir_1h / f"{key}.csv", index=False)
+            df_15m[["timestamps", "open", "high", "low", "close"]].to_csv(dir_15m / f"{key}.csv", index=False)
+
+            ratio_15m_to_1h = round(len(df_15m) / max(len(df_1h), 1), 2)
+            if ratio_15m_to_1h < 3.6:
+                logger.warning(f"  [GAPS] {key}: неполное покрытие 15m относительно 1h (ratio={ratio_15m_to_1h} < 3.6)")
 
             item = {
                 "symbol": key,
@@ -157,9 +218,10 @@ def export_history(
                 "asset_class": classify_asset(key),
                 "digits": int(info.digits) if info else DataProvider.get_price_decimals(key),
                 "pip_size": pip_size,
-                "spread_pips": max(live_spread_pips, 0.2),
+                "spread_pips": max(spread_pips, 0.2),
                 "bars_1h": int(len(df_1h)),
                 "bars_15m": int(len(df_15m)),
+                "ratio_15m_to_1h": ratio_15m_to_1h,
                 "start_1h_utc": str(df_1h["timestamps"].iloc[0]),
                 "end_1h_utc": str(df_1h["timestamps"].iloc[-1]),
                 "start_15m_utc": str(df_15m["timestamps"].iloc[0]),
@@ -168,11 +230,13 @@ def export_history(
             manifest_items.append(item)
             logger.info(
                 f"  [OK] {key:<8} ({item['asset_class']:<12}) | 1h: {len(df_1h):>5} ({item['start_1h_utc'][:10]}..{item['end_1h_utc'][:10]}) | "
-                f"15m: {len(df_15m):>6} | spread: {item['spread_pips']}p"
+                f"15m: {len(df_15m):>6} (x{ratio_15m_to_1h:.2f}) | spread: {item['spread_pips']}p"
             )
 
         manifest = {
             "exported_at_utc": now_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "timestamps_tz": "UTC",
+            "server_utc_offset_hours": offset_h,
             "months_requested": months,
             "total_instruments": len(manifest_items),
             "by_asset_class": {
@@ -193,16 +257,18 @@ def export_history(
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Export MT5 1h+15m history for GPU Walk-Forward Backtest")
+    parser = argparse.ArgumentParser(description="Export MT5 1h+15m history (true UTC) for GPU Walk-Forward Backtest")
     parser.add_argument("--months", type=int, default=12, help="Глубина выгрузки в месяцах (по умолчанию 12)")
     parser.add_argument("--out-dir", type=str, default=str(config.BASE_DIR / "data_history"), help="Папка вывода")
     parser.add_argument("--mt5-path", type=str, default=config.MT5_TERMINAL_PATH, help="Путь к terminal64.exe")
+    parser.add_argument("--utc-offset", type=float, default=None, help="Явное смещение сервера MT5 в часах (по умолчанию авто)")
     args = parser.parse_args()
 
     export_history(
         out_dir=Path(args.out_dir),
         months=args.months,
         terminal_path=args.mt5_path,
+        utc_offset_hours=args.utc_offset,
     )
 
 

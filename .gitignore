@@ -4,19 +4,28 @@
 __pycache__/
 *.py[cod]
 *.pyo
+.pytest_cache/
 
 # Logs & runtime state
 *.log
 .env
+.env.*
+!.env.example
 reports/*.json
+reports/*.jsonl
+reports/*.csv
+reports/*.tmp
 reports/*.db
 reports/*.db-wal
 reports/*.db-shm
+reports/gpu_*/
 !reports/.gitkeep
 
-# Local model weights & exported historical datasets (too large for git)
+# Local model weights, chunks & exported historical datasets (too large for git)
 weights/
 weights_finetuned/
 data_history/
+_chunks/
 *.tar.gz
+*.tgz
 *.zip

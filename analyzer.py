@@ -1,3 +1,5 @@
+import hashlib
+import os
 import sys
 import math
 import logging
@@ -7,7 +9,8 @@ import numpy as np
 import torch
 
 import config
-sys.path.append(str(config.KRONOS_DIR))
+if str(config.KRONOS_DIR) not in sys.path:
+    sys.path.append(str(config.KRONOS_DIR))
 
 from model import Kronos, KronosTokenizer, KronosPredictor
 from data_provider import DataProvider
@@ -22,21 +25,31 @@ from market_regime import get_spread_pips, get_spread_price
 logger = logging.getLogger("Analyzer")
 
 
+def _deterministic_seed(*parts: Any) -> int:
+    raw = "|".join(str(p) for p in parts).encode("utf-8")
+    return int.from_bytes(hashlib.blake2b(raw, digest_size=4).digest(), "little") & 0x7FFFFFFF
+
+
 class Analyzer:
     """
     Этап 2 и 3: Двухтаймфреймовый ансамблевый каскад на старшей модели Kronos-base (102.3M параметров).
-    - 1h Макро-валидация (488h -> 24h, multi-sample): консенсус сэмплов, IQR/ATR, R², MAE и Sharpe.
-    - 5m Микро-снайпер (400m -> 24m, OHLC): Wilder RSI, ATR-стоп, защита от stop-hit,
+    - Макро-валидация (MACRO_TIMEFRAME 1h, multi-sample): консенсус, IQR/ATR, R², MAE и Sharpe.
+    - Микро-снайпер (MICRO_TIMEFRAME 15m, OHLC): Wilder RSI, ATR-стоп, защита от stop-hit,
       спред-скорректированный R:R и калиброванная уверенность.
     """
-    def __init__(self, device: Optional[str] = None):
+    def __init__(self, device: Optional[str] = None, tokenizer: Optional[Any] = None):
         if device is None:
             self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
         else:
             self.device = device
 
+        if not os.path.isdir(config.BASE_MODEL_PATH):
+            raise FileNotFoundError(f"Папка весов Kronos-base не найдена: {config.BASE_MODEL_PATH}")
+        if tokenizer is None and not os.path.isdir(config.TOKENIZER_PATH):
+            raise FileNotFoundError(f"Папка весов KronosTokenizer не найдена: {config.TOKENIZER_PATH}")
+
         logger.info(f"[Analyzer] Инициализация Kronos-base (102.3M параметров) на: {self.device}...")
-        self.tokenizer = KronosTokenizer.from_pretrained(config.TOKENIZER_PATH)
+        self.tokenizer = tokenizer if tokenizer is not None else KronosTokenizer.from_pretrained(config.TOKENIZER_PATH)
         self.model = Kronos.from_pretrained(config.BASE_MODEL_PATH)
         self.tokenizer.eval()
         self.model.eval()
@@ -56,35 +69,41 @@ class Analyzer:
         """
         Расчет EWMA ATR по всей доступной истории (без потери бара 0 из-за shift).
         """
+        if df is None or df.empty or not all(c in df.columns for c in ("high", "low", "close")):
+            return 0.0
         prev_close = df["close"].shift(1)
         tr = pd.concat([
             df["high"] - df["low"],
             (df["high"] - prev_close).abs(),
             (df["low"] - prev_close).abs(),
         ], axis=1).max(axis=1)
-        atr = float(tr.ewm(alpha=1.0 / period, adjust=False).mean().iloc[-1])
+        atr = float(tr.ewm(alpha=1.0 / max(int(period), 1), adjust=False).mean().iloc[-1])
         return atr if math.isfinite(atr) and atr > 0 else 0.0
 
     @staticmethod
     def _compute_adr(df_1h: pd.DataFrame, days: int = config.ADR_LOOKBACK_DAYS) -> float:
         """
-        Расчет среднего дневного диапазона (Average Daily Range) за последние N полных торговых дней.
+        Расчет среднего дневного диапазона (Average Daily Range) за последние N ЗАВЕРШЁННЫХ торговых дней.
+        Текущая незавершённая дата строго исключается, чтобы сканы в 12:00–16:00 UTC не занижали ADR.
         """
         if df_1h is None or df_1h.empty or "timestamps" not in df_1h.columns:
             return 0.0
         ts = pd.to_datetime(df_1h["timestamps"], utc=True).dt.tz_localize(None)
+        last_date = ts.iloc[-1].date()
         tmp = pd.DataFrame({
             "date": ts.dt.date,
             "high": df_1h["high"].astype(np.float64).values,
             "low": df_1h["low"].astype(np.float64).values,
         })
         grouped = tmp.groupby("date")
-        # Берем только полные дни (>= 12 часовых свечей), чтобы не искажать ADR текущим неполным днем или воскресеньем
         daily_ranges = [
             float(g["high"].max() - g["low"].min())
-            for _, g in grouped
-            if len(g) >= 12
+            for d, g in grouped
+            if d < last_date and len(g) >= 12
         ]
+        if not daily_ranges:
+            # Фолбэк, если вся история умещается в 1 день
+            daily_ranges = [float(g["high"].max() - g["low"].min()) for _, g in grouped if len(g) >= 12]
         if not daily_ranges:
             return 0.0
         adr = float(np.mean(daily_ranges[-days:]))
@@ -140,24 +159,27 @@ class Analyzer:
         spread_pips = get_spread_pips(ticker)
         spread_price = get_spread_price(ticker, pip_size)
 
-        # Автоматический масштаб стопа по часовой волатильности конкретной пары (ATR_1h),
-        # не зависит от разрядности котировки и защищает от ложных выбиваний на узком азиатском флэте
+        # Масштабируем стоп под реальный микро-таймфрейм (15m vs 5m) и строго соблюдаем MAX_SL_ATR_1H_MULT
+        micro_bar_minutes = max(int(DataProvider._get_timeframe_delta(config.MICRO_TIMEFRAME).total_seconds() // 60), 1)
+        # На 15m: 1.0 * atr_15m (~0.5*ATR_1h) и 6 баров (~1.5ч); на 5m: 2.0 * atr_5m и 12 баров (1ч)
+        micro_sl_mult = 1.0 if micro_bar_minutes >= 15 else 2.0
+        swing_buf_mult = 0.65 if micro_bar_minutes >= 15 else 1.2
+        swing_lookback = max(4, min(12, int(round(90.0 / micro_bar_minutes)))) if micro_bar_minutes >= 15 else 12
+
         min_sl_dist = max(
             config.MIN_SL_ATR_1H_MULT * atr_1h if atr_1h > 0 else 15.0 * pip_size,
-            2.0 * atr_5m,
+            micro_sl_mult * atr_5m,
             3.0 * spread_price,
         )
-        max_sl_dist = max(
-            config.MAX_SL_ATR_1H_MULT * atr_1h if atr_1h > 0 else 45.0 * pip_size,
-            min_sl_dist * 1.5,
-        )
+        raw_max_sl = config.MAX_SL_ATR_1H_MULT * atr_1h if atr_1h > 0 else 45.0 * pip_size
+        max_sl_dist = max(raw_max_sl, min_sl_dist)
         max_adr_tp_dist = (config.MAX_TP_ADR_MULT * adr) if adr > 0 else float("inf")
 
-        recent_bars = df_5m.tail(12)
+        recent_bars = df_5m.tail(swing_lookback)
 
         if direction == "LONG":
             swing_low = float(recent_bars["low"].min())
-            raw_sl = swing_low - 1.2 * atr_5m
+            raw_sl = swing_low - swing_buf_mult * atr_5m
             sl_dist = min(max(current_price - raw_sl, min_sl_dist), max_sl_dist)
             stop_loss = current_price - sl_dist
 
@@ -166,13 +188,13 @@ class Analyzer:
             max_tp_price = current_price + min(max_rr_tp_dist, max_adr_tp_dist)
             take_profit = min(float(macro_tp_price), max_tp_price)
 
-            pullback_entry = max(stop_loss + 0.55 * sl_dist, current_price - 0.5 * atr_5m)
+            pullback_entry = max(stop_loss + 0.65 * sl_dist, current_price - 0.5 * atr_5m)
             raw_risk = max(current_price - stop_loss, 0.0)
             raw_reward = take_profit - current_price
 
         elif direction == "SHORT":
             swing_high = float(recent_bars["high"].max())
-            raw_sl = swing_high + 1.2 * atr_5m
+            raw_sl = swing_high + swing_buf_mult * atr_5m
             sl_dist = min(max(raw_sl - current_price, min_sl_dist), max_sl_dist)
             stop_loss = current_price + sl_dist
 
@@ -181,7 +203,7 @@ class Analyzer:
             max_tp_price = current_price - min(max_rr_tp_dist, max_adr_tp_dist)
             take_profit = max(float(macro_tp_price), max_tp_price)
 
-            pullback_entry = min(stop_loss - 0.55 * sl_dist, current_price + 0.5 * atr_5m)
+            pullback_entry = min(stop_loss - 0.65 * sl_dist, current_price + 0.5 * atr_5m)
             raw_risk = max(stop_loss - current_price, 0.0)
             raw_reward = current_price - take_profit
 
@@ -203,9 +225,11 @@ class Analyzer:
                 "micro_slope_atr": 0.0,
                 "micro_aligned": False,
                 "predicted_stop_hit": False,
+                "micro_valid": True,
             }
 
-        # Полный OHLC-анализ 5m прогноза + спред-скорректированный R:R
+        # Полный OHLC-анализ микро-прогноза + спред-скорректированный R:R
+        micro_valid = True
         if pred_5m is not None and not pred_5m.empty:
             micro = analyze_micro_ohlc(
                 direction=direction,
@@ -216,7 +240,8 @@ class Analyzer:
                 atr_5m=atr_5m,
                 spread_price=spread_price,
             )
-            if micro.get("pullback_entry") is not None:
+            micro_valid = bool(micro.get("valid", False))
+            if micro_valid and micro.get("pullback_entry") is not None:
                 pullback_entry = float(micro["pullback_entry"])
             eff_risk = float(micro["effective_risk"])
             eff_reward = float(micro["effective_reward"])
@@ -226,6 +251,7 @@ class Analyzer:
             micro_aligned = bool(micro["micro_aligned"])
             predicted_stop_hit = bool(micro["predicted_stop_hit"])
         else:
+            micro_valid = (pred_5m is None)
             eff_risk = max(raw_risk + spread_price, 1e-12)
             eff_reward = max(raw_reward - spread_price, 0.0)
             effective_rrr = round(eff_reward / eff_risk, 2) if eff_reward > 0 else 0.0
@@ -263,6 +289,7 @@ class Analyzer:
             "micro_slope_atr": round(micro_slope_atr, 3),
             "micro_aligned": micro_aligned,
             "predicted_stop_hit": predicted_stop_hit,
+            "micro_valid": micro_valid,
         }
 
     def analyze_candidates(
@@ -273,14 +300,14 @@ class Analyzer:
     ) -> List[Dict[str, Any]]:
         """
         Полный каскадный анализ отобранных пар:
-        1. Ансамблевая 1h макро-валидация на Kronos-base (488 -> 24, multi-sample).
-        2. Проверка консенсуса, IQR/ATR, R² и MAE/ATR на 1h.
-        3. Ансамблевый 5m микро-снайпер по полному OHLC (stop-hit, pullback_entry, spread-adjusted R:R).
-        4. Калиброванная уверенность и строгие фильтры по порогам config.py.
+        1. Ансамблевая 1h макро-валидация на Kronos-base (MACRO_LOOKBACK -> MACRO_PRED_LEN, multi-sample).
+        2. Проверка консенсуса, IQR/ATR, R² и MAE/ATR на 1h (с ранним отсевом до запуска 15m инференса).
+        3. Ансамблевый микро-снайпер по полному OHLC (stop-hit, pullback_entry, spread-adjusted R:R).
+        4. Калиброванная уверенность и строгие фильтры по порогам config.py (включая WAIT_PULLBACK).
         """
         final_signals = []
         logger.info(
-            f"[Analyzer] Глубокий ансамблевый анализ (1h + 5m) для {len(top_candidates)} пар "
+            f"[Analyzer] Глубокий ансамблевый анализ ({config.MACRO_TIMEFRAME} + {config.MICRO_TIMEFRAME}) для {len(top_candidates)} пар "
             f"(samples={config.ANALYZER_SAMPLE_COUNT})..."
         )
 
@@ -289,22 +316,33 @@ class Analyzer:
                 ticker = candidate["ticker"]
                 display_name = candidate["display_name"]
                 decimals = DataProvider.get_price_decimals(ticker)
-                df_1h = pairs_data_1h[ticker]
+                df_1h = pairs_data_1h.get(ticker)
                 df_5m = pairs_data_5m.get(ticker)
 
-                if df_5m is None or len(df_5m) < config.MICRO_LOOKBACK:
-                    logger.warning(f"[Analyzer] Недостаточно 5m данных для {ticker}, пропускаем.")
+                if df_1h is None or len(df_1h) < config.MACRO_LOOKBACK:
+                    logger.warning(f"[Analyzer] Недостаточно {config.MACRO_TIMEFRAME} данных для {ticker}, пропускаем.")
                     continue
+                if df_5m is None or len(df_5m) < config.MICRO_LOOKBACK:
+                    logger.warning(f"[Analyzer] Недостаточно {config.MICRO_TIMEFRAME} данных для {ticker}, пропускаем.")
+                    continue
+
+                df_1h = df_1h.iloc[-config.MACRO_LOOKBACK:].reset_index(drop=True)
+                df_5m = df_5m.iloc[-config.MICRO_LOOKBACK:].reset_index(drop=True)
 
                 curr_price_1h = float(df_1h["close"].iloc[-1])
                 curr_price_5m = float(df_5m["close"].iloc[-1])
                 atr_1h = self._compute_atr(df_1h, period=24)
                 atr_5m = self._compute_atr(df_5m, period=24)
+                if atr_5m <= 0:
+                    atr_5m = (atr_1h / 2.0) if atr_1h > 0 else float(curr_price_5m * 0.0008)
 
                 # -------------------------------------------------------------
                 # Шаг 1: 1h Макро-валидация (ансамбль Kronos-base)
                 # -------------------------------------------------------------
-                x_ts_1h, y_ts_1h = DataProvider.prepare_timestamps(df_1h, pred_len=config.MACRO_PRED_LEN, freq="1h")
+                x_ts_1h, y_ts_1h = DataProvider.prepare_timestamps(
+                    df_1h, pred_len=config.MACRO_PRED_LEN, freq=config.MACRO_TIMEFRAME
+                )
+                seed_1h = _deterministic_seed("analyzer_1h", ticker, x_ts_1h.iloc[-1])
                 ens_1h = predict_ensemble(
                     predictor=self.predictor,
                     df=df_1h,
@@ -320,11 +358,12 @@ class Analyzer:
                     max_iqr_atr_ratio=config.MAX_IQR_ATR_RATIO,
                     min_consensus=config.MIN_SAMPLE_CONSENSUS,
                     verbose=False,
+                    seed=seed_1h,
                 )
 
                 pred_1h = ens_1h["median_df"]
                 if pred_1h.empty:
-                    logger.warning(f"[Analyzer] Пустой 1h прогноз для {ticker}, пропускаем.")
+                    logger.warning(f"[Analyzer] Пустой {config.MACRO_TIMEFRAME} прогноз для {ticker}, пропускаем.")
                     continue
 
                 pred_1h_close = pred_1h["close"].values.astype(np.float64)
@@ -333,6 +372,14 @@ class Analyzer:
                 macro_pips = DataProvider.calc_pips(ticker, macro_diff)
                 macro_return_pct = float(macro_diff / curr_price_1h * 100.0)
                 base_macro_direction = ens_1h["median_direction"]
+
+                # Защита от рассинхрона curr_price_1h vs curr_price_5m при внутричасовых сканах:
+                # если цена сдвинулась против 1h закрытия > 0.75*ATR_1h, не раздуваем искусственный R:R.
+                intra_hour_drift = curr_price_5m - curr_price_1h
+                adverse_drift_against_1h = (
+                    (base_macro_direction == "LONG" and intra_hour_drift < -0.75 * atr_1h and atr_1h > 0)
+                    or (base_macro_direction == "SHORT" and intra_hour_drift > 0.75 * atr_1h and atr_1h > 0)
+                )
                 macro_tp_price = macro_final_price if base_macro_direction != "NEUTRAL" else curr_price_5m
 
                 consensus_1h = float(ens_1h["directional_consensus"])
@@ -356,70 +403,77 @@ class Analyzer:
                     if macro_models_agree else 0.0
                 )
 
-                # -------------------------------------------------------------
-                # Шаг 2: Микро-снайпер (ансамбль Kronos-base на 15m по полному OHLC)
-                # -------------------------------------------------------------
-                x_ts_5m, y_ts_5m = DataProvider.prepare_timestamps(
-                    df_5m, pred_len=config.MICRO_PRED_LEN, freq=config.MICRO_TIMEFRAME
-                )
-                ens_5m = predict_ensemble(
-                    predictor=self.predictor,
-                    df=df_5m,
-                    x_timestamp=x_ts_5m,
-                    y_timestamp=y_ts_5m,
-                    pred_len=config.MICRO_PRED_LEN,
-                    T=config.TEMPERATURE,
-                    top_p=config.TOP_P,
-                    sample_count=config.SCREENER_SAMPLE_COUNT,
-                    current_price=curr_price_5m,
-                    atr=atr_5m,
-                    min_return_pct=0.0,
-                    max_iqr_atr_ratio=config.MAX_IQR_ATR_RATIO,
-                    verbose=False,
-                )
-                pred_5m = ens_5m["median_df"]
-                micro_final_price = float(pred_5m["close"].iloc[-1]) if not pred_5m.empty else curr_price_5m
-                micro_pips = DataProvider.calc_pips(ticker, micro_final_price - curr_price_5m)
-
-                # Wilder EMA RSI(14) на 5m
+                # Wilder EMA RSI(14) на микро-таймфрейме
                 rsi_5m = self._compute_wilder_rsi(df_5m["close"], period=14)
-
-                # -------------------------------------------------------------
-                # Шаг 3: Синтез сигналов, гейты качества и калиброванная уверенность
-                # -------------------------------------------------------------
                 neutral_levels = self.calculate_micro_levels(ticker, curr_price_5m, "NEUTRAL", curr_price_5m, df_5m, df_1h)
 
-                if not macro_models_agree:
-                    levels = neutral_levels
-                    action = "NEUTRAL"
+                # Ранний отсев по 1h-гейтам ДО тяжёлого запуска 15m ансамбля Kronos-base
+                macro_gate_failed = False
+                if not traj_1h.get("valid", False):
+                    macro_gate_failed = True
+                    reason = "Невалидная макро-траектория Kronos-base"
+                    confidence = 0.0
+                elif not macro_models_agree:
+                    macro_gate_failed = True
                     reason = "Расхождение макро-моделей (Small vs Base на 1h)"
                     confidence = 20.0
+                elif adverse_drift_against_1h:
+                    macro_gate_failed = True
+                    reason = "Внутричасовой импульс против закрытия 1h (>0.75 ATR) — прогноз 1h устарел"
+                    confidence = 20.0
                 elif abs(macro_return_pct) < config.MIN_MACRO_RETURN_PCT:
-                    levels = neutral_levels
-                    action = "NEUTRAL"
-                    reason = f"Малый суточный потенциал ({macro_return_pct:+.2f}%, минимум {config.MIN_MACRO_RETURN_PCT:.2f}%)"
+                    macro_gate_failed = True
+                    reason = f"Малый {config.MACRO_PRED_LEN}h потенциал ({macro_return_pct:+.2f}%, минимум {config.MIN_MACRO_RETURN_PCT:.2f}%)"
                     confidence = 25.0
                 elif config.ANALYZER_SAMPLE_COUNT > 1 and consensus_1h < config.MIN_SAMPLE_CONSENSUS:
-                    levels = neutral_levels
-                    action = "NEUTRAL"
+                    macro_gate_failed = True
                     reason = f"Низкий консенсус сэмплов Kronos-base ({consensus_1h:.0%} < {config.MIN_SAMPLE_CONSENSUS:.0%})"
                     confidence = 30.0
                 elif config.ANALYZER_SAMPLE_COUNT > 1 and iqr_atr_1h > config.MAX_IQR_ATR_RATIO:
-                    levels = neutral_levels
-                    action = "NEUTRAL"
+                    macro_gate_failed = True
                     reason = f"Высокая неопределённость ансамбля (IQR/ATR {iqr_atr_1h:.2f} > {config.MAX_IQR_ATR_RATIO:.2f})"
                     confidence = 30.0
                 elif mae_atr_1h > config.MAX_MAE_ATR_RATIO:
-                    levels = neutral_levels
-                    action = "NEUTRAL"
+                    macro_gate_failed = True
                     reason = f"Глубокая прогнозируемая просадка MAE/ATR ({mae_atr_1h:.2f} > {config.MAX_MAE_ATR_RATIO:.2f})"
                     confidence = 35.0
                 elif macro_r2 < config.MIN_MACRO_R2:
-                    levels = neutral_levels
-                    action = "NEUTRAL"
+                    macro_gate_failed = True
                     reason = f"Нелинейная 1h траектория Kronos-base (R² {macro_r2:.2f} < {config.MIN_MACRO_R2:.2f})"
                     confidence = 35.0
+
+                if macro_gate_failed:
+                    levels = neutral_levels
+                    action = "NEUTRAL"
+                    micro_pips = 0.0
                 else:
+                    # ---------------------------------------------------------
+                    # Шаг 2: Микро-снайпер (ансамбль Kronos-base на MICRO_TIMEFRAME)
+                    # ---------------------------------------------------------
+                    x_ts_5m, y_ts_5m = DataProvider.prepare_timestamps(
+                        df_5m, pred_len=config.MICRO_PRED_LEN, freq=config.MICRO_TIMEFRAME
+                    )
+                    seed_5m = _deterministic_seed("analyzer_micro", ticker, x_ts_5m.iloc[-1])
+                    ens_5m = predict_ensemble(
+                        predictor=self.predictor,
+                        df=df_5m,
+                        x_timestamp=x_ts_5m,
+                        y_timestamp=y_ts_5m,
+                        pred_len=config.MICRO_PRED_LEN,
+                        T=config.TEMPERATURE,
+                        top_p=config.TOP_P,
+                        sample_count=config.SCREENER_SAMPLE_COUNT,
+                        current_price=curr_price_5m,
+                        atr=atr_5m,
+                        min_return_pct=0.0,
+                        max_iqr_atr_ratio=config.MAX_IQR_ATR_RATIO,
+                        verbose=False,
+                        seed=seed_5m,
+                    )
+                    pred_5m = ens_5m["median_df"]
+                    micro_final_price = float(pred_5m["close"].iloc[-1]) if not pred_5m.empty else curr_price_5m
+                    micro_pips = DataProvider.calc_pips(ticker, micro_final_price - curr_price_5m)
+
                     levels = self.calculate_micro_levels(
                         ticker=ticker,
                         current_price=curr_price_5m,
@@ -442,9 +496,19 @@ class Analyzer:
                         min_rrr=config.MIN_RISK_REWARD_RATIO,
                     )
 
-                    if levels["reward_pips"] <= 0:
+                    if not levels.get("micro_valid", True):
+                        action = "NEUTRAL"
+                        reason = f"Невалидный {config.MICRO_TIMEFRAME} OHLC-прогноз Kronos-base"
+                    elif levels["reward_pips"] <= 0:
                         action = "NEUTRAL"
                         reason = "Цена уже достигла 1h цели или спред перекрывает потенциал"
+                    elif levels["predicted_stop_hit"]:
+                        # Прогноз прямого сноса стопа ОБЯЗАН блокировать вход, а не ставить лимитку навстречу стопу
+                        action = "NEUTRAL"
+                        reason = (
+                            f"Отклонено: {config.MICRO_TIMEFRAME} прогноз предсказывает выбивание Stop-Loss "
+                            f"(predicted_stop_hit=True)"
+                        )
                     elif levels["risk_reward_ratio"] < config.MIN_RISK_REWARD_RATIO:
                         if levels["pullback_rrr"] >= config.MIN_RISK_REWARD_RATIO:
                             action = "WAIT_PULLBACK"
@@ -459,55 +523,50 @@ class Analyzer:
                                 f"Недостаточный Risk/Reward с учётом спреда (с рынка 1:{levels['risk_reward_ratio']:.2f}, "
                                 f"от отката 1:{levels['pullback_rrr']:.2f}, минимум 1:{config.MIN_RISK_REWARD_RATIO:.1f})"
                             )
-                    elif levels["predicted_stop_hit"]:
-                        action = "WAIT_PULLBACK"
-                        reason = (
-                            f"1h тренд подтверждён ({macro_pips:+.1f} p, консенсус {consensus_1h:.0%}), "
-                            f"но {config.MICRO_TIMEFRAME} прогноз допускает тест стопа — ждём коррекцию к {levels['pullback_entry']:.{decimals}f}"
-                        )
                     elif base_macro_direction == "LONG":
                         if rsi_5m > 75.0:
                             action = "WAIT_PULLBACK"
                             reason = (
-                                f"Макро-тренд вверх (+{macro_pips} p), но 5m перекуплен (RSI {rsi_5m:.1f}). "
+                                f"Макро-тренд вверх (+{macro_pips} p), но {config.MICRO_TIMEFRAME} перекуплен (RSI {rsi_5m:.1f}). "
                                 f"Ждём откат к {levels['pullback_entry']:.{decimals}f}"
                             )
                         elif levels["micro_aligned"]:
                             action = "LONG"
                             reason = (
                                 f"Подтверждённый вход: 1h ансамбль (+{macro_pips} p, {consensus_1h:.0%}, R² {macro_r2:.2f}), "
-                                f"5m импульс вверх"
+                                f"{config.MICRO_TIMEFRAME} импульс вверх"
                             )
                         else:
                             action = "WAIT_PULLBACK"
                             reason = (
-                                f"Макро-тренд вверх, на 5m нет подтверждённого импульса. "
+                                f"Макро-тренд вверх, на {config.MICRO_TIMEFRAME} нет подтверждённого импульса. "
                                 f"Ждём откат к {levels['pullback_entry']:.{decimals}f}"
                             )
                     elif base_macro_direction == "SHORT":
                         if rsi_5m < 25.0:
                             action = "WAIT_PULLBACK"
                             reason = (
-                                f"Макро-тренд вниз ({macro_pips} p), но 5m перепродан (RSI {rsi_5m:.1f}). "
+                                f"Макро-тренд вниз ({macro_pips} p), но {config.MICRO_TIMEFRAME} перепродан (RSI {rsi_5m:.1f}). "
                                 f"Ждём отскок к {levels['pullback_entry']:.{decimals}f}"
                             )
                         elif levels["micro_aligned"]:
                             action = "SHORT"
                             reason = (
                                 f"Подтверждённый вход: 1h ансамбль ({macro_pips} p, {consensus_1h:.0%}, R² {macro_r2:.2f}), "
-                                f"5m импульс вниз"
+                                f"{config.MICRO_TIMEFRAME} импульс вниз"
                             )
                         else:
                             action = "WAIT_PULLBACK"
                             reason = (
-                                f"Макро-тренд вниз, на 5m нет подтверждённого импульса. "
+                                f"Макро-тренд вниз, на {config.MICRO_TIMEFRAME} нет подтверждённого импульса. "
                                 f"Ждём отскок к {levels['pullback_entry']:.{decimals}f}"
                             )
                     else:
                         action = "NEUTRAL"
                         reason = "Боковой рынок / флэт"
 
-                    if action in ("LONG", "SHORT") and confidence < config.MIN_CONFIDENCE_SCORE:
+                    # Гейт уверенности применяется и к рыночным входам, и к боевым лимиткам WAIT_PULLBACK
+                    if action in ("LONG", "SHORT", "WAIT_PULLBACK") and confidence < config.MIN_CONFIDENCE_SCORE:
                         action = "NEUTRAL"
                         reason = f"Низкая калиброванная уверенность ({confidence:.1f}%, минимум {config.MIN_CONFIDENCE_SCORE:.0f}%)"
 
@@ -519,6 +578,8 @@ class Analyzer:
                     "ticker": ticker,
                     "symbol": display_name,
                     "action": action,
+                    "direction": base_macro_direction,
+                    "macro_direction": base_macro_direction,
                     "confidence_score": round(float(confidence), 1),
                     "entry_price": levels["entry_price"],
                     "take_profit": levels["take_profit"],

@@ -2,12 +2,33 @@ import numpy as np
 import pandas as pd
 import torch
 from huggingface_hub import PyTorchModelHubMixin
-import sys
 
 from tqdm import trange
 
-sys.path.append("../")
-from model.module import *
+try:
+    from .module import (
+        BSQuantizer,
+        DependencyAwareLayer,
+        DualHead,
+        HierarchicalEmbedding,
+        RMSNorm,
+        TemporalEmbedding,
+        TransformerBlock,
+        nn,
+        F,
+    )
+except ImportError:
+    from model.module import (
+        BSQuantizer,
+        DependencyAwareLayer,
+        DualHead,
+        HierarchicalEmbedding,
+        RMSNorm,
+        TemporalEmbedding,
+        TransformerBlock,
+        nn,
+        F,
+    )
 
 
 class KronosTokenizer(nn.Module, PyTorchModelHubMixin):
@@ -348,8 +369,7 @@ def top_k_top_p_filtering(
         top_k = min(max(top_k, min_tokens_to_keep), logits.size(-1))  # Safety check
         # Remove all tokens with a probability less than the last token of the top-k
         indices_to_remove = logits < torch.topk(logits, top_k)[0][..., -1, None]
-        logits[indices_to_remove] = filter_value
-        return logits
+        logits = logits.masked_fill(indices_to_remove, filter_value)
 
     if top_p < 1.0:
         sorted_logits, sorted_indices = torch.sort(logits, descending=True)
@@ -366,13 +386,18 @@ def top_k_top_p_filtering(
 
         # scatter sorted tensors to original indexing
         indices_to_remove = sorted_indices_to_remove.scatter(1, sorted_indices, sorted_indices_to_remove)
-        logits[indices_to_remove] = filter_value
-        return logits
+        logits = logits.masked_fill(indices_to_remove, filter_value)
+
+    return logits
 
 
-def sample_from_logits(logits, temperature=1.0, top_k=None, top_p=None, sample_logits=True):
+def sample_from_logits(logits, temperature=1.0, top_k=None, top_p=None, sample_logits=True, generator=None):
     temperature = max(float(temperature), 1e-5)
-    logits = logits / temperature
+    logits = logits.float() / temperature
+    # Защита от NaN/Inf в логитах до softmax/multinomial
+    if not torch.isfinite(logits).all():
+        logits = torch.nan_to_num(logits, nan=0.0, posinf=1e4, neginf=-1e4)
+
     if top_k is not None or top_p is not None:
         effective_top_k = top_k if top_k is not None else 0
         effective_top_p = top_p if top_p is not None else 1.0
@@ -380,11 +405,18 @@ def sample_from_logits(logits, temperature=1.0, top_k=None, top_p=None, sample_l
             logits = top_k_top_p_filtering(logits, top_k=effective_top_k, top_p=effective_top_p)
 
     probs = F.softmax(logits, dim=-1)
+    if not torch.isfinite(probs).all() or (probs.sum(dim=-1) <= 0).any():
+        probs = torch.nan_to_num(probs, nan=0.0, posinf=0.0, neginf=0.0)
+        bad_rows = probs.sum(dim=-1, keepdim=True) <= 0
+        if bad_rows.any():
+            uniform = torch.full_like(probs, 1.0 / probs.size(-1))
+            probs = torch.where(bad_rows, uniform, probs)
+        probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
 
     if not sample_logits:
         _, x = torch.topk(probs, k=1, dim=-1)
     else:
-        x = torch.multinomial(probs, num_samples=1)
+        x = torch.multinomial(probs, num_samples=1, generator=generator)
 
     return x
 
@@ -404,6 +436,7 @@ def auto_regressive_inference(
     sample_count=5,
     verbose=False,
     return_samples: bool = False,
+    seed: int = None,
 ):
     if pred_len <= 0:
         raise ValueError(f"pred_len must be positive, got {pred_len}.")
@@ -415,6 +448,11 @@ def auto_regressive_inference(
             x = torch.clip(x, -clip, clip)
 
         device = x.device
+        generator = None
+        if seed is not None:
+            generator = torch.Generator(device=device)
+            generator.manual_seed(int(seed) & 0x7FFFFFFF)
+
         x = x.unsqueeze(1).repeat(1, sample_count, 1, 1).reshape(-1, x.size(1), x.size(2)).to(device)
         x_stamp = x_stamp.unsqueeze(1).repeat(1, sample_count, 1, 1).reshape(-1, x_stamp.size(1), x_stamp.size(2)).to(device)
         y_stamp = y_stamp.unsqueeze(1).repeat(1, sample_count, 1, 1).reshape(-1, y_stamp.size(1), y_stamp.size(2)).to(device)
@@ -459,11 +497,15 @@ def auto_regressive_inference(
 
             s1_logits, context = model.decode_s1(input_tokens[0], input_tokens[1], current_stamp)
             s1_logits = s1_logits[:, -1, :]
-            sample_pre = sample_from_logits(s1_logits, temperature=T, top_k=top_k, top_p=top_p, sample_logits=True)
+            sample_pre = sample_from_logits(
+                s1_logits, temperature=T, top_k=top_k, top_p=top_p, sample_logits=True, generator=generator
+            )
 
             s2_logits = model.decode_s2(context, sample_pre)
             s2_logits = s2_logits[:, -1, :]
-            sample_post = sample_from_logits(s2_logits, temperature=T, top_k=top_k, top_p=top_p, sample_logits=True)
+            sample_post = sample_from_logits(
+                s2_logits, temperature=T, top_k=top_k, top_p=top_p, sample_logits=True, generator=generator
+            )
 
             generated_pre[:, i] = sample_pre.squeeze(-1)
             generated_post[:, i] = sample_post.squeeze(-1)
@@ -480,16 +522,30 @@ def auto_regressive_inference(
         full_pre = torch.cat([x_token[0], generated_pre], dim=1)
         full_post = torch.cat([x_token[1], generated_post], dim=1)
 
-        context_start = max(0, total_seq_len - max_context)
-        input_tokens = [
-            full_pre[:, context_start:total_seq_len].contiguous(),
-            full_post[:, context_start:total_seq_len].contiguous()
-        ]
-        z = tokenizer.decode(input_tokens, half=True)
+        if pred_len <= max_context:
+            context_start = max(0, total_seq_len - max_context)
+            input_tokens = [
+                full_pre[:, context_start:total_seq_len].contiguous(),
+                full_post[:, context_start:total_seq_len].contiguous()
+            ]
+            z = tokenizer.decode(input_tokens, half=True)
+            z = z[:, -pred_len:, :]
+        else:
+            decoded_chunks = []
+            for start in range(initial_seq_len, total_seq_len, max_context):
+                end = min(start + max_context, total_seq_len)
+                win_start = max(0, end - max_context)
+                chunk_z = tokenizer.decode(
+                    [full_pre[:, win_start:end].contiguous(), full_post[:, win_start:end].contiguous()],
+                    half=True,
+                )
+                decoded_chunks.append(chunk_z[:, -(end - start):, :])
+            z = torch.cat(decoded_chunks, dim=1)
+
         z = z.reshape(-1, sample_count, z.size(1), z.size(2))
         preds = z.float().cpu().numpy()
         if return_samples:
-            return preds[:, :, -pred_len:, :]
+            return preds
         preds = np.mean(preds, axis=1)
 
         return preds
@@ -564,8 +620,9 @@ class KronosPredictor:
         if df[feature_cols].isnull().values.any():
             raise ValueError(f"Input DataFrame {prefix}contains NaN values in price or volume columns.")
 
-        x = df[feature_cols].values.astype(np.float32)
-        if not np.all(np.isfinite(x)):
+        # Расчёт z-score в float64 исключает потерю значащих разрядов на узких парах (USDHKD, EURCHF)
+        x64 = df[feature_cols].values.astype(np.float64)
+        if not np.all(np.isfinite(x64)):
             raise ValueError(f"Input DataFrame {prefix}contains non-finite (NaN/Inf) values in price or volume columns.")
 
         x_time_df = calc_time_stamps(x_timestamp)
@@ -575,18 +632,21 @@ class KronosPredictor:
         if not np.all(np.isfinite(x_stamp)) or not np.all(np.isfinite(y_stamp)):
             raise ValueError(f"Timestamps {prefix}contain non-finite values.")
 
-        x_mean, x_std = np.mean(x, axis=0), np.std(x, axis=0)
-        x_norm = (x - x_mean) / (x_std + 1e-5)
+        x_mean = np.mean(x64, axis=0)
+        x_std = np.std(x64, axis=0)
+        denom = np.where(x_std > 0.0, x_std, np.maximum(np.abs(x_mean) * 1e-6, 1e-8))
+        x_norm = ((x64 - x_mean) / denom).astype(np.float32)
         if self.clip is not None:
             x_norm = np.clip(x_norm, -self.clip, self.clip)
 
         return x_norm, x_stamp, y_stamp, x_mean, x_std
 
     def _denormalize_to_df(self, pred_arr, x_mean, x_std, y_timestamp):
-        denorm = pred_arr * (x_std + 1e-5) + x_mean
+        denom = np.where(x_std > 0.0, x_std, 0.0)
+        denorm = pred_arr.astype(np.float64) * denom + x_mean
         return pd.DataFrame(denorm, columns=self.price_cols + [self.vol_col, self.amt_vol], index=y_timestamp)
 
-    def generate(self, x, x_stamp, y_stamp, pred_len, T, top_k, top_p, sample_count, verbose, return_samples: bool = False):
+    def generate(self, x, x_stamp, y_stamp, pred_len, T, top_k, top_p, sample_count, verbose, return_samples: bool = False, seed: int = None):
 
         x_tensor = torch.from_numpy(np.array(x).astype(np.float32)).to(self.device)
         x_stamp_tensor = torch.from_numpy(np.array(x_stamp).astype(np.float32)).to(self.device)
@@ -607,6 +667,7 @@ class KronosPredictor:
             sample_count,
             verbose,
             return_samples=return_samples,
+            seed=seed,
         )
         if return_samples:
             preds = preds[:, :, -pred_len:, :]
@@ -614,7 +675,7 @@ class KronosPredictor:
             preds = preds[:, -pred_len:, :]
         return preds
 
-    def predict(self, df, x_timestamp, y_timestamp, pred_len, T=1.0, top_k=0, top_p=0.9, sample_count=1, verbose=True, return_samples: bool = False):
+    def predict(self, df, x_timestamp, y_timestamp, pred_len, T=1.0, top_k=0, top_p=0.9, sample_count=1, verbose=True, return_samples: bool = False, seed: int = None):
         if pred_len <= 0:
             raise ValueError(f"pred_len must be positive, got {pred_len}.")
         if sample_count < 1:
@@ -631,19 +692,19 @@ class KronosPredictor:
         if return_samples:
             preds = self.generate(
                 x_batch, x_stamp_batch, y_stamp_batch, pred_len, T, top_k, top_p, sample_count, verbose,
-                return_samples=True,
+                return_samples=True, seed=seed,
             )
             return [
                 self._denormalize_to_df(preds[0, s], x_mean, x_std, y_timestamp)
                 for s in range(preds.shape[1])
             ]
 
-        preds = self.generate(x_batch, x_stamp_batch, y_stamp_batch, pred_len, T, top_k, top_p, sample_count, verbose)
+        preds = self.generate(x_batch, x_stamp_batch, y_stamp_batch, pred_len, T, top_k, top_p, sample_count, verbose, seed=seed)
         preds = preds.squeeze(0)
         return self._denormalize_to_df(preds, x_mean, x_std, y_timestamp)
 
 
-    def predict_batch(self, df_list, x_timestamp_list, y_timestamp_list, pred_len, T=1.0, top_k=0, top_p=0.9, sample_count=1, verbose=True, return_samples: bool = False):
+    def predict_batch(self, df_list, x_timestamp_list, y_timestamp_list, pred_len, T=1.0, top_k=0, top_p=0.9, sample_count=1, verbose=True, return_samples: bool = False, seed: int = None):
         """
         Perform parallel (batch) prediction on multiple time series. All series must have the same historical length and prediction length (pred_len).
 
@@ -712,7 +773,7 @@ class KronosPredictor:
         if return_samples:
             preds = self.generate(
                 x_batch, x_stamp_batch, y_stamp_batch, pred_len, T, top_k, top_p, sample_count, verbose,
-                return_samples=True,
+                return_samples=True, seed=seed,
             )
             # preds: (B, S, pred_len, feat)
             return [
@@ -723,7 +784,7 @@ class KronosPredictor:
                 for i in range(num_series)
             ]
 
-        preds = self.generate(x_batch, x_stamp_batch, y_stamp_batch, pred_len, T, top_k, top_p, sample_count, verbose)
+        preds = self.generate(x_batch, x_stamp_batch, y_stamp_batch, pred_len, T, top_k, top_p, sample_count, verbose, seed=seed)
         # preds: (B, pred_len, feat)
         return [
             self._denormalize_to_df(preds[i], means[i], stds[i], y_timestamp_list[i])

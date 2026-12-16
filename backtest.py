@@ -167,7 +167,19 @@ def prepare_timestamps(df: pd.DataFrame, pred_len: int = 24, freq: str = "1h") -
 
     x_timestamp = pd.Series(pd.to_datetime(df["timestamps"], utc=True).dt.tz_localize(None)).reset_index(drop=True)
     last_time = x_timestamp.iloc[-1]
-    delta = pd.Timedelta(minutes=5) if freq in ("5m", "5min") else pd.Timedelta(hours=1)
+    tf_norm = str(freq).strip().lower()
+    if tf_norm in ("5m", "5min"):
+        delta = pd.Timedelta(minutes=5)
+    elif tf_norm in ("15m", "15min"):
+        delta = pd.Timedelta(minutes=15)
+    elif tf_norm in ("30m", "30min"):
+        delta = pd.Timedelta(minutes=30)
+    elif tf_norm == "4h":
+        delta = pd.Timedelta(hours=4)
+    elif tf_norm == "1d":
+        delta = pd.Timedelta(days=1)
+    else:
+        delta = pd.Timedelta(hours=1)
 
     y_dates: List[pd.Timestamp] = []
     cursor = last_time
@@ -744,8 +756,8 @@ def evaluate_macro_trajectory(
     expected_return_pct = float(price_diff / current_price * 100.0)
     expected_pips = calc_pips(ticker, price_diff)
 
-    pred_high = float(np.max(pred_close))
-    pred_low = float(np.min(pred_close))
+    pred_high = float(np.max(pred_df["high"].values)) if "high" in pred_df.columns else float(np.max(pred_close))
+    pred_low = float(np.min(pred_df["low"].values)) if "low" in pred_df.columns else float(np.min(pred_close))
     max_up_pips = calc_pips(ticker, pred_high - current_price)
     max_down_pips = calc_pips(ticker, pred_low - current_price)
 
@@ -766,7 +778,8 @@ def evaluate_macro_trajectory(
 
     metrics_mod = _try_import_optional("metrics")
     if metrics_mod is not None and hasattr(metrics_mod, "compute_quality_score"):
-        spread_cost_atr = (get_pair_spread_pips(ticker) * get_pip_size(ticker)) / max(atr_1h, 1e-12) if atr_1h > 0 else 0.0
+        horizon_vol = max(atr_1h * math.sqrt(max(len(pred_close), 1)), current_price * 1e-4)
+        spread_cost_atr = (get_pair_spread_pips(ticker) * get_pip_size(ticker)) / horizon_vol
         quality_score = float(metrics_mod.compute_quality_score(
             expected_atr_move=expected_atr_move,
             trend_r2=r_squared,
@@ -1338,17 +1351,25 @@ def compute_backtest_metrics(trades: Sequence[Dict[str, Any]]) -> Dict[str, Any]
     sharpe_ratio = 0.0
     day_keys = [t.get("entry_day") for t in trades if t.get("entry_day") is not None]
     if len(day_keys) == total_trades:
-        unique_days, inv = np.unique(day_keys, return_inverse=True)
-        if unique_days.size >= 2:
-            daily_totals = np.bincount(inv, weights=r_vals)
-            daily_std = float(np.std(daily_totals, ddof=1))
-            if daily_std > 1e-12:
-                sharpe_ratio = round(float(np.mean(daily_totals) / daily_std * math.sqrt(252.0)), 4)
+        min_d, max_d = int(min(day_keys)), int(max(day_keys))
+        if max_d > min_d:
+            # Полный календарь рабочих дней (Пн–Пт), включая дни без сделок (0.0R), без завышения Sharpe!
+            start_ts = pd.Timestamp("1970-01-01") + pd.Timedelta(days=min_d)
+            end_ts = pd.Timestamp("1970-01-01") + pd.Timedelta(days=max_d)
+            bcal = pd.bdate_range(start=start_ts, end=end_ts)
+            ts_index = [pd.Timestamp("1970-01-01") + pd.Timedelta(days=int(d)) for d in day_keys]
+            daily_series = pd.Series(r_vals, index=ts_index).groupby(level=0).sum().reindex(bcal, fill_value=0.0)
+            if len(daily_series) >= 2:
+                daily_std = float(daily_series.std(ddof=1))
+                if daily_std > 1e-12:
+                    sharpe_ratio = round(float(daily_series.mean() / daily_std * math.sqrt(252.0)), 4)
     else:
         entry_times = [t.get("entry_time") for t in trades if t.get("entry_time")]
         if len(entry_times) == total_trades:
             try:
-                daily_series = pd.Series(r_vals, index=pd.to_datetime(entry_times)).resample("1D").sum()
+                dts = pd.to_datetime(entry_times)
+                bcal = pd.bdate_range(start=dts.min().normalize(), end=dts.max().normalize())
+                daily_series = pd.Series(r_vals, index=dts.normalize()).groupby(level=0).sum().reindex(bcal, fill_value=0.0)
                 if len(daily_series) >= 2:
                     daily_std = float(daily_series.std(ddof=1))
                     if daily_std > 1e-12:
@@ -1573,16 +1594,31 @@ class WalkForwardBacktester:
             self.analyzer = Analyzer(device=self.device)
 
     @staticmethod
-    def _detect_is_open_stamped(df_1h: pd.DataFrame, df_5m: pd.DataFrame, ts_5m_arr: np.ndarray) -> bool:
-        """Detects once per pair whether 1h timestamps mark bar open (yfinance) or bar close."""
+    def _micro_bar_minutes(df_micro: pd.DataFrame) -> int:
+        """Определяет реальный шаг микро-баров в минутах (15 для 15m, 5 для 5m)."""
+        if df_micro is not None and len(df_micro) >= 2 and "timestamps" in df_micro.columns:
+            diffs = pd.to_datetime(df_micro["timestamps"]).diff().dropna()
+            pos_diffs = diffs[diffs > pd.Timedelta(0)]
+            if not pos_diffs.empty:
+                mins = int(round(pos_diffs.median().total_seconds() / 60.0))
+                if mins in (1, 5, 15, 30, 60):
+                    return mins
+        tf = str(getattr(config, "MICRO_TIMEFRAME", "15m")).strip().lower()
+        return 15 if tf in ("15m", "15min") else 5
+
+    @classmethod
+    def _detect_is_open_stamped(cls, df_1h: pd.DataFrame, df_5m: pd.DataFrame, ts_5m_arr: np.ndarray) -> bool:
+        """Detects once per pair whether 1h timestamps mark bar open (yfinance/MT5) or bar close."""
         sample_idx = min(len(df_1h) - 1, int(config.MACRO_LOOKBACK))
         t_1h = pd.Timestamp(df_1h["timestamps"].iloc[sample_idx])
         c_1h = float(df_1h["close"].iloc[sample_idx])
+        micro_min = cls._micro_bar_minutes(df_5m)
+        last_sub_offset = pd.Timedelta(minutes=max(60 - micro_min, 0))
 
-        pos_open = int(np.searchsorted(ts_5m_arr, np.datetime64(t_1h + pd.Timedelta(minutes=55))))
+        pos_open = int(np.searchsorted(ts_5m_arr, np.datetime64(t_1h + last_sub_offset)))
         pos_close = int(np.searchsorted(ts_5m_arr, np.datetime64(t_1h)))
 
-        err_open = abs(float(df_5m["close"].iloc[pos_open]) - c_1h) if pos_open < len(df_5m) and pd.Timestamp(ts_5m_arr[pos_open]) == (t_1h + pd.Timedelta(minutes=55)) else float("inf")
+        err_open = abs(float(df_5m["close"].iloc[pos_open]) - c_1h) if pos_open < len(df_5m) and pd.Timestamp(ts_5m_arr[pos_open]) == (t_1h + last_sub_offset) else float("inf")
         err_close = abs(float(df_5m["close"].iloc[pos_close]) - c_1h) if pos_close < len(df_5m) and pd.Timestamp(ts_5m_arr[pos_close]) == t_1h else float("inf")
         if math.isfinite(err_open) or math.isfinite(err_close):
             return err_open <= err_close
@@ -1688,12 +1724,17 @@ class WalkForwardBacktester:
             config.MIN_MACRO_RETURN_PCT,
             config.MIN_RISK_REWARD_RATIO,
             config.MIN_CONFIDENCE_SCORE,
+            config.MIN_SAMPLE_CONSENSUS,
+            config.MAX_MAE_ATR_RATIO,
         )
         if relax_config_for_calibration:
             config.MIN_MACRO_RETURN_PCT = min(float(config.MIN_MACRO_RETURN_PCT), float(calibration_min_macro_ret))
             config.MIN_RISK_REWARD_RATIO = min(float(config.MIN_RISK_REWARD_RATIO), float(calibration_min_rrr))
             config.MIN_CONFIDENCE_SCORE = 0.0
+            config.MIN_SAMPLE_CONSENSUS = min(float(config.MIN_SAMPLE_CONSENSUS), 0.40)
+            config.MAX_MAE_ATR_RATIO = max(float(config.MAX_MAE_ATR_RATIO), 1.50)
 
+        micro_min_map = {p: self._micro_bar_minutes(data_5m[p]) for p in pairs}
         records: List[Dict[str, Any]] = []
         try:
             for t_eval in eval_timestamps:
@@ -1709,12 +1750,13 @@ class WalkForwardBacktester:
                     df1_full = data_1h[p]
                     df5_full = data_5m[p]
                     is_open_stamped = open_stamped_map[p]
+                    micro_min = micro_min_map[p]
                     if is_open_stamped:
-                        cutoff_5m = t_eval + pd.Timedelta(minutes=55)
+                        cutoff_5m = t_eval + pd.Timedelta(minutes=max(60 - micro_min, 0))
                         sim_start = t_eval + pd.Timedelta(hours=1)
                     else:
                         cutoff_5m = t_eval
-                        sim_start = t_eval + pd.Timedelta(minutes=5)
+                        sim_start = t_eval + pd.Timedelta(minutes=micro_min)
 
                     # O(log N) binary search slice strictly <= cutoff_5m
                     end_5m = int(np.searchsorted(ts_arr_5m[p], np.datetime64(cutoff_5m), side="right"))
@@ -1728,7 +1770,7 @@ class WalkForwardBacktester:
                     if ts_arr_1h[p][idx_1h] > np.datetime64(t_eval):
                         raise AssertionError("Look-ahead violation detected in 1h slice")
                     if ts_arr_5m[p][end_5m - 1] > np.datetime64(cutoff_5m):
-                        raise AssertionError("Look-ahead violation detected in 5m slice")
+                        raise AssertionError("Look-ahead violation detected in micro slice")
 
                     slice_1h[p] = df1_win
                     slice_5m[p] = df5_win
@@ -1761,12 +1803,13 @@ class WalkForwardBacktester:
                     enriched = self._derive_signal_features(sig, cand_by_ticker.get(ticker), slice_1h[ticker], regime_info)
                     enriched["signal_time"] = str(sim_start)
 
-                    if self.sim_timeframe == "5m":
+                    if self.sim_timeframe in ("5m", "15m"):
+                        bars_per_hour = max(1, 60 // micro_min_map.get(ticker, 15))
                         start_5m = int(np.searchsorted(ts_arr_5m[ticker], np.datetime64(sim_start), side="left"))
-                        future_5m = data_5m[ticker].iloc[start_5m: start_5m + self.horizon_bars * 12]
-                        if len(future_5m) >= 12:
+                        future_5m = data_5m[ticker].iloc[start_5m: start_5m + self.horizon_bars * bars_per_hour]
+                        if len(future_5m) >= bars_per_hour:
                             future_bars = future_5m
-                            eff_horizon = self.horizon_bars * 12
+                            eff_horizon = self.horizon_bars * bars_per_hour
                         else:
                             start_1h = int(np.searchsorted(ts_arr_1h[ticker], np.datetime64(sim_start), side="left"))
                             future_bars = data_1h[ticker].iloc[start_1h: start_1h + self.horizon_bars]
@@ -1784,7 +1827,8 @@ class WalkForwardBacktester:
                         horizon_bars=eff_horizon,
                     )
                     if trade is not None:
-                        trade["entry_day"] = int(sim_start.normalize().value // 86_400_000_000_000)
+                        # Unit-independent (совместимо и с pandas 2.x ns, и с pandas 3.x us!)
+                        trade["entry_day"] = int((sim_start.normalize() - pd.Timestamp("1970-01-01")).days)
                     records.append({
                         "signal": enriched,
                         "trade": trade,
@@ -1793,7 +1837,13 @@ class WalkForwardBacktester:
                     })
         finally:
             if relax_config_for_calibration:
-                config.MIN_MACRO_RETURN_PCT, config.MIN_RISK_REWARD_RATIO, config.MIN_CONFIDENCE_SCORE = saved_cfg
+                (
+                    config.MIN_MACRO_RETURN_PCT,
+                    config.MIN_RISK_REWARD_RATIO,
+                    config.MIN_CONFIDENCE_SCORE,
+                    config.MIN_SAMPLE_CONSENSUS,
+                    config.MAX_MAE_ATR_RATIO,
+                ) = saved_cfg
 
         return records
 

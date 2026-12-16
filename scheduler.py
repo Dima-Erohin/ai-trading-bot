@@ -1,4 +1,5 @@
 import argparse
+import html
 import inspect
 import logging
 import os
@@ -15,17 +16,10 @@ import config
 from market_regime import is_tradable_session
 from telegram_bot import TelegramController
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[
-        logging.StreamHandler(sys.stdout),
-    ],
-)
 logger = logging.getLogger("AutonomousScheduler")
 
-# Default AI scan hours in UTC from AUTONOMOUS_BOT_ARCHITECTURE.md
-AI_SCAN_HOURS_UTC: Tuple[int, ...] = (0, 6, 7, 8, 10, 12, 14, 16)
+# Default AI scan hours & tick interval from config.py (single source of truth)
+AI_SCAN_HOURS_UTC: Tuple[int, ...] = tuple(getattr(config, "AI_SCAN_HOURS_UTC", (0, 6, 7, 8, 10, 12, 14, 16)))
 AI_SCAN_SECOND_UTC: int = 15
 AI_SCAN_WINDOW_MINUTES: int = 10
 MSK_TZ = timezone(timedelta(hours=3))
@@ -179,34 +173,42 @@ class AutonomousRunner:
         self,
         num_pairs: int = config.NUM_PAIRS_SCAN,
         top_n: int = config.TOP_CANDIDATES_COUNT,
-        tick_interval_sec: int = 60,
-        scan_hours: Sequence[int] = AI_SCAN_HOURS_UTC,
+        tick_interval_sec: Optional[int] = None,
+        scan_hours: Optional[Sequence[int]] = None,
         kronos_api_url: Optional[str] = None,
         device: Optional[str] = None,
         db_path: Optional[str] = None,
         api_timeout_sec: float = 900.0,
-        broker_type: str = "paper",
+        broker_type: Optional[str] = None,
         mt5_path: Optional[str] = None,
         allow_live: bool = False,
     ):
         self.num_pairs = int(num_pairs)
         self.top_n = int(top_n)
-        self.tick_interval_sec = max(5, int(tick_interval_sec))
+        raw_tick = getattr(config, "TRADE_TICK_INTERVAL_SEC", 60) if tick_interval_sec is None else tick_interval_sec
+        # Ограничиваем интервал <= 300с, чтобы цикл никогда не перешагнул 10-минутное окно скана
+        self.tick_interval_sec = max(5, min(int(raw_tick), 300))
         self.kronos_api_url = (
             kronos_api_url.rstrip("/")
             if kronos_api_url
             else os.getenv("KRONOS_API_URL", "").strip().rstrip("/") or None
         )
+        self.api_key = os.getenv("KRONOS_API_KEY", "").strip() or None
         self.device = device
-        self.db_path = db_path or str(config.REPORTS_DIR / "autonomous_trades.db")
-        self.api_timeout_sec = float(api_timeout_sec)
-        self.broker_type = (broker_type or os.getenv("BROKER_TYPE", "paper")).strip().lower()
+        self.broker_type = (broker_type if broker_type is not None else os.getenv("BROKER_TYPE", "paper")).strip().lower() or "paper"
         self.mt5_path = mt5_path
         self.allow_live = bool(allow_live)
+        self.db_path = db_path or str(config.get_default_db_path(self.broker_type, allow_live=self.allow_live))
+        self.api_timeout_sec = float(api_timeout_sec)
 
-        self.scheduler = AutonomousScheduler(scan_hours=scan_hours)
+        eff_scan_hours = scan_hours if scan_hours is not None else tuple(getattr(config, "AI_SCAN_HOURS_UTC", AI_SCAN_HOURS_UTC))
+        self.scheduler = AutonomousScheduler(scan_hours=eff_scan_hours)
         self._stop_event = threading.Event()
         self._http = requests.Session()
+        self._scan_lock = threading.Lock()
+        self._scan_thread: Optional[threading.Thread] = None
+        self._last_scan_fail_at: float = 0.0
+        self._scan_retry_cooldown_sec: float = 60.0
 
         # Lazily initialized components
         self._db: Any = None
@@ -218,7 +220,7 @@ class AutonomousRunner:
         self._local_bot: Any = None
 
     def _ensure_components(self) -> None:
-        """Lazily wire TradeDatabase, PaperBroker, RiskManager, NewsFilter, TradeManager, TelegramController."""
+        """Lazily wire TradeDatabase, Broker, RiskManager, NewsFilter, TradeManager, TelegramController."""
         if self._trade_manager is not None and self._telegram is not None:
             return
 
@@ -229,6 +231,7 @@ class AutonomousRunner:
                 TradeDatabase,
                 db_path=self.db_path,
                 path=self.db_path,
+                initial_balance=float(getattr(config, "INITIAL_BALANCE", 10000.0)),
             )
             # Restore persisted last_scan_slot if available
             if hasattr(self._db, "get_state") and self.scheduler.last_scan_slot is None:
@@ -315,8 +318,9 @@ class AutonomousRunner:
                 continue
             logger.info("TradeManager event: %s", ev)
             if self._telegram is not None:
-                self._telegram.send_event_alert(ev)
-                sent += 1
+                ok = self._telegram.send_event_alert(ev)
+                if ok:
+                    sent += 1
         return sent
 
     def fetch_ai_signals(self, force_scan: bool = False) -> Dict[str, Any]:
@@ -331,8 +335,11 @@ class AutonomousRunner:
                 "top_n": self.top_n,
                 "force_scan": force_scan,
             }
+            headers: Dict[str, str] = {}
+            if self.api_key:
+                headers["X-API-Key"] = self.api_key
             logger.info("Requesting remote Kronos AI scan: POST %s %s", url, payload)
-            resp = self._http.post(url, json=payload, timeout=self.api_timeout_sec)
+            resp = self._http.post(url, json=payload, headers=headers, timeout=self.api_timeout_sec)
             resp.raise_for_status()
             data = resp.json()
             return data if isinstance(data, dict) else {"signals": []}
@@ -396,56 +403,95 @@ class AutonomousRunner:
     def stop(self) -> None:
         self._stop_event.set()
 
+    def close(self) -> None:
+        """Безопасно освобождает все ресурсы (Telegram, MT5, SQLite, HTTP)."""
+        if self._telegram is not None:
+            try:
+                self._telegram.stop_polling()
+            except Exception as exc:
+                logger.debug("Error stopping Telegram polling: %s", exc)
+        if self._broker is not None and callable(getattr(self._broker, "disconnect", None)):
+            try:
+                self._broker.disconnect()
+            except Exception as exc:
+                logger.debug("Error disconnecting broker: %s", exc)
+        if self._db is not None and callable(getattr(self._db, "close", None)):
+            try:
+                self._db.close()
+            except Exception as exc:
+                logger.debug("Error closing TradeDatabase: %s", exc)
+        try:
+            self._http.close()
+        except Exception:
+            pass
+
     def _install_signal_handlers(self) -> None:
         if threading.current_thread() is not threading.main_thread():
             return
 
-        def _handle_signal(signum: int, _frame: Any) -> None:
-            logger.info("Received signal %s, initiating graceful shutdown...", signum)
-            self.stop()
+        # Внутри signal handler избегаем вызова logger.info() (не reentrant-safe для stdout)
+        def _handle_signal(_signum: int, _frame: Any) -> None:
+            self._stop_event.set()
 
-        for sig in (signal.SIGINT, signal.SIGTERM):
+        sigs = [signal.SIGINT, signal.SIGTERM]
+        if hasattr(signal, "SIGBREAK"):
+            sigs.append(signal.SIGBREAK)
+        for sig in sigs:
             try:
                 signal.signal(sig, _handle_signal)
             except (ValueError, OSError):
                 pass
 
+    def _run_scheduled_scan_bg(self, slot: str) -> None:
+        """Выполняет плановый AI-скан в отдельном потоке, не замораживая 60s тик сопровождения."""
+        try:
+            self.run_scan(force_scan=False)
+            # Фиксируем слот в БД и памяти ТОЛЬКО ПОСЛЕ успешного завершения скана!
+            self._persist_scan_slot(slot)
+            logger.info("Scheduled AI scan for slot %s UTC completed and persisted.", slot)
+        except Exception as exc:
+            self._last_scan_fail_at = time.monotonic()
+            logger.error("Error during Contour 1 AI scan (slot %s): %s", slot, exc, exc_info=True)
+        finally:
+            self._scan_lock.release()
+
     def run_daemon(self) -> None:
         """
         Main 24/7 2-contour autonomous loop:
-        - Contour 2 tick every `tick_interval_sec`
-        - Contour 1 AI scan on scheduled UTC hours (`HH:00:15 UTC`)
+        - Contour 2 tick every `tick_interval_sec` (never blocked by Contour 1!)
+        - Contour 1 AI scan on scheduled UTC hours (`HH:00:15 UTC`) in a single-flight background thread
         - Telegram command polling in background thread
         """
-        self._ensure_components()
         self._install_signal_handlers()
         self._stop_event.clear()
 
-        if self._telegram is not None:
-            self._telegram.start_polling()
-            next_dt = self.scheduler.get_next_scan_utc()
-            next_msk = next_dt.astimezone(MSK_TZ)
-            mode_label = f"API ({self.kronos_api_url})" if self.kronos_api_url else "Local Kronos"
-            self._telegram.send_message(
-                f"🚀 <b>Kronos Autonomous Trader запущен</b>\n"
-                f"⚙️ Режим AI: <code>{mode_label}</code>\n"
-                f"⏱ Тик сопровождения: <b>{self.tick_interval_sec}s</b>\n"
-                f"🕒 Следующий AI-скан: <code>{next_dt.strftime('%Y-%m-%d %H:%M:%S UTC')} "
-                f"({next_msk.strftime('%H:%M:%S МСК')})</code>",
-                parse_mode="HTML",
+        try:
+            self._ensure_components()
+
+            if self._telegram is not None:
+                self._telegram.start_polling()
+                next_dt = self.scheduler.get_next_scan_utc()
+                next_msk = next_dt.astimezone(MSK_TZ)
+                mode_label = html.escape(f"API ({self.kronos_api_url})" if self.kronos_api_url else f"Local Kronos ({self.broker_type})")
+                self._telegram.send_message(
+                    f"🚀 <b>Kronos Autonomous Trader запущен</b>\n"
+                    f"⚙️ Режим AI: <code>{mode_label}</code>\n"
+                    f"⏱ Тик сопровождения: <b>{self.tick_interval_sec}s</b>\n"
+                    f"🕒 Следующий AI-скан: <code>{next_dt.strftime('%Y-%m-%d %H:%M:%S UTC')} "
+                    f"({next_msk.strftime('%H:%M:%S МСК')})</code>",
+                    parse_mode="HTML",
+                )
+
+            logger.info(
+                "AutonomousRunner daemon started (tick=%ds, scan_hours=%s, broker=%s, api_url=%s)",
+                self.tick_interval_sec,
+                self.scheduler.scan_hours,
+                self.broker_type,
+                self.kronos_api_url or "LOCAL",
             )
 
-        logger.info(
-            "AutonomousRunner daemon started (tick=%ds, scan_hours=%s, api_url=%s)",
-            self.tick_interval_sec,
-            self.scheduler.scan_hours,
-            self.kronos_api_url or "LOCAL",
-        )
-
-        try:
             while not self._stop_event.is_set():
                 loop_start = time.monotonic()
-                now_utc = datetime.now(timezone.utc)
 
                 # Contour 2: Fast TradeManager tick
                 try:
@@ -453,22 +499,33 @@ class AutonomousRunner:
                 except Exception as exc:
                     logger.error("Error during Contour 2 tick: %s", exc, exc_info=True)
 
-                # Contour 1: Scheduled AI scan
+                # Contour 1: Scheduled AI scan (вычисляем свежее now_utc после тика и запускаем асинхронно)
                 try:
-                    trigger, slot = self.scheduler.should_trigger(now_utc)
-                    if trigger:
-                        logger.info("Scheduled AI scan triggered for slot %s UTC", slot)
-                        self._persist_scan_slot(slot)
-                        self.run_scan(force_scan=False)
+                    now_scan_utc = datetime.now(timezone.utc)
+                    trigger, slot = self.scheduler.should_trigger(now_scan_utc)
+                    in_retry_cooldown = (time.monotonic() - self._last_scan_fail_at) < self._scan_retry_cooldown_sec
+                    if trigger and not in_retry_cooldown:
+                        if self._scan_lock.acquire(blocking=False):
+                            logger.info("Scheduled AI scan triggered for slot %s UTC (background thread)", slot)
+                            self._scan_thread = threading.Thread(
+                                target=self._run_scheduled_scan_bg,
+                                args=(slot,),
+                                name=f"AIScan-{slot}",
+                                daemon=True,
+                            )
+                            self._scan_thread.start()
+                        else:
+                            logger.debug("AI scan already in progress; skipping duplicate launch for slot %s", slot)
                 except Exception as exc:
-                    logger.error("Error during Contour 1 AI scan: %s", exc, exc_info=True)
+                    logger.error("Error scheduling Contour 1 AI scan: %s", exc, exc_info=True)
 
                 elapsed = time.monotonic() - loop_start
                 sleep_for = max(1.0, self.tick_interval_sec - elapsed)
                 self._stop_event.wait(timeout=sleep_for)
         finally:
-            if self._telegram is not None:
-                self._telegram.stop_polling()
+            if self._scan_thread is not None and self._scan_thread.is_alive():
+                self._scan_thread.join(timeout=5.0)
+            self.close()
             logger.info("AutonomousRunner daemon stopped cleanly.")
 
 
@@ -514,8 +571,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tick-interval",
         type=int,
-        default=60,
-        help="Интервал тика TradeManager в секундах (по умолчанию 60)",
+        default=int(getattr(config, "TRADE_TICK_INTERVAL_SEC", 60)),
+        help="Интервал тика TradeManager в секундах (5..300, по умолчанию из config.py)",
     )
     parser.add_argument(
         "--device",
@@ -533,7 +590,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--broker",
         type=str,
         choices=("paper", "mt5"),
-        default=os.getenv("BROKER_TYPE", "paper"),
+        default=os.getenv("BROKER_TYPE", "paper").strip().lower() or "paper",
         help="Режим брокера: paper (виртуальный) или mt5 (MetaTrader 5 на Windows)",
     )
     parser.add_argument(
@@ -556,6 +613,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=[logging.StreamHandler(sys.stdout)],
+    )
     max_pairs = len(config.FOREX_PAIRS)
     parser = build_arg_parser()
     args = parser.parse_args(argv)
@@ -577,16 +639,19 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         allow_live=args.allow_live,
     )
 
-    if args.once_tick:
-        events = runner.run_tick()
-        logger.info("Single tick completed. Events emitted: %d", len(events))
-    elif args.once_scan:
-        result = runner.run_scan(force_scan=args.force)
-        signals = result.get("scan", {}).get("signals", [])
-        logger.info("Single AI scan completed. Signals received: %d", len(signals))
-    else:
-        # Default to daemon when --daemon is passed or no mode flag is given
-        runner.run_daemon()
+    try:
+        if args.once_tick:
+            events = runner.run_tick()
+            logger.info("Single tick completed. Events emitted: %d", len(events))
+        elif args.once_scan:
+            result = runner.run_scan(force_scan=args.force)
+            signals = result.get("scan", {}).get("signals", [])
+            logger.info("Single AI scan completed. Signals received: %d", len(signals))
+        else:
+            # Default to daemon when --daemon is passed or no mode flag is given
+            runner.run_daemon()
+    finally:
+        runner.close()
 
 
 if __name__ == "__main__":

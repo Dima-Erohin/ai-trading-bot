@@ -1,0 +1,39 @@
+# Secrets & environment
+.env
+.env.*
+!.env.example
+
+# Virtual environments & caches
+.venv/
+.venv_*/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+
+# VCS & IDE
+.git/
+.gitignore
+.vscode/
+.idea/
+
+# Large local artifacts, weights, datasets & bundles (mount via volumes)
+weights/
+weights_finetuned/
+data_history/
+_chunks/
+*.tar.gz
+*.tgz
+*.zip
+
+# Runtime outputs, logs & databases
+*.log
+reports/*.db
+reports/*.db-wal
+reports/*.db-shm
+reports/*.json
+reports/*.jsonl
+reports/*.csv
+reports/*.tmp
+reports/gpu_*/

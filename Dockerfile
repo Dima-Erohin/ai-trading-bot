@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -13,32 +13,24 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-# Install CPU-only PyTorch first to keep image lean
+# Install CPU-only PyTorch first to keep the image lean, then project requirements
+COPY requirements.txt /tmp/requirements.txt
 RUN pip install --upgrade pip && \
-    pip install --index-url https://download.pytorch.org/whl/cpu torch
+    pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.4.0" && \
+    pip install -r /tmp/requirements.txt && \
+    rm -f /tmp/requirements.txt
 
-# Copy Kronos requirements if present and install project dependencies
-COPY Kronos/requirements.txt /tmp/kronos_requirements.txt
-RUN pip install \
-    numpy \
-    pandas \
-    einops==0.8.1 \
-    huggingface_hub==0.33.1 \
-    matplotlib==3.9.3 \
-    tqdm==4.67.1 \
-    safetensors==0.6.2 \
-    yfinance \
-    requests \
-    fastapi \
-    "uvicorn[standard]" \
-    pydantic \
-    scipy
+# Create unprivileged runtime user
+RUN useradd --create-home --shell /bin/bash --uid 1000 appuser
 
-# Copy application source
-COPY . /app
+# Copy application source (large weights, .env, .venv, reports are excluded by .dockerignore)
+COPY --chown=appuser:appuser . /app
 
 RUN mkdir -p /app/reports /app/weights && \
-    chmod +x /app/run.sh /app/run_api.sh /app/run_autonomous.sh 2>/dev/null || true
+    chown -R appuser:appuser /app/reports /app/weights && \
+    chmod +x /app/run.sh /app/run_api.sh /app/run_autonomous.sh /app/run_gpu_backtest.sh /app/run_gpu_finetune.sh 2>/dev/null || true
+
+USER appuser
 
 EXPOSE 8000
 

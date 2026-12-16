@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Union
 
+from data_provider import DataProvider
 from market_regime import _normalize_ticker, get_spread_price
 from storage import TradeDatabase
 
@@ -13,11 +14,8 @@ QuoteProvider = Callable[[List[str]], Dict[str, Dict[str, float]]]
 
 
 def _get_pip_size(ticker: str, symbol: Optional[str] = None) -> float:
-    """Возвращает размер 1 пипса (0.01 для JPY-пар, 0.0001 для остальных)."""
-    combined = f"{ticker} {symbol or ''}".upper()
-    if "JPY" in combined:
-        return 0.01
-    return 0.0001
+    """Возвращает корректный размер 1 пипса/пункта для Forex, металлов и индексов."""
+    return DataProvider.get_pip_size(ticker or symbol or "")
 
 
 def _validate_positive_finite(value: float, name: str) -> float:
@@ -59,6 +57,18 @@ def _validate_order_levels(
 
 class BaseBroker(ABC):
     """Абстрактный интерфейс торгового брокера (Paper / Demo / Live)."""
+
+    # Переопределяется в MT5Broker: серверные лимитки и SL/TP исполняются самим сервером брокера
+    manages_limit_orders_on_server: bool = False
+    manages_sl_tp_on_server: bool = False
+
+    def reconcile_state(self, now_utc: Optional[Union[datetime, str]] = None) -> List[Dict[str, Any]]:
+        """Синхронизирует локальную БД с реальным состоянием брокера (для Paper — no-op)."""
+        return []
+
+    def get_symbol_risk_specs(self, ticker: str) -> Optional[Dict[str, Any]]:
+        """Возвращает спецификацию инструмента (tick_value, tick_size, volume_min/step) от брокера."""
+        return None
 
     @abstractmethod
     def get_account_info(self) -> Dict[str, Any]:
@@ -165,7 +175,29 @@ class PaperBroker(BaseBroker):
         return self._db
 
     def get_account_info(self) -> Dict[str, Any]:
-        return self._db.get_account_state()
+        state = self._db.get_account_state()
+        balance = float(state.get("balance", 0.0))
+        open_positions = self._db.get_open_positions()
+        floating_pnl = 0.0
+        if open_positions and self._quote_provider is not None:
+            try:
+                tickers = list(dict.fromkeys(str(p["ticker"]) for p in open_positions if p.get("ticker")))
+                quotes = self.get_quotes(tickers) if tickers else {}
+                for pos in open_positions:
+                    q = quotes.get(pos["ticker"])
+                    if not q:
+                        continue
+                    is_long = str(pos["direction"]).upper() == "LONG"
+                    mark_px = float(q["bid"] if is_long else q["ask"])
+                    entry_px = float(pos["entry_price"])
+                    initial_risk = abs(entry_px - float(pos["initial_sl"]))
+                    if initial_risk > 1e-12:
+                        diff = (mark_px - entry_px) if is_long else (entry_px - mark_px)
+                        floating_pnl += (diff / initial_risk) * float(pos.get("risk_amount") or 0.0)
+            except Exception:
+                pass
+        state["equity"] = round(balance + floating_pnl, 2)
+        return state
 
     @staticmethod
     def _extract_latest_bar(raw_data: Any, yf_ticker: str, single_ticker: bool) -> Optional[Dict[str, float]]:
@@ -213,7 +245,12 @@ class PaperBroker(BaseBroker):
         mid = float(last["close"])
         high = max(float(last["high"]), mid)
         low = min(float(last["low"]), mid)
-        return {"mid": mid, "high": high, "low": low}
+        bar_ts_iso: Optional[str] = None
+        try:
+            bar_ts_iso = pd.to_datetime(df.index[-1], utc=True).isoformat()
+        except Exception:
+            bar_ts_iso = None
+        return {"mid": mid, "high": high, "low": low, "bar_timestamp_utc": bar_ts_iso}
 
     def _download_yfinance_bars(self, yf_tickers: List[str], period: str, interval: str) -> Dict[str, Dict[str, float]]:
         try:
@@ -277,6 +314,7 @@ class PaperBroker(BaseBroker):
                 "mid": float(mid),
                 "high": max(float(bar["high"]), mid),
                 "low": min(float(bar["low"]), mid),
+                "bar_timestamp_utc": bar.get("bar_timestamp_utc"),
             }
         return quotes
 
@@ -704,10 +742,11 @@ class PaperBroker(BaseBroker):
 
             risk_pips = float(pos["risk_pips"])
             initial_risk_price = abs(entry_px - float(pos["initial_sl"]))
-            if risk_pips > 0.0:
-                pnl_r = round(raw_pnl_pips / risk_pips, 4)
-            elif initial_risk_price > 1e-12:
+            # Используем реальную дистанцию до initial_sl (1.0R при срабатывании SL), чтобы спред не искажал R-кратность
+            if initial_risk_price > 1e-12:
                 pnl_r = round(price_diff / initial_risk_price, 4)
+            elif risk_pips > 0.0:
+                pnl_r = round(raw_pnl_pips / risk_pips, 4)
             else:
                 pnl_r = 0.0
 

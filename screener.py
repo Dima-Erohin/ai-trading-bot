@@ -1,3 +1,5 @@
+import hashlib
+import os
 import sys
 import math
 import logging
@@ -7,7 +9,8 @@ import numpy as np
 import torch
 
 import config
-sys.path.append(str(config.KRONOS_DIR))
+if str(config.KRONOS_DIR) not in sys.path:
+    sys.path.append(str(config.KRONOS_DIR))
 
 from model import Kronos, KronosTokenizer, KronosPredictor
 from data_provider import DataProvider
@@ -18,20 +21,30 @@ from market_regime import get_spread_pips, get_spread_price
 logger = logging.getLogger("Screener")
 
 
+def _deterministic_seed(*parts: Any) -> int:
+    raw = "|".join(str(p) for p in parts).encode("utf-8")
+    return int.from_bytes(hashlib.blake2b(raw, digest_size=4).digest(), "little") & 0x7FFFFFFF
+
+
 class Screener:
     """
-    Этап 1: Макро-скрининг валютных пар Forex на таймфрейме 1h.
-    Младшая модель Kronos-small анализирует 488 свечей истории (~20 дней)
-    и строит ансамбль прогнозов на 24 часа для отбора ТОП-N пар с лучшим трендом.
+    Этап 1: Макро-скрининг инструментов на таймфрейме config.MACRO_TIMEFRAME (1h).
+    Младшая модель Kronos-small анализирует MACRO_LOOKBACK свечей истории
+    и строит ансамбль прогнозов на MACRO_PRED_LEN баров для отбора ТОП-N кандидатов.
     """
-    def __init__(self, device: Optional[str] = None):
+    def __init__(self, device: Optional[str] = None, tokenizer: Optional[Any] = None):
         if device is None:
             self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
         else:
             self.device = device
 
-        logger.info(f"[Screener] Инициализация Kronos-small для Forex (1h скрининг) на: {self.device}...")
-        self.tokenizer = KronosTokenizer.from_pretrained(config.TOKENIZER_PATH)
+        if not os.path.isdir(config.SMALL_MODEL_PATH):
+            raise FileNotFoundError(f"Папка весов Kronos-small не найдена: {config.SMALL_MODEL_PATH}")
+        if tokenizer is None and not os.path.isdir(config.TOKENIZER_PATH):
+            raise FileNotFoundError(f"Папка весов KronosTokenizer не найдена: {config.TOKENIZER_PATH}")
+
+        logger.info(f"[Screener] Инициализация Kronos-small ({config.MACRO_TIMEFRAME} скрининг) на: {self.device}...")
+        self.tokenizer = tokenizer if tokenizer is not None else KronosTokenizer.from_pretrained(config.TOKENIZER_PATH)
         self.model = Kronos.from_pretrained(config.SMALL_MODEL_PATH)
         self.tokenizer.eval()
         self.model.eval()
@@ -48,13 +61,15 @@ class Screener:
 
     @staticmethod
     def _compute_atr_1h(historical_df: pd.DataFrame, period: int = 24) -> float:
+        if historical_df is None or historical_df.empty or not all(c in historical_df.columns for c in ("high", "low", "close")):
+            return 0.0
         prev_close = historical_df["close"].shift(1)
         tr = pd.concat([
             historical_df["high"] - historical_df["low"],
             (historical_df["high"] - prev_close).abs(),
             (historical_df["low"] - prev_close).abs(),
         ], axis=1).max(axis=1)
-        atr = float(tr.ewm(alpha=1.0 / period, adjust=False).mean().iloc[-1])
+        atr = float(tr.ewm(alpha=1.0 / max(int(period), 1), adjust=False).mean().iloc[-1])
         return atr if math.isfinite(atr) and atr > 0 else 0.0
 
     def evaluate_macro_trajectory(
@@ -76,7 +91,8 @@ class Screener:
         pip_size = DataProvider.get_pip_size(ticker)
         spread_price = get_spread_price(ticker, pip_size)
 
-        if pred_df is None or pred_df.empty or current_price <= 0:
+        def _neutral_result() -> Dict[str, Any]:
+            safe_px = round(float(current_price), decimals) if (current_price is not None and math.isfinite(float(current_price))) else 0.0
             return {
                 "quality_score": 0.0,
                 "ticker": ticker,
@@ -84,10 +100,10 @@ class Screener:
                 "direction": "NEUTRAL",
                 "expected_return_pct": 0.0,
                 "expected_pips": 0.0,
-                "current_price": round(float(current_price), decimals),
-                "pred_final_price": round(float(current_price), decimals),
-                "pred_high": round(float(current_price), decimals),
-                "pred_low": round(float(current_price), decimals),
+                "current_price": safe_px,
+                "pred_final_price": safe_px,
+                "pred_high": safe_px,
+                "pred_low": safe_px,
                 "max_up_pips": 0.0,
                 "max_down_pips": 0.0,
                 "trend_r2": 0.0,
@@ -100,18 +116,26 @@ class Screener:
                 "spread_pips": spread_pips,
             }
 
+        if pred_df is None or pred_df.empty or current_price is None or not math.isfinite(float(current_price)) or float(current_price) <= 0:
+            return _neutral_result()
+
+        current_price = float(current_price)
         pred_close = pred_df["close"].values.astype(np.float64)
         n_steps = len(pred_close)
-        if not np.all(np.isfinite(pred_close)):
-            return self.evaluate_macro_trajectory(ticker, current_price, pd.DataFrame(), historical_df)
+        if n_steps == 0 or not np.all(np.isfinite(pred_close)) or np.any(pred_close <= 0):
+            return _neutral_result()
 
         final_price = float(pred_close[-1])
         price_diff = final_price - current_price
         expected_return_pct = float(price_diff / current_price * 100.0)
         expected_pips = DataProvider.calc_pips(ticker, price_diff)
 
-        pred_high = float(np.max(pred_df["high"].values)) if "high" in pred_df.columns else float(np.max(pred_close))
-        pred_low = float(np.min(pred_df["low"].values)) if "low" in pred_df.columns else float(np.min(pred_close))
+        raw_high = pred_df["high"].values.astype(np.float64) if "high" in pred_df.columns else pred_close
+        raw_low = pred_df["low"].values.astype(np.float64) if "low" in pred_df.columns else pred_close
+        if not np.all(np.isfinite(raw_high)) or not np.all(np.isfinite(raw_low)):
+            return _neutral_result()
+        pred_high = float(np.max(raw_high))
+        pred_low = float(np.min(raw_low))
         max_up_pips = DataProvider.calc_pips(ticker, pred_high - current_price)
         max_down_pips = DataProvider.calc_pips(ticker, pred_low - current_price)
 
@@ -129,6 +153,8 @@ class Screener:
             atr=atr_1h,
             direction=direction,
         )
+        if not traj.get("valid", False):
+            return _neutral_result()
 
         horizon_vol = max(atr_1h * math.sqrt(n_steps), current_price * 1e-4)
         spread_cost_atr = spread_price / horizon_vol
@@ -193,44 +219,65 @@ class Screener:
 
         for sym in symbols:
             df = pairs_data_1h[sym]
-            if len(df) == config.MACRO_LOOKBACK:
-                x_ts, y_ts = DataProvider.prepare_timestamps(df, pred_len=config.MACRO_PRED_LEN, freq="1h")
-                df_list.append(df)
+            if df is not None and len(df) >= config.MACRO_LOOKBACK:
+                df_win = df.iloc[-config.MACRO_LOOKBACK:].reset_index(drop=True)
+                x_ts, y_ts = DataProvider.prepare_timestamps(
+                    df_win, pred_len=config.MACRO_PRED_LEN, freq=config.MACRO_TIMEFRAME
+                )
+                df_list.append(df_win)
                 x_ts_list.append(x_ts)
                 y_ts_list.append(y_ts)
-                atr_list.append(self._compute_atr_1h(df, period=24))
-                price_list.append(float(df["close"].iloc[-1]))
+                atr_list.append(self._compute_atr_1h(df_win, period=24))
+                price_list.append(float(df_win["close"].iloc[-1]))
                 valid_symbols.append(sym)
 
         if not valid_symbols:
-            logger.error("[Screener] Нет пар с требуемой глубиной 488 свечей.")
+            logger.error(f"[Screener] Нет пар с требуемой глубиной {config.MACRO_LOOKBACK} свечей.")
             return []
 
-        # На GPU используем крупный батч для максимальной утилизации VRAM, на CPU — компактный
-        if "cuda" in str(self.device):
-            batch_size = 32
+        # На GPU используем умеренный батч с авто-fallback при CUDA OOM, на CPU — компактный
+        is_cuda = "cuda" in str(self.device).lower()
+        if is_cuda:
+            batch_size = 16
         else:
             batch_size = 5 if config.SCREENER_SAMPLE_COUNT > 1 else 10
         all_ensembles: List[Dict[str, Any]] = []
 
         with torch.no_grad():
-            for i in range(0, len(valid_symbols), batch_size):
-                chunk_ensembles = predict_batch_ensemble(
-                    predictor=self.predictor,
-                    df_list=df_list[i : i + batch_size],
-                    x_timestamp_list=x_ts_list[i : i + batch_size],
-                    y_timestamp_list=y_ts_list[i : i + batch_size],
-                    pred_len=config.MACRO_PRED_LEN,
-                    T=config.TEMPERATURE,
-                    top_p=config.TOP_P,
-                    sample_count=config.SCREENER_SAMPLE_COUNT,
-                    current_prices=price_list[i : i + batch_size],
-                    atrs=atr_list[i : i + batch_size],
-                    min_return_pct=config.MIN_EXPECTED_RETURN_PCT,
-                    max_iqr_atr_ratio=config.MAX_IQR_ATR_RATIO,
-                    verbose=False,
+            idx = 0
+            while idx < len(valid_symbols):
+                end = min(idx + batch_size, len(valid_symbols))
+                chunk_seed = _deterministic_seed(
+                    "screener",
+                    valid_symbols[idx],
+                    x_ts_list[idx].iloc[-1] if len(x_ts_list[idx]) else 0,
                 )
-                all_ensembles.extend(chunk_ensembles)
+                try:
+                    chunk_ensembles = predict_batch_ensemble(
+                        predictor=self.predictor,
+                        df_list=df_list[idx:end],
+                        x_timestamp_list=x_ts_list[idx:end],
+                        y_timestamp_list=y_ts_list[idx:end],
+                        pred_len=config.MACRO_PRED_LEN,
+                        T=config.TEMPERATURE,
+                        top_p=config.TOP_P,
+                        sample_count=config.SCREENER_SAMPLE_COUNT,
+                        current_prices=price_list[idx:end],
+                        atrs=atr_list[idx:end],
+                        min_return_pct=config.MIN_EXPECTED_RETURN_PCT,
+                        max_iqr_atr_ratio=config.MAX_IQR_ATR_RATIO,
+                        verbose=False,
+                        seed=chunk_seed,
+                    )
+                    all_ensembles.extend(chunk_ensembles)
+                    idx = end
+                except torch.cuda.OutOfMemoryError:
+                    if is_cuda:
+                        torch.cuda.empty_cache()
+                    if batch_size <= 1:
+                        raise
+                    batch_size = max(1, batch_size // 2)
+                    logger.warning(f"[Screener] CUDA OOM — уменьшаем batch_size до {batch_size} и повторяем.")
 
         candidates = []
         for sym, historical_df, ens in zip(valid_symbols, df_list, all_ensembles):

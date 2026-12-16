@@ -1,3 +1,4 @@
+import inspect
 import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
@@ -37,7 +38,7 @@ def _extract_valid_sample_arrays(
             continue
 
         if "volume" in df.columns and "amount" in df.columns:
-            arr = df[FEATURE_COLS].to_numpy(dtype=np.float64)
+            arr = df[FEATURE_COLS].to_numpy(dtype=np.float64, copy=True)
         else:
             work_df = df[PRICE_COLS].copy()
             if "volume" not in df.columns:
@@ -46,10 +47,21 @@ def _extract_valid_sample_arrays(
             else:
                 work_df["volume"] = df["volume"]
                 work_df["amount"] = df["volume"] * df[PRICE_COLS].mean(axis=1)
-            arr = work_df[FEATURE_COLS].to_numpy(dtype=np.float64)
+            arr = work_df[FEATURE_COLS].to_numpy(dtype=np.float64, copy=True)
 
         if not np.all(np.isfinite(arr)):
             continue
+        # Отбрасываем неположительные декодированные цены и инвертированные свечи (high < low)
+        ohlc = arr[:, :4]
+        if np.any(ohlc <= 0.0):
+            continue
+        if np.any(ohlc[:, 1] < ohlc[:, 2]):
+            continue
+        # Нормализуем инвариант high >= max(open, close) и low <= min(open, close)
+        max_oc = np.maximum(ohlc[:, 0], ohlc[:, 3])
+        min_oc = np.minimum(ohlc[:, 0], ohlc[:, 3])
+        arr[:, 1] = np.maximum(arr[:, 1], max_oc)
+        arr[:, 2] = np.minimum(arr[:, 2], min_oc)
 
         if expected_len is None:
             expected_len = arr.shape[0]
@@ -138,15 +150,17 @@ def aggregate_sample_paths(
                 median_direction = "NEUTRAL"
 
         sample_final_closes = close_paths[:, -1]
+        sample_returns_pct = (sample_final_closes - curr) / curr * 100.0
+        # Исключаем околонулевой шум (+0.0001%) из направленного консенсуса
+        dir_noise_pct = max(min_return_pct * 0.25, 0.02) if min_return_pct > 0.0 else 0.0
         if median_direction == "LONG":
-            directional_consensus = float(np.mean(sample_final_closes > curr))
+            directional_consensus = float(np.mean(sample_returns_pct > dir_noise_pct))
         elif median_direction == "SHORT":
-            directional_consensus = float(np.mean(sample_final_closes < curr))
+            directional_consensus = float(np.mean(sample_returns_pct < -dir_noise_pct))
         else:
             directional_consensus = 0.0
 
         if valid_count > 1:
-            sample_returns_pct = (sample_final_closes - curr) / curr * 100.0
             sample_return_std_pct = float(np.std(sample_returns_pct))
         else:
             sample_return_std_pct = 0.0
@@ -159,7 +173,8 @@ def aggregate_sample_paths(
         iqr_atr_ratio = 0.0
     else:
         safe_atr = float(atr) if (atr is not None and math.isfinite(atr) and atr > 0.0) else 0.0
-        horizon_scale = max(safe_atr * math.sqrt(pred_len), 1e-12)
+        price_floor = (curr * 1e-4) if valid_price else 1e-6
+        horizon_scale = max(safe_atr * math.sqrt(pred_len), price_floor)
         median_iqr = float(np.median(p75_close - p25_close))
         iqr_atr_ratio = float(median_iqr / horizon_scale)
 
@@ -199,6 +214,7 @@ def predict_ensemble(
     verbose: bool = False,
     max_iqr_atr_ratio: Optional[float] = DEFAULT_MAX_IQR_ATR_RATIO,
     min_consensus: Optional[float] = None,
+    seed: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Generate ``sample_count`` Monte Carlo paths via ``predictor.predict(..., return_samples=True)``
@@ -207,18 +223,26 @@ def predict_ensemble(
     resolved_price = float(df["close"].iloc[-1]) if current_price is None else float(current_price)
     resolved_atr = _compute_atr(df, period=24) if atr is None else float(atr)
 
-    sample_dfs = predictor.predict(
-        df=df,
-        x_timestamp=x_timestamp,
-        y_timestamp=y_timestamp,
-        pred_len=pred_len,
-        T=T,
-        top_k=top_k,
-        top_p=top_p,
-        sample_count=sample_count,
-        verbose=verbose,
-        return_samples=True,
-    )
+    predict_kwargs: Dict[str, Any] = {
+        "df": df,
+        "x_timestamp": x_timestamp,
+        "y_timestamp": y_timestamp,
+        "pred_len": pred_len,
+        "T": T,
+        "top_k": top_k,
+        "top_p": top_p,
+        "sample_count": sample_count,
+        "verbose": verbose,
+        "return_samples": True,
+    }
+    if seed is not None:
+        try:
+            if "seed" in inspect.signature(predictor.predict).parameters:
+                predict_kwargs["seed"] = seed
+        except (TypeError, ValueError):
+            pass
+
+    sample_dfs = predictor.predict(**predict_kwargs)
     return aggregate_sample_paths(
         sample_dfs=sample_dfs,
         current_price=resolved_price,
@@ -245,6 +269,7 @@ def predict_batch_ensemble(
     verbose: bool = False,
     max_iqr_atr_ratio: Optional[float] = DEFAULT_MAX_IQR_ATR_RATIO,
     min_consensus: Optional[float] = None,
+    seed: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """
     Generate ``sample_count`` Monte Carlo paths per series via ``predictor.predict_batch(..., return_samples=True)``
@@ -273,18 +298,26 @@ def predict_batch_ensemble(
             raise ValueError(f"atrs length ({len(atrs)}) must match df_list ({num_series}).")
         resolved_atrs = [float(a) for a in atrs]
 
-    batch_samples = predictor.predict_batch(
-        df_list=list(df_list),
-        x_timestamp_list=list(x_timestamp_list),
-        y_timestamp_list=list(y_timestamp_list),
-        pred_len=pred_len,
-        T=T,
-        top_k=top_k,
-        top_p=top_p,
-        sample_count=sample_count,
-        verbose=verbose,
-        return_samples=True,
-    )
+    batch_kwargs: Dict[str, Any] = {
+        "df_list": list(df_list),
+        "x_timestamp_list": list(x_timestamp_list),
+        "y_timestamp_list": list(y_timestamp_list),
+        "pred_len": pred_len,
+        "T": T,
+        "top_k": top_k,
+        "top_p": top_p,
+        "sample_count": sample_count,
+        "verbose": verbose,
+        "return_samples": True,
+    }
+    if seed is not None:
+        try:
+            if "seed" in inspect.signature(predictor.predict_batch).parameters:
+                batch_kwargs["seed"] = seed
+        except (TypeError, ValueError):
+            pass
+
+    batch_samples = predictor.predict_batch(**batch_kwargs)
 
     return [
         aggregate_sample_paths(

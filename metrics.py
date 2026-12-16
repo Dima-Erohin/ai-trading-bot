@@ -61,15 +61,23 @@ def _extract_ohlc(pred_df: Optional[pd.DataFrame]) -> Optional[Tuple[np.ndarray,
     return close, high, low
 
 
-def _compute_origin_anchored_r2(current_price: float, pred_close: np.ndarray) -> float:
-    """Вычисляет линейный R^2 по ряду [current_price, *pred_close] (0.0 при плоском ряде)."""
+def _compute_origin_anchored_r2(current_price: float, pred_close: np.ndarray, dir_sign: int = 0) -> float:
+    """
+    Вычисляет линейный R^2 по ряду [current_price, *pred_close] (0.0 при плоском ряде
+    или если знак наклона линейной регрессии противоречит направлению сделки dir_sign).
+    """
     anchored = np.concatenate(([current_price], pred_close))
     x_axis = np.arange(anchored.size, dtype=np.float64)
     ss_tot = float(np.sum((anchored - np.mean(anchored)) ** 2))
-    if ss_tot <= 1e-12:
+    scale_floor = max((current_price * 1e-6) ** 2, 1e-12)
+    if ss_tot <= scale_floor:
         return 0.0
 
     slope, intercept = np.polyfit(x_axis, anchored, 1)
+    # Контртрендовый наклон (например, скачок вверх на шаге 1 и линейное падение при LONG) -> R^2 = 0
+    if dir_sign != 0 and (slope * dir_sign) <= 0.0:
+        return 0.0
+
     fitted = slope * x_axis + intercept
     ss_res = float(np.sum((anchored - fitted) ** 2))
     r2 = 1.0 - (ss_res / ss_tot)
@@ -114,7 +122,7 @@ def evaluate_trajectory_metrics(
     n_steps = int(pred_close.size)
     dir_label, dir_sign = _normalize_direction(direction)
 
-    trend_r2 = _compute_origin_anchored_r2(curr, pred_close)
+    trend_r2 = _compute_origin_anchored_r2(curr, pred_close, dir_sign=dir_sign)
 
     if dir_label == "LONG":
         mae_price = max(0.0, curr - float(np.min(pred_low)))
@@ -224,15 +232,18 @@ def _compute_pullback_entry(
     pred_low: np.ndarray,
     safe_atr_5m: float,
 ) -> Optional[float]:
-    """Вычисляет точку снайперского отката строго внутри интервала (SL, entry) / (entry, SL)."""
+    """
+    Вычисляет точку снайперского отката строго внутри интервала (SL, entry) / (entry, SL),
+    не позволяя сжать реальный стоп лимитки ниже 65% исходного sl_dist (защита от 2.5–3x раздувания лота).
+    """
     if not (entry > 0.0 and math.isfinite(sl)):
         return None
 
     if dir_label == "LONG" and sl < entry:
         sl_dist = entry - sl
         low_q25 = float(np.quantile(pred_low, 0.25))
-        lower_bound = sl + 0.35 * sl_dist
-        upper_bound = entry - 0.25 * safe_atr_5m if safe_atr_5m > 0.0 else entry - 0.05 * sl_dist
+        lower_bound = sl + 0.65 * sl_dist
+        upper_bound = entry - 0.25 * safe_atr_5m if safe_atr_5m > 0.0 else entry - 0.10 * sl_dist
         if upper_bound < lower_bound:
             upper_bound = lower_bound
         return float(np.clip(low_q25, lower_bound, upper_bound))
@@ -240,8 +251,8 @@ def _compute_pullback_entry(
     if dir_label == "SHORT" and sl > entry:
         sl_dist = sl - entry
         high_q75 = float(np.quantile(pred_high, 0.75))
-        upper_bound = sl - 0.35 * sl_dist
-        lower_bound = entry + 0.25 * safe_atr_5m if safe_atr_5m > 0.0 else entry + 0.05 * sl_dist
+        upper_bound = sl - 0.65 * sl_dist
+        lower_bound = entry + 0.25 * safe_atr_5m if safe_atr_5m > 0.0 else entry + 0.10 * sl_dist
         if lower_bound > upper_bound:
             lower_bound = upper_bound
         return float(np.clip(high_q75, lower_bound, upper_bound))
@@ -303,7 +314,7 @@ def analyze_micro_ohlc(
     micro_series = np.concatenate(([entry], pred_close))
     x_axis = np.arange(micro_series.size, dtype=np.float64)
     raw_slope = float(np.polyfit(x_axis, micro_series, 1)[0])
-    micro_slope_atr = raw_slope / max(safe_atr_5m, 1e-12)
+    micro_slope_atr = raw_slope / max(safe_atr_5m, entry * 1e-4)
 
     if dir_label == "LONG":
         micro_aligned = micro_slope_atr > DEFAULT_MICRO_SLOPE_THRESHOLD
@@ -319,7 +330,9 @@ def analyze_micro_ohlc(
     if dir_label == "LONG" and math.isfinite(sl):
         predicted_stop_hit = bool(min_low <= sl + 0.25 * safe_atr_5m)
     elif dir_label == "SHORT" and math.isfinite(sl):
-        predicted_stop_hit = bool(max_high >= sl - 0.25 * safe_atr_5m)
+        # На Bid-свечах SHORT стоп срабатывает по Ask = Bid + spread
+        short_buffer = max(0.25 * safe_atr_5m, safe_spread)
+        predicted_stop_hit = bool(max_high >= sl - short_buffer)
     else:
         predicted_stop_hit = False
 
