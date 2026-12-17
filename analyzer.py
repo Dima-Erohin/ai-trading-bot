@@ -20,7 +20,12 @@ from metrics import (
     analyze_micro_ohlc,
     compute_calibrated_confidence,
 )
-from market_regime import get_spread_pips, get_spread_price
+from market_regime import (
+    get_spread_pips,
+    get_spread_price,
+    classify_asset_class,
+    compute_vol_percentile_1h,
+)
 
 logger = logging.getLogger("Analyzer")
 
@@ -335,6 +340,55 @@ class Analyzer:
                 atr_5m = self._compute_atr(df_5m, period=24)
                 if atr_5m <= 0:
                     atr_5m = (atr_1h / 2.0) if atr_1h > 0 else float(curr_price_5m * 0.0008)
+
+                # Ранние структурные гейты ДО запуска Kronos-base (экономит GPU/CPU и защищает от слабых сегментов)
+                excluded_classes = set(getattr(config, "EXCLUDE_ASSET_CLASSES", ()))
+                asset_cls = classify_asset_class(ticker)
+                vol_pct_1h = compute_vol_percentile_1h(df_1h, period=24)
+                min_vol_pct = float(getattr(config, "MIN_VOLATILITY_PERCENTILE", 0.0))
+
+                if (excluded_classes and asset_cls in excluded_classes) or (min_vol_pct > 0.0 and vol_pct_1h < min_vol_pct):
+                    neutral_levels = self.calculate_micro_levels(ticker, curr_price_5m, "NEUTRAL", curr_price_5m, df_5m, df_1h)
+                    rsi_5m = self._compute_wilder_rsi(df_5m["close"], period=14)
+                    reason = (
+                        f"Исключённый класс актива ({asset_cls})"
+                        if (excluded_classes and asset_cls in excluded_classes)
+                        else f"Низкая волатильность 1h (LOW_VOL: {vol_pct_1h:.1f}% < {min_vol_pct:.1f}%)"
+                    )
+                    final_signals.append({
+                        "rank": idx,
+                        "ticker": ticker,
+                        "symbol": display_name,
+                        "action": "NEUTRAL",
+                        "direction": "NEUTRAL",
+                        "macro_direction": "NEUTRAL",
+                        "confidence_score": 0.0,
+                        "entry_price": neutral_levels["entry_price"],
+                        "take_profit": None,
+                        "stop_loss": None,
+                        "pullback_entry": None,
+                        "risk_pips": 0.0,
+                        "reward_pips": 0.0,
+                        "risk_reward_ratio": 0.0,
+                        "pullback_rrr": 0.0,
+                        "micro_timeframe": config.MICRO_TIMEFRAME,
+                        "spread_pips": neutral_levels["spread_pips"],
+                        "adr_pips": neutral_levels["adr_pips"],
+                        "macro_expected_pips": 0.0,
+                        "macro_return_pct": 0.0,
+                        "macro_r2": 0.0,
+                        "mae_atr_ratio": 0.0,
+                        "forecast_sharpe": 0.0,
+                        "directional_consensus": 0.0,
+                        "iqr_atr_ratio": 0.0,
+                        "micro_expected_pips": 0.0,
+                        "micro_slope_atr": 0.0,
+                        "predicted_stop_hit": False,
+                        "rsi_5m": round(float(rsi_5m), 1),
+                        "vol_percentile_1h": round(float(vol_pct_1h), 1),
+                        "reason": reason,
+                    })
+                    continue
 
                 # -------------------------------------------------------------
                 # Шаг 1: 1h Макро-валидация (ансамбль Kronos-base)

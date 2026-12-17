@@ -114,6 +114,12 @@ KNOWN_CURRENCIES = frozenset({
     "DKK", "HUF", "CZK", "ILS", "THB", "KRW", "INR", "BRL",
 })
 KNOWN_METALS = frozenset({"XAU", "XAG", "XPT", "XPD"})
+FOREX_MAJORS = frozenset({"EURUSD", "GBPUSD", "USDJPY", "USDCHF", "AUDUSD", "USDCAD", "NZDUSD"})
+FOREX_CROSSES = frozenset({
+    "EURGBP", "EURJPY", "GBPJPY", "AUDJPY", "EURAUD", "EURCAD", "EURNZD",
+    "EURCHF", "GBPCHF", "GBPAUD", "GBPCAD", "GBPNZD", "AUDCAD", "AUDCHF",
+    "AUDNZD", "CADJPY", "CHFJPY", "CADCHF", "NZDJPY", "NZDCAD", "NZDCHF",
+})
 KNOWN_INDICES = frozenset({
     "US500", "SPX500", "SPX", "USTEC", "NAS100", "NDX", "US30", "DOW30", "DJI",
     "US2000", "DE40", "GER40", "DAX", "UK100", "FTSE", "EUSTX50", "EU50",
@@ -357,3 +363,44 @@ def is_tradable_session(
         )
 
     return (True, session, f"Торговая сессия {session} активна")
+
+
+def classify_asset_class(symbol: str) -> str:
+    """
+    Классифицирует тикер в один из классов активов:
+    FOREX_MAJOR, FOREX_CROSS, FOREX_EXOTIC, METAL, INDEX.
+    """
+    clean = strip_broker_suffix(symbol)
+    if clean in FOREX_MAJORS:
+        return "FOREX_MAJOR"
+    if clean in FOREX_CROSSES:
+        return "FOREX_CROSS"
+    if clean.startswith(("XAU", "XAG", "XPT", "XPD")):
+        return "METAL"
+    if clean in KNOWN_INDICES or any(ch.isdigit() for ch in clean):
+        return "INDEX"
+    return "FOREX_EXOTIC"
+
+
+def compute_vol_percentile_1h(df_1h, period: int = 24) -> float:
+    """
+    Вычисляет строго каузальный перцентиль текущего Wilder ATR(period) относительно
+    всей видимой 1h-истории (0..100). При недостатке баров возвращает 50.0 (нейтрально).
+    """
+    if df_1h is None or len(df_1h) < max(48, period * 2):
+        return 50.0
+    import numpy as np
+    import pandas as pd
+
+    high = df_1h["high"].astype(np.float64)
+    low = df_1h["low"].astype(np.float64)
+    close = df_1h["close"].astype(np.float64)
+    prev_close = close.shift(1)
+    tr = pd.concat([high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1).max(axis=1)
+    atr_series = tr.ewm(alpha=1.0 / float(period), adjust=False).mean().dropna()
+    if len(atr_series) < 48:
+        return 50.0
+    curr_atr = float(atr_series.iloc[-1])
+    if not np.isfinite(curr_atr):
+        return 50.0
+    return float((atr_series <= curr_atr).mean() * 100.0)

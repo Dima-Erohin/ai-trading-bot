@@ -520,15 +520,20 @@ def run_gpu_backtest(
     disable_breakeven: bool = False,
     unconstrained: bool = False,
     server_utc_offset_hours: float = 0.0,
+    exclude_classes: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     t_start = time.time()
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_file = out_dir / "checkpoint_trades.jsonl"
     slots_file = out_dir / "checkpoint_slots.json"
 
-    # Сохраняем исходные пути config и гарантированно восстанавливаем их в finally
+    # Сохраняем исходные пути и фильтры config и гарантированно восстанавливаем их в finally
     saved_paths = (config.SMALL_MODEL_PATH, config.BASE_MODEL_PATH, config.TOKENIZER_PATH)
+    saved_exclude = getattr(config, "EXCLUDE_ASSET_CLASSES", ())
     try:
+        if exclude_classes is not None:
+            config.EXCLUDE_ASSET_CLASSES = tuple(c.strip().upper() for c in exclude_classes if c.strip())
+        active_exclude = set(getattr(config, "EXCLUDE_ASSET_CLASSES", ()))
         if weights_dir is not None:
             wdir = Path(weights_dir)
             if (wdir / "Kronos-small").is_dir():
@@ -540,6 +545,11 @@ def run_gpu_backtest(
             logger.info(f"Используются веса из {wdir} (small={config.SMALL_MODEL_PATH}, base={config.BASE_MODEL_PATH})")
 
         data_1h, data_15m, meta_by_sym = load_history_dataset(data_dir, server_utc_offset_hours=server_utc_offset_hours)
+        if active_exclude:
+            data_1h = {k: v for k, v in data_1h.items() if meta_by_sym.get(k, {}).get("asset_class") not in active_exclude}
+            data_15m = {k: v for k, v in data_15m.items() if k in data_1h}
+            meta_by_sym = {k: v for k, v in meta_by_sym.items() if k in data_1h}
+            logger.info(f"Фильтр классов активов {sorted(active_exclude)}: активных инструментов = {len(data_1h)}")
         if not data_1h:
             raise RuntimeError(f"В {data_dir} нет выгруженных 1h+15m CSV файлов. Сначала запустите export_mt5_history.py")
 
@@ -607,6 +617,9 @@ def run_gpu_backtest(
             "disable_breakeven": disable_breakeven,
             "unconstrained": unconstrained,
             "offset": server_utc_offset_hours,
+            "exclude_classes": sorted(active_exclude),
+            "min_r2": config.MIN_MACRO_R2,
+            "min_vol_pct": getattr(config, "MIN_VOLATILITY_PERCENTILE", 0.0),
         }, sort_keys=True).encode("utf-8")).hexdigest()[:12]
 
         all_trades: List[Dict[str, Any]] = []
@@ -844,6 +857,7 @@ def run_gpu_backtest(
         return summary
     finally:
         config.SMALL_MODEL_PATH, config.BASE_MODEL_PATH, config.TOKENIZER_PATH = saved_paths
+        config.EXCLUDE_ASSET_CLASSES = saved_exclude
 
 
 def main():
@@ -869,11 +883,18 @@ def main():
     parser.add_argument("--no-breakeven", action="store_true", help="Отключить перенос SL в безубыток (+1R)")
     parser.add_argument("--unconstrained", action="store_true", help="Отключить портфельный риск-менеджер (чистый тест сигналов)")
     parser.add_argument("--server-utc-offset", type=float, default=0.0, help="Сдвиг часов для старых CSV в серверном времени MT5 (напр. 2 или 3)")
+    parser.add_argument(
+        "--exclude-classes",
+        type=str,
+        default=None,
+        help="Классы активов для исключения через запятую (по умолчанию config.EXCLUDE_ASSET_CLASSES; '' = все классы)",
+    )
     args = parser.parse_args()
 
     ts_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     out_dir = Path(args.out_dir) if args.out_dir else (config.REPORTS_DIR / f"gpu_backtest_{ts_tag}")
     hours = [int(h.strip()) for h in args.scan_hours.split(",") if h.strip()]
+    excl = None if args.exclude_classes is None else [c.strip() for c in args.exclude_classes.split(",") if c.strip()]
 
     run_gpu_backtest(
         data_dir=Path(args.data_dir),
@@ -892,6 +913,7 @@ def main():
         disable_breakeven=args.no_breakeven,
         unconstrained=args.unconstrained,
         server_utc_offset_hours=args.server_utc_offset,
+        exclude_classes=excl,
     )
 
 

@@ -16,7 +16,12 @@ from model import Kronos, KronosTokenizer, KronosPredictor
 from data_provider import DataProvider
 from ensemble import predict_batch_ensemble
 from metrics import evaluate_trajectory_metrics, compute_quality_score
-from market_regime import get_spread_pips, get_spread_price
+from market_regime import (
+    get_spread_pips,
+    get_spread_price,
+    classify_asset_class,
+    compute_vol_percentile_1h,
+)
 
 logger = logging.getLogger("Screener")
 
@@ -217,10 +222,23 @@ class Screener:
         price_list = []
         valid_symbols = []
 
+        excluded_classes = set(getattr(config, "EXCLUDE_ASSET_CLASSES", ()))
+        min_vol_pct = float(getattr(config, "MIN_VOLATILITY_PERCENTILE", 0.0))
+        skipped_class = 0
+        skipped_low_vol = 0
+
         for sym in symbols:
+            if excluded_classes and classify_asset_class(sym) in excluded_classes:
+                skipped_class += 1
+                continue
             df = pairs_data_1h[sym]
             if df is not None and len(df) >= config.MACRO_LOOKBACK:
                 df_win = df.iloc[-config.MACRO_LOOKBACK:].reset_index(drop=True)
+                if min_vol_pct > 0.0:
+                    vol_pct = compute_vol_percentile_1h(df_win, period=24)
+                    if vol_pct < min_vol_pct:
+                        skipped_low_vol += 1
+                        continue
                 x_ts, y_ts = DataProvider.prepare_timestamps(
                     df_win, pred_len=config.MACRO_PRED_LEN, freq=config.MACRO_TIMEFRAME
                 )
@@ -231,8 +249,14 @@ class Screener:
                 price_list.append(float(df_win["close"].iloc[-1]))
                 valid_symbols.append(sym)
 
+        if skipped_class or skipped_low_vol:
+            logger.info(
+                f"[Screener] Фильтр сегментов: исключено по классу={skipped_class}, "
+                f"LOW_VOL (<{min_vol_pct:.1f}%)={skipped_low_vol}, осталось={len(valid_symbols)}."
+            )
+
         if not valid_symbols:
-            logger.error(f"[Screener] Нет пар с требуемой глубиной {config.MACRO_LOOKBACK} свечей.")
+            logger.info(f"[Screener] Нет активных пар после фильтров (из {len(symbols)}).")
             return []
 
         # На GPU используем умеренный батч с авто-fallback при CUDA OOM, на CPU — компактный
