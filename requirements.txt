@@ -7,12 +7,11 @@ huggingface-hub>=0.25.0
 safetensors>=0.4.0
 tqdm>=4.66.0
 
-# Market data, API & Notifications
+# Market data & Notifications
 yfinance>=0.2.50
-fastapi>=0.115.0
-uvicorn[standard]>=0.32.0
-pydantic>=2.9.0
 requests>=2.32.0
 
-# Optional (Windows only, Python 3.11/3.12):
-# MetaTrader5>=5.0.45
+# Optional:
+# modal>=1.0.0             # Serverless GPU deploy (Modal.com L4)
+# MetaTrader5>=5.0.45      # Native MT5 on Windows (Python 3.11/3.12)
+# mt5linux>=0.1.9          # Headless Linux MT5 RPyC bridge (Docker+Wine)
