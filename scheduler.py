@@ -29,12 +29,13 @@ MSK_TZ = timezone(timedelta(hours=3))
 
 
 def _serialize_ohlcv_map(df_map: Dict[str, pd.DataFrame]) -> Dict[str, Dict[str, List[Any]]]:
-    """Компактная сериализация OHLCV DataFrame в JSON-словарь (epoch_s + списки float)."""
+    """Компактная сериализация OHLCV DataFrame в JSON-словарь (epoch_s + списки float, pandas 2/3 safe)."""
     out: Dict[str, Dict[str, List[Any]]] = {}
     for ticker, df in df_map.items():
         if df is None or df.empty:
             continue
-        ts_sec = (pd.to_datetime(df["timestamps"], utc=True).astype("int64") // 10**9).tolist()
+        ts_utc = pd.to_datetime(df["timestamps"], utc=True)
+        ts_sec = [int(t.timestamp()) for t in ts_utc]
         out[str(ticker)] = {
             "t": ts_sec,
             "o": [round(float(x), 6) for x in df["open"].tolist()],
