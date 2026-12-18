@@ -95,16 +95,17 @@ class DataProvider:
         return round(float(price_diff) / pip_size, 1)
 
     def _ensure_mt5_ready(self) -> Any:
-        """Возвращает модуль MetaTrader5, инициализируя подключение при необходимости."""
-        try:
-            import MetaTrader5 as mt5
-        except ImportError as exc:
-            raise RuntimeError("Пакет MetaTrader5 не установлен в текущем окружении.") from exc
+        """Возвращает модуль/мост MetaTrader5, инициализируя подключение при необходимости."""
+        from mt5_bridge import get_mt5_module, is_mt5_bridge_mode
 
+        mt5 = get_mt5_module()
         with config.MT5_IPC_LOCK:
             if mt5.terminal_info() is None:
-                term_path = os.getenv("MT5_TERMINAL_PATH", "").strip() or getattr(config, "MT5_TERMINAL_PATH", None)
-                ok = mt5.initialize(path=term_path) if term_path else mt5.initialize()
+                if is_mt5_bridge_mode():
+                    ok = mt5.initialize()
+                else:
+                    term_path = os.getenv("MT5_TERMINAL_PATH", "").strip() or getattr(config, "MT5_TERMINAL_PATH", None)
+                    ok = mt5.initialize(path=term_path) if term_path else mt5.initialize()
                 if not ok:
                     raise RuntimeError(f"Не удалось инициализировать MT5 для загрузки свечей: {mt5.last_error()}")
         return mt5
@@ -366,12 +367,30 @@ class DataProvider:
             f"[MT5] Загрузка котировок для {len(symbols)} пар на таймфрейме {timeframe} "
             f"(глубина {lookback} свечей, drop_incomplete_bar={drop_incomplete_bar})..."
         )
+
+        # Предварительный прогрев Market Watch: подписываем все символы разом до чтения баров,
+        # чтобы терминал успел синхронизировать свежие свечи с сервером брокера.
+        resolved_map: Dict[str, str] = {}
+        newly_selected = 0
+        for ticker in symbols:
+            broker_sym = self._resolve_mt5_symbol(mt5, ticker)
+            if broker_sym:
+                resolved_map[ticker] = broker_sym
+                with config.MT5_IPC_LOCK:
+                    info = mt5.symbol_info(broker_sym)
+                    if info is not None and not getattr(info, "visible", True):
+                        mt5.symbol_select(broker_sym, True)
+                        newly_selected += 1
+        if newly_selected > 0:
+            logger.info(f"[MT5] Прогрев Market Watch для {newly_selected} новых символов (ожидание 0.8с)...")
+            time.sleep(0.8)
+
         results: Dict[str, pd.DataFrame] = {}
         now_naive_utc = datetime.now(timezone.utc).replace(tzinfo=None)
 
         for ticker in symbols:
             try:
-                broker_sym = self._resolve_mt5_symbol(mt5, ticker)
+                broker_sym = resolved_map.get(ticker)
                 if not broker_sym:
                     logger.warning(f"[MT5] Символ {ticker} отсутствует у брокера, пропускаем.")
                     continue
@@ -379,37 +398,60 @@ class DataProvider:
                 offset_hours = self.detect_mt5_server_utc_offset_hours(mt5, probe_symbol=broker_sym)
                 offset_sec = int(round(offset_hours * 3600))
 
-                with config.MT5_IPC_LOCK:
-                    # Берём с pos=0 и отрезаем ТОЛЬКО действительно незакрытый бар по истинному UTC
-                    rates = mt5.copy_rates_from_pos(broker_sym, mt5_tf, 0, fetch_count)
+                df = None
+                for read_attempt in range(2):
+                    with config.MT5_IPC_LOCK:
+                        # Берём с pos=0 и отрезаем ТОЛЬКО действительно незакрытый бар по истинному UTC
+                        rates = mt5.copy_rates_from_pos(broker_sym, mt5_tf, 0, fetch_count)
 
-                if rates is None or len(rates) < lookback:
-                    got = 0 if rates is None else len(rates)
-                    logger.warning(f"[MT5] Недостаточно баров для {broker_sym} ({timeframe}): {got} из {lookback}")
+                    if rates is None or len(rates) < lookback:
+                        if read_attempt == 0:
+                            time.sleep(0.5)
+                            continue
+                        got = 0 if rates is None else len(rates)
+                        logger.warning(f"[MT5] Недостаточно баров для {broker_sym} ({timeframe}): {got} из {lookback}")
+                        df = None
+                        break
+
+                    cand_df = pd.DataFrame(rates)
+                    utc_epoch = cand_df["time"].astype(np.int64) - offset_sec
+                    cand_df["timestamps"] = pd.to_datetime(utc_epoch, unit="s", utc=True).dt.tz_localize(None)
+                    cand_df = cand_df[["open", "high", "low", "close", "timestamps"]].copy()
+                    cand_df = self._sanitize_ohlc_df(cand_df)
+
+                    if drop_incomplete_bar:
+                        while not cand_df.empty and (pd.Timestamp(cand_df["timestamps"].iloc[-1]) + bar_delta > now_naive_utc):
+                            dropped_ts = cand_df["timestamps"].iloc[-1]
+                            cand_df = cand_df.iloc[:-1]
+                            logger.debug(f"[MT5] {broker_sym} ({timeframe}): отброшена незакрытая свеча {dropped_ts} UTC")
+
+                    if len(cand_df) < lookback:
+                        if read_attempt == 0:
+                            time.sleep(0.5)
+                            continue
+                        logger.warning(f"[MT5] После очистки для {broker_sym} ({timeframe}) осталось {len(cand_df)} из {lookback}")
+                        df = None
+                        break
+
+                    cand_df = cand_df.iloc[-lookback:].reset_index(drop=True)
+                    if enforce_freshness:
+                        is_fresh, _ = self.check_data_freshness(cand_df, timeframe)
+                        if not is_fresh:
+                            if read_attempt == 0:
+                                # Даём терминалу 0.7с на синхронизацию кэша и пробуем прочитать ещё раз
+                                with config.MT5_IPC_LOCK:
+                                    mt5.symbol_select(broker_sym, True)
+                                time.sleep(0.7)
+                                continue
+                            logger.warning(f"[MT5] Пропуск {broker_sym} ({timeframe}): котировки устарели.")
+                            df = None
+                            break
+
+                    df = cand_df
+                    break
+
+                if df is None:
                     continue
-
-                df = pd.DataFrame(rates)
-                utc_epoch = df["time"].astype(np.int64) - offset_sec
-                df["timestamps"] = pd.to_datetime(utc_epoch, unit="s", utc=True).dt.tz_localize(None)
-                df = df[["open", "high", "low", "close", "timestamps"]].copy()
-                df = self._sanitize_ohlc_df(df)
-
-                if drop_incomplete_bar:
-                    while not df.empty and (pd.Timestamp(df["timestamps"].iloc[-1]) + bar_delta > now_naive_utc):
-                        dropped_ts = df["timestamps"].iloc[-1]
-                        df = df.iloc[:-1]
-                        logger.debug(f"[MT5] {broker_sym} ({timeframe}): отброшена незакрытая свеча {dropped_ts} UTC")
-
-                if len(df) < lookback:
-                    logger.warning(f"[MT5] После очистки для {broker_sym} ({timeframe}) осталось {len(df)} из {lookback}")
-                    continue
-
-                df = df.iloc[-lookback:].reset_index(drop=True)
-                if enforce_freshness:
-                    is_fresh, _ = self.check_data_freshness(df, timeframe)
-                    if not is_fresh:
-                        logger.warning(f"[MT5] Пропуск {broker_sym} ({timeframe}): котировки устарели.")
-                        continue
 
                 df["volume"] = 0.0
                 df["amount"] = 0.0

@@ -68,3 +68,49 @@ python backtest.py --synthetic --calibrate
 ```bash
 TELEGRAM_BOT_TOKEN="..." TELEGRAM_CHAT_ID="..." docker compose up -d --build
 ```
+
+
+---
+
+## 24/7 Production: Modal.com (NVIDIA L4, Zero-Idle) + Linux VPS (Docker + Wine + Xvfb MT5)
+
+Архитектура разделена на два контура:
+- **GPU по требованию (`modal_inference.py`):** просыпается на Modal.com (`NVIDIA L4`) ровно 3 раза в сутки (`00:00`, `06:00`, `08:00 UTC`), прогоняет 55 инструментов v2 за ~6–10 секунд и гасится через **15 секунд** (`scaledown_window=15`, `max_containers=1`, `timeout=140`). Расход ~0.75 GPU-часа/мес (~$0.60/мес, укладывается в бесплатный тир Modal $30/мес).
+- **Дешёвый Linux CPU VPS (24/7):** держит headless MetaTrader 5 в контейнере `mt5-wine` (Wine + Xvfb + приватный RPyC-мост `mt5linux`) и лёгкий контейнер `autonomous-trader` (без PyTorch, 60с тик сопровождения + 24/7 Telegram-мониторинг и алерты ошибок).
+
+### Шаг 1. Одноразовый деплой GPU-инференса на Modal.com (с ПК)
+```bash
+pip install modal
+modal setup
+
+# 1. Создаём постоянный Volume и загружаем дообученные веса weights_finetuned/
+modal volume create kronos-finetuned-weights
+modal volume put kronos-finetuned-weights weights_finetuned/Kronos-Tokenizer-base /Kronos-Tokenizer-base
+modal volume put kronos-finetuned-weights weights_finetuned/Kronos-small /Kronos-small
+modal volume put kronos-finetuned-weights weights_finetuned/Kronos-base /Kronos-base
+
+# 2. Создаём секрет API-ключа (придумайте случайную длинную строку)
+modal secret create kronos-api-secret KRONOS_API_KEY="ЗАМЕНИТЕ_НА_СЛУЧАЙНЫЙ_КЛЮЧ"
+
+# 3. Деплоим endpoint (выведет URL вида https://<user>--kronos-trading-inference-kronosinferenceservice-scan.modal.run)
+modal deploy modal_inference.py
+```
+
+### Шаг 2. Запуск 24/7 бота на Linux VPS (терминал-only, без GUI)
+```bash
+git clone https://github.com/Dima-Erohin/ai-trading-bot.git
+cd ai-trading-bot
+cp .env.example .env
+nano .env  # заполните TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, MODAL_ENDPOINT_URL, KRONOS_API_KEY, MT5_LOGIN/PASSWORD/SERVER
+
+docker compose -f docker-compose.linux-mt5.yml up -d --build
+docker compose -f docker-compose.linux-mt5.yml logs -f autonomous-trader
+```
+
+### Управление с телефона (Telegram)
+- `/status` — баланс, equity, дневной PnL, статус паузы/Kill-Switch, следующий AI-скан
+- `/health` — аптайм, режим AI/брокера, время последнего тика и скана, последняя ошибка
+- `/positions` — открытые позиции и отложенные лимитки (с точностью котировок по инструменту)
+- `/stats` — статистика из SQLite (`WinRate`, `PF`, `Total R`, `Max DD`, `Net PnL`)
+- `/pause` / `/resume` — пауза и возобновление (со сбросом Kill-Switch)
+- `/close_all` — экстренное закрытие всех позиций, отмена лимиток и постановка на паузу

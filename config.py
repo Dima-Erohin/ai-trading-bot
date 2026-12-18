@@ -92,6 +92,19 @@ FOREX_PAIRS = [
     "GBPSEK=X", "GBPNOK=X", "GBPZAR=X", "SGDJPY=X", "ZARJPY=X", "TRYJPY=X", "NOKJPY=X", "SEKJPY=X"
 ]
 
+METALS_UNIVERSE = [
+    "XAUUSD", "XAUEUR", "XAUAUD", "XAUCHF", "XAUGBP",
+    "XAGUSD", "XAGEUR", "XAGAUD", "XPTUSD", "XPDUSD",
+]
+
+INDICES_UNIVERSE = [
+    "US500", "USTEC", "US30", "US2000", "DE40", "UK100",
+    "EUSTX50", "FRA40", "ESP35", "JPN225", "HK50", "AUS200",
+    "CA60", "SWI20", "IT40", "NETH25",
+]
+
+FULL_TRADING_UNIVERSE = FOREX_PAIRS + METALS_UNIVERSE + INDICES_UNIVERSE
+
 # Параметры таймфреймов: Intraday каскад 1h -> 15m (классический MTF шаг 4:1)
 MACRO_TIMEFRAME = "1h"
 MACRO_LOOKBACK = 496       # 496 свечей 1h (~20.7 дней истории)
@@ -170,11 +183,32 @@ NEWS_FAIL_CLOSED = True          # Fail-closed при недоступном/у�
 AI_SCAN_HOURS_UTC = (0, 6, 8)
 TRADE_TICK_INTERVAL_SEC = 60     # Интервал проверки открытых позиций и лимиток (сек)
 
-# MetaTrader 5 (Windows)
+# MetaTrader 5 (Windows нативно или Linux Docker через mt5-wine RPyC-мост)
 MT5_TERMINAL_PATH = os.getenv("MT5_TERMINAL_PATH", r"C:\Programs\MetaTrader5\terminal64.exe").strip()
+MT5_BRIDGE_HOST = os.getenv("MT5_BRIDGE_HOST", "").strip()
+MT5_BRIDGE_PORT = int(os.getenv("MT5_BRIDGE_PORT", "18812").strip() or "18812")
 MT5_MAGIC_NUMBER = int(os.getenv("MT5_MAGIC_NUMBER", "20261209"))
 _ENV_MT5_UTC_OFFSET = os.getenv("MT5_SERVER_UTC_OFFSET_HOURS", "").strip()
 MT5_SERVER_UTC_OFFSET_HOURS = float(_ENV_MT5_UTC_OFFSET) if _ENV_MT5_UTC_OFFSET else None
+
+# Modal.com Serverless GPU (NVIDIA L4) — строгие таймауты против сжигания квоты
+MODAL_ENDPOINT_URL = os.getenv("MODAL_ENDPOINT_URL", "").strip().rstrip("/")
+MODAL_CONNECT_TIMEOUT_SEC = float(os.getenv("MODAL_CONNECT_TIMEOUT_SEC", "15.0"))
+MODAL_READ_TIMEOUT_SEC = float(os.getenv("MODAL_READ_TIMEOUT_SEC", "145.0"))
+
+
+def get_active_trading_universe(include_metals_and_indices: bool = True) -> list:
+    """
+    Возвращает активный список инструментов с учётом config.EXCLUDE_ASSET_CLASSES.
+    Для MT5/Modal v2: 55 инструментов (7 Majors + 22 Exotics + 10 Metals + 16 Indices).
+    """
+    from market_regime import classify_asset_class
+
+    base_list = FULL_TRADING_UNIVERSE if include_metals_and_indices else FOREX_PAIRS
+    excluded = set(EXCLUDE_ASSET_CLASSES)
+    if not excluded:
+        return list(base_list)
+    return [sym for sym in base_list if classify_asset_class(sym) not in excluded]
 
 
 def get_default_db_path(broker_type: str = "paper", allow_live: bool = False) -> Path:

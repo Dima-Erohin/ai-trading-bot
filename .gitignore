@@ -19,12 +19,14 @@ reports/*.db
 reports/*.db-wal
 reports/*.db-shm
 reports/gpu_*/
+reports/oos_*/
 !reports/.gitkeep
 
-# Local model weights, chunks & exported historical datasets (too large for git)
+# Local model weights, MT5 Wine volume, chunks & exported historical datasets (too large for git)
 weights/
 weights_finetuned/
 data_history/
+mt5_data/
 _chunks/
 *.tar.gz
 *.tgz

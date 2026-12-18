@@ -13,9 +13,11 @@ from storage import TradeDatabase
 
 logger = logging.getLogger("MT5Broker")
 
+from mt5_bridge import get_mt5_module, is_mt5_bridge_mode, reset_mt5_bridge
+
 try:
-    import MetaTrader5 as mt5
-except ImportError:  # pragma: no cover - non-Windows or missing package
+    mt5 = get_mt5_module()
+except Exception:  # pragma: no cover - non-Windows without bridge or missing package
     mt5 = None  # type: ignore
 
 
@@ -90,11 +92,9 @@ class MT5Broker(BaseBroker):
         deviation: int = 20,
         max_order_retries: int = 3,
     ):
+        global mt5
         if mt5 is None:
-            raise RuntimeError(
-                "Пакет MetaTrader5 не установлен. Установите его в Windows Python 3.11/3.12: "
-                "pip install MetaTrader5"
-            )
+            mt5 = get_mt5_module()
 
         self.db = db
         self.terminal_path = terminal_path or os.getenv("MT5_TERMINAL_PATH") or getattr(config, "MT5_TERMINAL_PATH", None)
@@ -116,21 +116,31 @@ class MT5Broker(BaseBroker):
         self.connect()
 
     def _ensure_connected(self) -> None:
-        """Проверяет живое соединение с терминалом MT5 и при обрыве переподключается."""
+        """Проверяет живое соединение с терминалом MT5 (или Wine-мостом) и при обрыве переподключается."""
+        global mt5
         with config.MT5_IPC_LOCK:
-            term = mt5.terminal_info()
-            acc = mt5.account_info() if term is not None else None
-            if term is not None and acc is not None and getattr(term, "connected", True):
-                return
+            try:
+                term = mt5.terminal_info() if mt5 is not None else None
+                acc = mt5.account_info() if term is not None else None
+                if term is not None and acc is not None and getattr(term, "connected", True):
+                    return
+            except Exception as exc:
+                logger.warning("[MT5Broker] Ошибка проверки соединения MT5 (%s) — сброс моста...", exc)
+                if is_mt5_bridge_mode():
+                    reset_mt5_bridge()
+                    mt5 = get_mt5_module()
             logger.warning("[MT5Broker] Обнаружен разрыв связи с терминалом MT5 — выполняем переподключение...")
             self._connected = False
             self.connect()
 
     def connect(self) -> Dict[str, Any]:
         """Инициализирует подключение к терминалу MT5, проверяет Demo-режим и синхронизирует состояние."""
+        global mt5
+        if mt5 is None:
+            mt5 = get_mt5_module()
         with config.MT5_IPC_LOCK:
             init_kwargs: Dict[str, Any] = {}
-            if self.terminal_path:
+            if self.terminal_path and not is_mt5_bridge_mode():
                 init_kwargs["path"] = self.terminal_path
             if self.login and self.password and self.server:
                 init_kwargs["login"] = self.login

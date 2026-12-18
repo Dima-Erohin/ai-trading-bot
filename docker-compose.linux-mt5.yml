@@ -1,0 +1,61 @@
+# Production-стек для дешёвого Linux CPU VPS (терминал-only, без GUI и без локальной GPU):
+# - mt5-wine:          Headless MetaTrader 5 под Wine + Xvfb + приватный RPyC мост (порт 18812)
+# - autonomous-trader: 24/7 торговый контур (60с тик + Telegram 24/7 + 3 скана/день на Modal.com NVIDIA L4)
+#
+# Запуск:
+#   cp .env.example .env && nano .env
+#   docker compose -f docker-compose.linux-mt5.yml up -d --build
+
+services:
+  mt5-wine:
+    build:
+      context: .
+      dockerfile: docker/mt5-wine/Dockerfile
+    container_name: kronos-mt5-wine
+    shm_size: 512m
+    mem_limit: 2g
+    volumes:
+      - ./mt5_data:/mt5
+    environment:
+      - TZ=UTC
+      - MT5_LOGIN=${MT5_LOGIN:-}
+      - MT5_PASSWORD=${MT5_PASSWORD:-}
+      - MT5_SERVER=${MT5_SERVER:-}
+      - MT5_BRIDGE_PORT=18812
+    # Порт 18812 НЕ публикуется на хост — доступен только внутри приватной сети kronos-net!
+    networks:
+      - kronos-net
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 18812 || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 15
+      start_period: 120s
+    restart: unless-stopped
+
+  autonomous-trader:
+    build:
+      context: .
+      dockerfile: Dockerfile.trader
+    container_name: kronos-autonomous-trader
+    depends_on:
+      mt5-wine:
+        condition: service_healthy
+    mem_limit: 512m
+    volumes:
+      - ./reports:/app/reports
+    env_file:
+      - .env
+    environment:
+      - TZ=UTC
+      - BROKER_TYPE=mt5
+      - MT5_BRIDGE_HOST=mt5-wine
+      - MT5_BRIDGE_PORT=18812
+      - ALLOW_LIVE_TRADING=${ALLOW_LIVE_TRADING:-0}
+    networks:
+      - kronos-net
+    restart: unless-stopped
+
+networks:
+  kronos-net:
+    driver: bridge

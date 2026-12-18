@@ -1,0 +1,38 @@
+# Облегчённый Linux CPU-контейнер 24/7 торгового контура (БЕЗ PyTorch — весь инференс на Modal.com L4!)
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    TZ=UTC
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    tzdata \
+    && rm -rf /var/lib/apt/lists/*
+
+# Только лёгкие зависимости (~180 МБ вместо ~2.5 ГБ с PyTorch)
+RUN pip install --no-cache-dir \
+    "numpy>=2.0.0,<3.0.0" \
+    "pandas>=2.2.0,<4.0.0" \
+    "requests>=2.32.0" \
+    "pydantic>=2.9.0" \
+    "yfinance>=0.2.50" \
+    "mt5linux>=0.1.9" \
+    "rpyc>=5.3.0"
+
+COPY config.py market_regime.py data_provider.py mt5_bridge.py \
+     storage.py broker.py mt5_broker.py risk_manager.py \
+     news_filter.py trade_manager.py telegram_bot.py scheduler.py utils.py /app/
+
+RUN useradd -m -u 1000 appuser && \
+    mkdir -p /app/reports && \
+    chown -R appuser:appuser /app
+
+USER appuser
+
+HEALTHCHECK --interval=60s --timeout=10s --start-period=30s --retries=3 \
+    CMD python -c "import os, sys; sys.exit(0 if os.path.isdir('/app/reports') else 1)"
+
+CMD ["python", "scheduler.py", "--daemon", "--broker", "mt5"]

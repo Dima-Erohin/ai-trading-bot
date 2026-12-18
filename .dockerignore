@@ -22,6 +22,7 @@ __pycache__/
 weights/
 weights_finetuned/
 data_history/
+mt5_data/
 _chunks/
 *.tar.gz
 *.tgz
@@ -37,3 +38,4 @@ reports/*.jsonl
 reports/*.csv
 reports/*.tmp
 reports/gpu_*/
+reports/oos_*/

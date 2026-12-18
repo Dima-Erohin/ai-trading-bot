@@ -1,6 +1,8 @@
 import argparse
+import gzip
 import html
 import inspect
+import json
 import logging
 import os
 import signal
@@ -10,6 +12,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+import pandas as pd
 import requests
 
 import config
@@ -19,10 +22,27 @@ from telegram_bot import TelegramController
 logger = logging.getLogger("AutonomousScheduler")
 
 # Default AI scan hours & tick interval from config.py (single source of truth)
-AI_SCAN_HOURS_UTC: Tuple[int, ...] = tuple(getattr(config, "AI_SCAN_HOURS_UTC", (0, 6, 7, 8, 10, 12, 14, 16)))
+AI_SCAN_HOURS_UTC: Tuple[int, ...] = tuple(getattr(config, "AI_SCAN_HOURS_UTC", (0, 6, 8)))
 AI_SCAN_SECOND_UTC: int = 15
 AI_SCAN_WINDOW_MINUTES: int = 10
 MSK_TZ = timezone(timedelta(hours=3))
+
+
+def _serialize_ohlcv_map(df_map: Dict[str, pd.DataFrame]) -> Dict[str, Dict[str, List[Any]]]:
+    """Компактная сериализация OHLCV DataFrame в JSON-словарь (epoch_s + списки float)."""
+    out: Dict[str, Dict[str, List[Any]]] = {}
+    for ticker, df in df_map.items():
+        if df is None or df.empty:
+            continue
+        ts_sec = (pd.to_datetime(df["timestamps"], utc=True).astype("int64") // 10**9).tolist()
+        out[str(ticker)] = {
+            "t": ts_sec,
+            "o": [round(float(x), 6) for x in df["open"].tolist()],
+            "h": [round(float(x), 6) for x in df["high"].tolist()],
+            "l": [round(float(x), 6) for x in df["low"].tolist()],
+            "c": [round(float(x), 6) for x in df["close"].tolist()],
+        }
+    return out
 
 
 def _normalize_utc(now_utc: Optional[datetime] = None) -> datetime:
@@ -176,24 +196,34 @@ class AutonomousRunner:
         tick_interval_sec: Optional[int] = None,
         scan_hours: Optional[Sequence[int]] = None,
         kronos_api_url: Optional[str] = None,
+        modal_endpoint_url: Optional[str] = None,
         device: Optional[str] = None,
         db_path: Optional[str] = None,
         api_timeout_sec: float = 900.0,
         broker_type: Optional[str] = None,
         mt5_path: Optional[str] = None,
         allow_live: bool = False,
+        top_pct: float = 0.25,
     ):
         self.num_pairs = int(num_pairs)
         self.top_n = int(top_n)
+        self.top_pct = float(top_pct)
         raw_tick = getattr(config, "TRADE_TICK_INTERVAL_SEC", 60) if tick_interval_sec is None else tick_interval_sec
         # Ограничиваем интервал <= 300с, чтобы цикл никогда не перешагнул 10-минутное окно скана
         self.tick_interval_sec = max(5, min(int(raw_tick), 300))
+        self.modal_endpoint_url = (
+            modal_endpoint_url.rstrip("/")
+            if modal_endpoint_url
+            else os.getenv("MODAL_ENDPOINT_URL", "").strip().rstrip("/") or None
+        )
         self.kronos_api_url = (
             kronos_api_url.rstrip("/")
             if kronos_api_url
             else os.getenv("KRONOS_API_URL", "").strip().rstrip("/") or None
         )
         self.api_key = os.getenv("KRONOS_API_KEY", "").strip() or None
+        self.modal_connect_timeout = float(getattr(config, "MODAL_CONNECT_TIMEOUT_SEC", 15.0))
+        self.modal_read_timeout = float(getattr(config, "MODAL_READ_TIMEOUT_SEC", 145.0))
         self.device = device
         self.broker_type = (broker_type if broker_type is not None else os.getenv("BROKER_TYPE", "paper")).strip().lower() or "paper"
         self.mt5_path = mt5_path
@@ -208,7 +238,12 @@ class AutonomousRunner:
         self._scan_lock = threading.Lock()
         self._scan_thread: Optional[threading.Thread] = None
         self._last_scan_fail_at: float = 0.0
-        self._scan_retry_cooldown_sec: float = 60.0
+        self._scan_retry_cooldown_sec: float = 120.0
+        self._started_at_utc: datetime = datetime.now(timezone.utc)
+        self._last_tick_ok_utc: Optional[datetime] = None
+        self._last_scan_ok_utc: Optional[datetime] = None
+        self._last_error: Optional[str] = None
+        self._data_provider: Any = None
 
         # Lazily initialized components
         self._db: Any = None
@@ -290,7 +325,155 @@ class AutonomousRunner:
                 db=self._db,
                 trade_manager=self._trade_manager,
                 get_next_scan_fn=self.scheduler.get_next_scan_utc,
+                get_health_fn=self.get_health_snapshot,
             )
+
+    def get_health_snapshot(self) -> Dict[str, Any]:
+        """Снимок состояния системы для команды Telegram /health."""
+        uptime_min = int((datetime.now(timezone.utc) - self._started_at_utc).total_seconds() // 60)
+        ai_mode = (
+            f"Modal L4 ({self.modal_endpoint_url})"
+            if self.modal_endpoint_url
+            else (f"API ({self.kronos_api_url})" if self.kronos_api_url else f"Local ({self.device or 'auto'})")
+        )
+        return {
+            "broker_type": self.broker_type,
+            "allow_live": self.allow_live,
+            "ai_mode": ai_mode,
+            "uptime_minutes": uptime_min,
+            "scan_hours_utc": list(self.scheduler.scan_hours),
+            "last_scan_slot": self.scheduler.last_scan_slot,
+            "last_tick_ok_utc": self._last_tick_ok_utc.strftime("%Y-%m-%d %H:%M:%S UTC") if self._last_tick_ok_utc else "—",
+            "last_scan_ok_utc": self._last_scan_ok_utc.strftime("%Y-%m-%d %H:%M:%S UTC") if self._last_scan_ok_utc else "—",
+            "last_error": self._last_error or "Нет ошибок",
+        }
+
+    def _ensure_data_provider(self) -> Any:
+        if self._data_provider is None:
+            from data_provider import DataProvider
+
+            data_src = "mt5" if self.broker_type == "mt5" else getattr(config, "DATA_SOURCE", "yfinance")
+            self._data_provider = DataProvider(source=data_src)
+        return self._data_provider
+
+    def _fetch_signals_from_modal(self, force_scan: bool = False) -> Dict[str, Any]:
+        """
+        Собирает свежие 1h + 15m свечи локально (MT5/yfinance), сжимает gzip и отправляет
+        на Modal.com NVIDIA L4 endpoint со строгими таймаутами (connect=15s, read=145s)
+        и максимум 1 ретраем только на транзиентный 502/503/504 (защита квоты GPU).
+        """
+        if not self.modal_endpoint_url:
+            raise RuntimeError("MODAL_ENDPOINT_URL не задан.")
+
+        dp = self._ensure_data_provider()
+        include_extra = self.broker_type == "mt5"
+        universe = config.get_active_trading_universe(include_metals_and_indices=include_extra)
+        if self.num_pairs > 0 and self.num_pairs < len(universe):
+            target_symbols = universe[: self.num_pairs]
+        else:
+            target_symbols = universe
+
+        logger.info(
+            "[ModalClient] Подготовка свежих 1h + 15m свечей (%s) для %d инструментов...",
+            dp.source,
+            len(target_symbols),
+        )
+        pairs_1h = dp.fetch_ohlcv(
+            symbols=target_symbols,
+            timeframe=config.MACRO_TIMEFRAME,
+            lookback=config.MACRO_LOOKBACK,
+            drop_incomplete_bar=config.DROP_INCOMPLETE_BAR,
+            enforce_freshness=(not force_scan),
+        )
+        if not pairs_1h:
+            raise RuntimeError(f"[ModalClient] Не удалось загрузить свежие 1h свечи ({dp.source}) ни по одной паре.")
+
+        # Для 15m загружаем только те символы, по которым есть свежие 1h бары
+        symbols_15m = list(pairs_1h.keys())
+        pairs_15m = dp.fetch_ohlcv(
+            symbols=symbols_15m,
+            timeframe=config.MICRO_TIMEFRAME,
+            lookback=config.MICRO_LOOKBACK,
+            drop_incomplete_bar=config.DROP_INCOMPLETE_BAR,
+            enforce_freshness=(not force_scan),
+        )
+        if not pairs_15m:
+            raise RuntimeError(f"[ModalClient] Не удалось загрузить свежие 15m свечи ({dp.source}).")
+
+        payload_obj: Dict[str, Any] = {
+            "force_scan": bool(force_scan),
+            "top_pct": self.top_pct,
+            "ohlcv_1h": _serialize_ohlcv_map(pairs_1h),
+            "ohlcv_15m": _serialize_ohlcv_map(pairs_15m),
+        }
+        raw_bytes = json.dumps(payload_obj, separators=(",", ":")).encode("utf-8")
+        gz_bytes = gzip.compress(raw_bytes, compresslevel=6)
+        headers: Dict[str, str] = {
+            "Content-Type": "application/json",
+            "Content-Encoding": "gzip",
+        }
+        if self.api_key:
+            headers["X-API-Key"] = self.api_key
+
+        logger.info(
+            "[ModalClient] Отправка POST %s | 1h=%d, 15m=%d | payload=%.1f КБ (gzip) | timeout=(%.0fs, %.0fs)",
+            self.modal_endpoint_url,
+            len(pairs_1h),
+            len(pairs_15m),
+            len(gz_bytes) / 1024.0,
+            self.modal_connect_timeout,
+            self.modal_read_timeout,
+        )
+
+        # Максимум 2 попытки; при ReadTimeout НЕ повторяем, чтобы не запускать второй GPU-контейнер!
+        last_exc: Optional[Exception] = None
+        for attempt in range(1, 3):
+            try:
+                t0 = time.monotonic()
+                resp = self._http.post(
+                    self.modal_endpoint_url,
+                    data=gz_bytes,
+                    headers=headers,
+                    timeout=(self.modal_connect_timeout, self.modal_read_timeout),
+                )
+                elapsed = time.monotonic() - t0
+                if resp.ok:
+                    data = resp.json()
+                    logger.info(
+                        "[ModalClient] Ответ получен за %.2fs (GPU=%s, signals=%d, actionable=%s, waiting=%s)",
+                        elapsed,
+                        data.get("gpu", "?"),
+                        len(data.get("signals", [])),
+                        data.get("actionable_signals_count", 0),
+                        data.get("waiting_signals_count", 0),
+                    )
+                    return data if isinstance(data, dict) else {"signals": []}
+
+                status = resp.status_code
+                body_preview = resp.text[:300]
+                if status in (502, 503, 504) and attempt == 1:
+                    logger.warning(
+                        "[ModalClient] Транзиентный HTTP %d (cold-start?), повтор через 5с: %s",
+                        status,
+                        body_preview,
+                    )
+                    time.sleep(5.0)
+                    continue
+                raise RuntimeError(f"Modal HTTP {status}: {body_preview}")
+
+            except requests.ReadTimeout as exc:
+                raise RuntimeError(
+                    f"Modal ReadTimeout (>{self.modal_read_timeout:.0f}с) — повтор отключён для защиты квоты GPU"
+                ) from exc
+            except (requests.ConnectTimeout, requests.ConnectionError) as exc:
+                last_exc = exc
+                if attempt == 1:
+                    logger.warning("[ModalClient] Ошибка подключения к Modal (%s), повтор через 5с...", exc)
+                    time.sleep(5.0)
+                    continue
+                raise RuntimeError(f"Modal connection failed after 2 attempts: {exc}") from exc
+
+        raise RuntimeError(f"Modal request failed: {last_exc}")
 
     def _ensure_local_bot(self) -> Any:
         if self._local_bot is None:
@@ -325,9 +508,14 @@ class AutonomousRunner:
 
     def fetch_ai_signals(self, force_scan: bool = False) -> Dict[str, Any]:
         """
-        Fetch AI signals either from remote `kronos_api_url` (`POST /api/scan`)
-        or from local `ForexTradingBot.run_iteration(...)`.
+        Fetch AI signals from:
+        1) Modal.com Serverless L4 (`modal_endpoint_url`, stateless gzip OHLCV)
+        2) Remote `kronos_api_url` (`POST /api/scan`)
+        3) Local `ForexTradingBot.run_iteration(...)`.
         """
+        if self.modal_endpoint_url:
+            return self._fetch_signals_from_modal(force_scan=force_scan)
+
         if self.kronos_api_url:
             url = f"{self.kronos_api_url}/api/scan"
             payload = {
@@ -362,6 +550,7 @@ class AutonomousRunner:
         """Run a single Contour 2 execution tick and send any resulting alerts to Telegram."""
         self._ensure_components()
         raw_events = self._trade_manager.tick()
+        self._last_tick_ok_utc = datetime.now(timezone.utc)
         self._emit_events(raw_events)
         if isinstance(raw_events, list):
             return raw_events
@@ -373,19 +562,30 @@ class AutonomousRunner:
         """Run a single Contour 1 AI scan, pass signals to TradeManager, and notify Telegram."""
         self._ensure_components()
         scan_result = self.fetch_ai_signals(force_scan=force_scan)
+        self._last_scan_ok_utc = datetime.now(timezone.utc)
         signals = scan_result.get("signals", []) if isinstance(scan_result, dict) else []
 
         logger.info("AI scan returned %d signals. Passing to TradeManager...", len(signals))
         trade_events = self._trade_manager.process_ai_signals(signals)
         self._emit_events(trade_events)
 
-        # Optionally forward formatted scan summary if present and actionable/waiting exist
+        # Отправляем краткую сводку скана на телефон (чтобы всегда видеть, что скан прошёл успешно)
         if self._telegram is not None and isinstance(scan_result, dict):
             actionable = int(scan_result.get("actionable_signals_count", 0) or 0)
             waiting = int(scan_result.get("waiting_signals_count", 0) or 0)
+            scanned = int(scan_result.get("scanned_pairs_count", 0) or 0)
+            elapsed = scan_result.get("elapsed_seconds", "?")
+            gpu_tag = scan_result.get("gpu")
             tg_msg = scan_result.get("telegram_message")
             if tg_msg and (actionable > 0 or waiting > 0):
                 self._telegram.send_message(str(tg_msg), parse_mode="HTML")
+            else:
+                gpu_part = f" | GPU: <code>{html.escape(str(gpu_tag))}</code>" if gpu_tag else ""
+                self._telegram.send_message(
+                    f"📡 <b>AI-скан завершён</b> ({html.escape(str(elapsed))}с{gpu_part})\n"
+                    f"Проверено пар: <b>{scanned}</b> | Входы: <b>{actionable}</b> | Лимитки: <b>{waiting}</b>",
+                    parse_mode="HTML",
+                )
 
         return {
             "scan": scan_result,
@@ -451,7 +651,14 @@ class AutonomousRunner:
             logger.info("Scheduled AI scan for slot %s UTC completed and persisted.", slot)
         except Exception as exc:
             self._last_scan_fail_at = time.monotonic()
+            self._last_error = f"[AI-Scan {slot}] {exc}"
             logger.error("Error during Contour 1 AI scan (slot %s): %s", slot, exc, exc_info=True)
+            if self._telegram is not None:
+                self._telegram.send_error_alert(
+                    component=f"AI-Scan ({slot} UTC)",
+                    error=exc,
+                    cooldown_sec=120.0,
+                )
         finally:
             self._scan_lock.release()
 
@@ -472,10 +679,17 @@ class AutonomousRunner:
                 self._telegram.start_polling()
                 next_dt = self.scheduler.get_next_scan_utc()
                 next_msk = next_dt.astimezone(MSK_TZ)
-                mode_label = html.escape(f"API ({self.kronos_api_url})" if self.kronos_api_url else f"Local Kronos ({self.broker_type})")
+                if self.modal_endpoint_url:
+                    raw_mode = f"Modal L4 ({self.modal_endpoint_url})"
+                elif self.kronos_api_url:
+                    raw_mode = f"API ({self.kronos_api_url})"
+                else:
+                    raw_mode = f"Local Kronos ({self.broker_type})"
+                mode_label = html.escape(raw_mode)
                 self._telegram.send_message(
                     f"🚀 <b>Kronos Autonomous Trader запущен</b>\n"
                     f"⚙️ Режим AI: <code>{mode_label}</code>\n"
+                    f"🏦 Брокер: <code>{html.escape(self.broker_type.upper())}</code>\n"
                     f"⏱ Тик сопровождения: <b>{self.tick_interval_sec}s</b>\n"
                     f"🕒 Следующий AI-скан: <code>{next_dt.strftime('%Y-%m-%d %H:%M:%S UTC')} "
                     f"({next_msk.strftime('%H:%M:%S МСК')})</code>",
@@ -497,7 +711,14 @@ class AutonomousRunner:
                 try:
                     self.run_tick()
                 except Exception as exc:
+                    self._last_error = f"[Tick] {exc}"
                     logger.error("Error during Contour 2 tick: %s", exc, exc_info=True)
+                    if self._telegram is not None:
+                        self._telegram.send_error_alert(
+                            component="TradeManager Tick (MT5/Broker)",
+                            error=exc,
+                            cooldown_sec=300.0,
+                        )
 
                 # Contour 1: Scheduled AI scan (вычисляем свежее now_utc после тика и запускаем асинхронно)
                 try:
@@ -530,7 +751,7 @@ class AutonomousRunner:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
-    max_pairs = len(config.FOREX_PAIRS)
+    max_pairs = len(getattr(config, "FULL_TRADING_UNIVERSE", config.FOREX_PAIRS))
     parser = argparse.ArgumentParser(
         description="Kronos Forex AI 24/7 Autonomous Scheduler & Trade Runner"
     )
@@ -553,14 +774,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--pairs",
         type=int,
-        default=config.NUM_PAIRS_SCAN,
-        help=f"Количество валютных пар для сканирования (1..{max_pairs})",
+        default=len(config.get_active_trading_universe(include_metals_and_indices=True))
+        if os.getenv("MODAL_ENDPOINT_URL", "").strip()
+        else config.NUM_PAIRS_SCAN,
+        help=f"Количество инструментов для сканирования (1..{max_pairs})",
     )
     parser.add_argument(
         "--top",
         type=int,
         default=config.TOP_CANDIDATES_COUNT,
-        help="Количество кандидатов для глубокого анализа",
+        help="Количество кандидатов для глубокого анализа (для локального/API режима)",
+    )
+    parser.add_argument(
+        "--top-pct",
+        type=float,
+        default=0.25,
+        help="Доля кандидатов для Kronos-base в Modal режиме (по умолчанию 0.25)",
+    )
+    parser.add_argument(
+        "--modal-url",
+        type=str,
+        default=None,
+        help="URL Modal.com L4 endpoint (или переменная MODAL_ENDPOINT_URL)",
     )
     parser.add_argument(
         "--api-url",
@@ -618,7 +853,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         handlers=[logging.StreamHandler(sys.stdout)],
     )
-    max_pairs = len(config.FOREX_PAIRS)
+    max_pairs = len(getattr(config, "FULL_TRADING_UNIVERSE", config.FOREX_PAIRS))
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
@@ -630,8 +865,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     runner = AutonomousRunner(
         num_pairs=args.pairs,
         top_n=args.top,
+        top_pct=args.top_pct,
         tick_interval_sec=args.tick_interval,
         kronos_api_url=args.api_url,
+        modal_endpoint_url=args.modal_url,
         device=args.device,
         db_path=args.db_path,
         broker_type=args.broker,
