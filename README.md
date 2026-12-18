@@ -107,6 +107,16 @@ docker compose -f docker-compose.linux-mt5.yml up -d --build
 docker compose -f docker-compose.linux-mt5.yml logs -f autonomous-trader
 ```
 
+### Вариант B: Двойной демо-контур (`1%` vs `2%` риска на одном Modal-скане)
+Позволяет сравнивать на одном Linux VPS (рекомендуется 4–8 ГБ RAM) два независимых Demo-счёта MT5 с одинаковыми сигналами (1 вызов Modal L4 за слот, 1 общий Telegram-бот с метками `[DEMO 1%]` / `[DEMO 2%]`):
+```bash
+cp .env.example .env
+nano .env  # заполните MT5_*_1PCT, MT5_*_2PCT, MODAL_ENDPOINT_URL, KRONOS_API_KEY, TELEGRAM_*
+docker compose -f docker-compose.linux-mt5-dual.yml up -d --build
+docker compose -f docker-compose.linux-mt5-dual.yml logs -f autonomous-trader
+```
+В Telegram команды `/status`, `/positions`, `/stats` показывают оба счёта рядом, а `/pause demo_2pct`, `/resume demo_2pct`, `/close_all demo_2pct` умеют управлять каждым счётом по отдельности (без аргумента — сразу обоими).
+
 ### Управление с телефона (Telegram)
 - `/status` — баланс, equity, дневной PnL, статус паузы/Kill-Switch, следующий AI-скан
 - `/health` — аптайм, режим AI/брокера, время последнего тика и скана, последняя ошибка

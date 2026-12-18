@@ -23,6 +23,7 @@ weights/
 weights_finetuned/
 data_history/
 mt5_data/
+mt5_data_*/
 _chunks/
 *.tar.gz
 *.tgz

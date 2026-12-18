@@ -1,0 +1,93 @@
+# Двойной демо-контур на одном Linux CPU VPS (рекомендуется 4–8 ГБ RAM):
+# - mt5-wine-1pct:     Headless MT5 Demo #1 (риск 1% на сделку, лимит 2%, Kill-Switch 2%)
+# - mt5-wine-2pct:     Headless MT5 Demo #2 (риск 2% на сделку, лимит 4%, Kill-Switch 4%)
+# - autonomous-trader: 1 общий Modal.com L4 скан -> одинаковые сигналы на оба счёта + 1 Telegram-бот
+#
+# Запуск:
+#   cp .env.example .env && nano .env   # заполните MT5_*_1PCT, MT5_*_2PCT, MODAL_ENDPOINT_URL, KRONOS_API_KEY, TELEGRAM_*
+#   docker compose -f docker-compose.linux-mt5-dual.yml up -d --build
+
+services:
+  mt5-wine-1pct:
+    image: kronos-mt5-wine:latest
+    build:
+      context: .
+      dockerfile: docker/mt5-wine/Dockerfile
+    container_name: kronos-mt5-wine-1pct
+    shm_size: 512m
+    mem_limit: 1800m
+    volumes:
+      - ./mt5_data_1pct:/mt5
+    environment:
+      - TZ=UTC
+      - MT5_LOGIN=${MT5_LOGIN_1PCT:-}
+      - MT5_PASSWORD=${MT5_PASSWORD_1PCT:-}
+      - MT5_SERVER=${MT5_SERVER_1PCT:-}
+      - MT5_BRIDGE_PORT=18812
+    networks:
+      - kronos-dual-net
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 18812 || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 15
+      start_period: 120s
+    restart: unless-stopped
+
+  mt5-wine-2pct:
+    image: kronos-mt5-wine:latest
+    container_name: kronos-mt5-wine-2pct
+    shm_size: 512m
+    mem_limit: 1800m
+    volumes:
+      - ./mt5_data_2pct:/mt5
+    environment:
+      - TZ=UTC
+      - MT5_LOGIN=${MT5_LOGIN_2PCT:-}
+      - MT5_PASSWORD=${MT5_PASSWORD_2PCT:-}
+      - MT5_SERVER=${MT5_SERVER_2PCT:-}
+      - MT5_BRIDGE_PORT=18812
+    networks:
+      - kronos-dual-net
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 18812 || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 15
+      start_period: 120s
+    restart: unless-stopped
+
+  autonomous-trader:
+    build:
+      context: .
+      dockerfile: Dockerfile.trader
+    container_name: kronos-dual-demo-trader
+    depends_on:
+      mt5-wine-1pct:
+        condition: service_healthy
+      mt5-wine-2pct:
+        condition: service_healthy
+    mem_limit: 512m
+    volumes:
+      - ./reports:/app/reports
+    env_file:
+      - .env
+    environment:
+      - TZ=UTC
+      - BROKER_TYPE=mt5
+      - DUAL_DEMO_MODE=1
+      - RISK_PCT_1=${RISK_PCT_1:-1.0}
+      - RISK_PCT_2=${RISK_PCT_2:-2.0}
+      - MT5_BRIDGE_HOST_1PCT=mt5-wine-1pct
+      - MT5_BRIDGE_PORT_1PCT=18812
+      - MT5_BRIDGE_HOST_2PCT=mt5-wine-2pct
+      - MT5_BRIDGE_PORT_2PCT=18812
+      - ALLOW_LIVE_TRADING=0
+    command: ["python", "scheduler.py", "--daemon", "--broker", "mt5", "--dual-demo"]
+    networks:
+      - kronos-dual-net
+    restart: unless-stopped
+
+networks:
+  kronos-dual-net:
+    driver: bridge

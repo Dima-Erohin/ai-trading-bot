@@ -32,10 +32,14 @@ class DataProvider:
         pairs: Optional[List[str]] = None,
         source: Optional[str] = None,
         mt5_broker: Optional[Any] = None,
+        mt5_bridge_host: Optional[str] = None,
+        mt5_bridge_port: Optional[int] = None,
     ):
         self.pairs = pairs or config.FOREX_PAIRS
         self.source = (source or getattr(config, "DATA_SOURCE", "yfinance")).strip().lower()
         self.mt5_broker = mt5_broker
+        self.mt5_bridge_host = mt5_bridge_host
+        self.mt5_bridge_port = mt5_bridge_port
         self._mt5_symbol_cache: Optional[List[str]] = None
         self._mt5_utc_offset_hours: Optional[float] = None
 
@@ -98,10 +102,10 @@ class DataProvider:
         """Возвращает модуль/мост MetaTrader5, инициализируя подключение при необходимости."""
         from mt5_bridge import get_mt5_module, is_mt5_bridge_mode
 
-        mt5 = get_mt5_module()
+        mt5 = get_mt5_module(bridge_host=self.mt5_bridge_host, bridge_port=self.mt5_bridge_port)
         with config.MT5_IPC_LOCK:
             if mt5.terminal_info() is None:
-                if is_mt5_bridge_mode():
+                if is_mt5_bridge_mode(bridge_host=self.mt5_bridge_host):
                     ok = mt5.initialize()
                 else:
                     term_path = os.getenv("MT5_TERMINAL_PATH", "").strip() or getattr(config, "MT5_TERMINAL_PATH", None)

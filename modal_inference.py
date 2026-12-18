@@ -152,9 +152,12 @@ def _verify_api_key(request_headers: Any) -> Optional[str]:
     return None
 
 
+_MODAL_GPU = os.getenv("MODAL_GPU", "L4").strip() or "L4"
+
+
 @app.cls(
     image=image,
-    gpu="L4",
+    gpu=_MODAL_GPU,
     volumes={REMOTE_WEIGHTS_DIR: volume},
     secrets=[modal.Secret.from_name(API_SECRET_NAME)],
     min_containers=0,

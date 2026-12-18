@@ -97,6 +97,7 @@ class RiskManager:
         daily_max_loss_pct: Optional[float] = None,
         max_consecutive_losses: Optional[int] = None,
         max_per_currency: Optional[int] = None,
+        max_total_open_risk_pct: Optional[float] = None,
     ):
         self.risk_per_trade_pct: float = float(
             getattr(config, "RISK_PER_TRADE_PCT", 1.0)
@@ -125,6 +126,8 @@ class RiskManager:
         )
         self.max_total_open_risk_pct: float = float(
             getattr(config, "MAX_TOTAL_OPEN_RISK_PCT", self.daily_max_loss_pct)
+            if max_total_open_risk_pct is None
+            else max_total_open_risk_pct
         )
         self.min_sl_pips: float = float(getattr(config, "MIN_SL_PIPS", 3.0))
         self.max_lot_risk_overshoot: float = float(getattr(config, "MAX_LOT_RISK_OVERSHOOT", 1.35))

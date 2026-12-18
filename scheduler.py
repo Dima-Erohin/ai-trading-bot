@@ -1,4 +1,5 @@
 import argparse
+from dataclasses import dataclass
 import gzip
 import html
 import inspect
@@ -44,6 +45,70 @@ def _serialize_ohlcv_map(df_map: Dict[str, pd.DataFrame]) -> Dict[str, Dict[str,
             "c": [round(float(x), 6) for x in df["close"].tolist()],
         }
     return out
+
+
+@dataclass
+class AccountProfile:
+    """Конфигурация одного изолированного торгового счёта (для single или dual-demo режима)."""
+    name: str
+    label: str
+    risk_per_trade_pct: float = 1.0
+    max_total_open_risk_pct: float = 2.0
+    daily_max_loss_pct: float = 2.0
+    db_path: Optional[str] = None
+    bridge_host: Optional[str] = None
+    bridge_port: Optional[int] = None
+    magic_number: Optional[int] = None
+    login: Optional[int] = None
+    password: Optional[str] = None
+    server: Optional[str] = None
+
+
+def build_dual_demo_profiles(broker_type: str = "mt5") -> List[AccountProfile]:
+    """
+    Создаёт стандартную пару профилей для двойного демо-контура:
+    - demo_1pct: риск 1.0% / лимит открытого риска 2.0% / дневной Kill-Switch 2.0%
+    - demo_2pct: риск 2.0% / лимит открытого риска 4.0% / дневной Kill-Switch 4.0%
+    """
+    b = (broker_type or "paper").strip().lower()
+    prefix = "mt5_demo" if b == "mt5" else "paper"
+
+    def _opt_int(env_key: str) -> Optional[int]:
+        raw = os.getenv(env_key, "").strip()
+        return int(raw) if raw.isdigit() else None
+
+    r1 = float(os.getenv("RISK_PCT_1", "1.0") or "1.0")
+    r2 = float(os.getenv("RISK_PCT_2", "2.0") or "2.0")
+
+    p1 = AccountProfile(
+        name="demo_1pct",
+        label=f"DEMO {r1:g}%",
+        risk_per_trade_pct=r1,
+        max_total_open_risk_pct=float(os.getenv("MAX_OPEN_RISK_PCT_1", str(r1 * 2.0))),
+        daily_max_loss_pct=float(os.getenv("DAILY_MAX_LOSS_PCT_1", str(r1 * 2.0))),
+        db_path=str(config.REPORTS_DIR / f"{prefix}_1pct.db"),
+        bridge_host=(os.getenv("MT5_BRIDGE_HOST_1PCT", "mt5-wine-1pct").strip() if b == "mt5" else None),
+        bridge_port=(int(os.getenv("MT5_BRIDGE_PORT_1PCT", "18812") or "18812") if b == "mt5" else None),
+        magic_number=int(os.getenv("MT5_MAGIC_1PCT", "20261201")),
+        login=_opt_int("MT5_LOGIN_1PCT"),
+        password=os.getenv("MT5_PASSWORD_1PCT", "").strip() or None,
+        server=os.getenv("MT5_SERVER_1PCT", "").strip() or None,
+    )
+    p2 = AccountProfile(
+        name="demo_2pct",
+        label=f"DEMO {r2:g}%",
+        risk_per_trade_pct=r2,
+        max_total_open_risk_pct=float(os.getenv("MAX_OPEN_RISK_PCT_2", str(r2 * 2.0))),
+        daily_max_loss_pct=float(os.getenv("DAILY_MAX_LOSS_PCT_2", str(r2 * 2.0))),
+        db_path=str(config.REPORTS_DIR / f"{prefix}_2pct.db"),
+        bridge_host=(os.getenv("MT5_BRIDGE_HOST_2PCT", "mt5-wine-2pct").strip() if b == "mt5" else None),
+        bridge_port=(int(os.getenv("MT5_BRIDGE_PORT_2PCT", "18812") or "18812") if b == "mt5" else None),
+        magic_number=int(os.getenv("MT5_MAGIC_2PCT", "20261202")),
+        login=_opt_int("MT5_LOGIN_2PCT"),
+        password=os.getenv("MT5_PASSWORD_2PCT", "").strip() or None,
+        server=os.getenv("MT5_SERVER_2PCT", "").strip() or None,
+    )
+    return [p1, p2]
 
 
 def _normalize_utc(now_utc: Optional[datetime] = None) -> datetime:
@@ -205,6 +270,8 @@ class AutonomousRunner:
         mt5_path: Optional[str] = None,
         allow_live: bool = False,
         top_pct: float = 0.25,
+        dual_demo: Optional[bool] = None,
+        account_profiles: Optional[Sequence[AccountProfile]] = None,
     ):
         self.num_pairs = int(num_pairs)
         self.top_n = int(top_n)
@@ -232,6 +299,16 @@ class AutonomousRunner:
         self.db_path = db_path or str(config.get_default_db_path(self.broker_type, allow_live=self.allow_live))
         self.api_timeout_sec = float(api_timeout_sec)
 
+        env_dual = os.getenv("DUAL_DEMO_MODE", "").strip().lower() in ("1", "true", "yes")
+        self.dual_demo = env_dual if dual_demo is None else bool(dual_demo)
+        if account_profiles is not None:
+            self.account_profiles: List[AccountProfile] = list(account_profiles)
+        elif self.dual_demo:
+            self.account_profiles = build_dual_demo_profiles(self.broker_type)
+        else:
+            self.account_profiles = []
+        self._account_runtimes: List[Dict[str, Any]] = []
+
         eff_scan_hours = scan_hours if scan_hours is not None else tuple(getattr(config, "AI_SCAN_HOURS_UTC", AI_SCAN_HOURS_UTC))
         self.scheduler = AutonomousScheduler(scan_hours=eff_scan_hours)
         self._stop_event = threading.Event()
@@ -257,19 +334,90 @@ class AutonomousRunner:
 
     def _ensure_components(self) -> None:
         """Lazily wire TradeDatabase, Broker, RiskManager, NewsFilter, TradeManager, TelegramController."""
-        if self._trade_manager is not None and self._telegram is not None:
+        if self._account_runtimes and self._telegram is not None:
             return
 
-        if self._db is None:
-            from storage import TradeDatabase
+        if self._news_filter is None:
+            from news_filter import NewsFilter
 
-            self._db = _instantiate_with_supported_kwargs(
-                TradeDatabase,
-                db_path=self.db_path,
-                path=self.db_path,
-                initial_balance=float(getattr(config, "INITIAL_BALANCE", 10000.0)),
-            )
-            # Restore persisted last_scan_slot if available
+            self._news_filter = _instantiate_with_supported_kwargs(NewsFilter)
+
+        if not self._account_runtimes:
+            from storage import TradeDatabase
+            from risk_manager import RiskManager
+            from trade_manager import TradeManager
+
+            profiles = self.account_profiles or [
+                AccountProfile(
+                    name="primary",
+                    label="",
+                    risk_per_trade_pct=float(getattr(config, "RISK_PER_TRADE_PCT", 1.0)),
+                    max_total_open_risk_pct=float(getattr(config, "MAX_TOTAL_OPEN_RISK_PCT", 2.0)),
+                    daily_max_loss_pct=float(getattr(config, "DAILY_MAX_LOSS_PCT", 2.0)),
+                    db_path=self.db_path,
+                    bridge_host=os.getenv("MT5_BRIDGE_HOST", "").strip() or None,
+                    bridge_port=(int(os.getenv("MT5_BRIDGE_PORT", "18812") or "18812") if os.getenv("MT5_BRIDGE_HOST", "").strip() else None),
+                    magic_number=int(getattr(config, "MT5_MAGIC_NUMBER", 20261209)),
+                )
+            ]
+
+            for prof in profiles:
+                acc_db = _instantiate_with_supported_kwargs(
+                    TradeDatabase,
+                    db_path=prof.db_path or self.db_path,
+                    path=prof.db_path or self.db_path,
+                    initial_balance=float(getattr(config, "INITIAL_BALANCE", 10000.0)),
+                )
+                if self.broker_type == "mt5":
+                    from mt5_broker import MT5Broker
+
+                    acc_broker = MT5Broker(
+                        db=acc_db,
+                        terminal_path=self.mt5_path,
+                        login=prof.login,
+                        password=prof.password,
+                        server=prof.server,
+                        magic_number=prof.magic_number,
+                        allow_live=self.allow_live,
+                        bridge_host=prof.bridge_host,
+                        bridge_port=prof.bridge_port,
+                    )
+                else:
+                    from broker import PaperBroker
+
+                    acc_broker = _instantiate_with_supported_kwargs(PaperBroker, db=acc_db)
+
+                acc_rm = _instantiate_with_supported_kwargs(
+                    RiskManager,
+                    risk_per_trade_pct=prof.risk_per_trade_pct,
+                    max_total_open_risk_pct=prof.max_total_open_risk_pct,
+                    daily_max_loss_pct=prof.daily_max_loss_pct,
+                )
+                acc_tm = _instantiate_with_supported_kwargs(
+                    TradeManager,
+                    db=acc_db,
+                    broker=acc_broker,
+                    risk_manager=acc_rm,
+                    news_filter=self._news_filter,
+                )
+                self._account_runtimes.append({
+                    "name": prof.name,
+                    "label": prof.label,
+                    "risk_pct": prof.risk_per_trade_pct,
+                    "profile": prof,
+                    "db": acc_db,
+                    "broker": acc_broker,
+                    "risk_manager": acc_rm,
+                    "trade_manager": acc_tm,
+                })
+
+            # Первичные ссылки для обратной совместимости (single-account атрибуты)
+            first = self._account_runtimes[0]
+            self._db = first["db"]
+            self._broker = first["broker"]
+            self._risk_manager = first["risk_manager"]
+            self._trade_manager = first["trade_manager"]
+
             if hasattr(self._db, "get_state") and self.scheduler.last_scan_slot is None:
                 try:
                     saved_slot = self._db.get_state("last_scan_slot")
@@ -278,53 +426,12 @@ class AutonomousRunner:
                 except Exception as exc:
                     logger.debug("Could not restore last_scan_slot from DB: %s", exc)
 
-        if self._broker is None:
-            if self.broker_type == "mt5":
-                from mt5_broker import MT5Broker
-
-                self._broker = MT5Broker(
-                    db=self._db,
-                    terminal_path=self.mt5_path,
-                    allow_live=self.allow_live,
-                )
-            else:
-                from broker import PaperBroker
-
-                self._broker = _instantiate_with_supported_kwargs(
-                    PaperBroker,
-                    db=self._db,
-                )
-
-        if self._risk_manager is None:
-            from risk_manager import RiskManager
-
-            self._risk_manager = _instantiate_with_supported_kwargs(
-                RiskManager,
-                db=self._db,
-            )
-
-        if self._news_filter is None:
-            from news_filter import NewsFilter
-
-            self._news_filter = _instantiate_with_supported_kwargs(
-                NewsFilter,
-            )
-
-        if self._trade_manager is None:
-            from trade_manager import TradeManager
-
-            self._trade_manager = _instantiate_with_supported_kwargs(
-                TradeManager,
-                db=self._db,
-                broker=self._broker,
-                risk_manager=self._risk_manager,
-                news_filter=self._news_filter,
-            )
-
         if self._telegram is None:
+            tg_accounts = self._account_runtimes if len(self._account_runtimes) > 1 else None
             self._telegram = TelegramController(
                 db=self._db,
                 trade_manager=self._trade_manager,
+                accounts=tg_accounts,
                 get_next_scan_fn=self.scheduler.get_next_scan_utc,
                 get_health_fn=self.get_health_snapshot,
             )
@@ -354,7 +461,18 @@ class AutonomousRunner:
             from data_provider import DataProvider
 
             data_src = "mt5" if self.broker_type == "mt5" else getattr(config, "DATA_SOURCE", "yfinance")
-            self._data_provider = DataProvider(source=data_src)
+            b_host = None
+            b_port = None
+            if self._account_runtimes:
+                prof = self._account_runtimes[0].get("profile")
+                if prof is not None:
+                    b_host = prof.bridge_host
+                    b_port = prof.bridge_port
+            self._data_provider = DataProvider(
+                source=data_src,
+                mt5_bridge_host=b_host,
+                mt5_bridge_port=b_port,
+            )
         return self._data_provider
 
     def _fetch_signals_from_modal(self, force_scan: bool = False) -> Dict[str, Any]:
@@ -485,7 +603,7 @@ class AutonomousRunner:
             self._local_bot = ForexTradingBot(device=self.device, data_source=data_src, mt5_broker=mt5_b)
         return self._local_bot
 
-    def _emit_events(self, events: Any) -> int:
+    def _emit_events(self, events: Any, account_label: Optional[str] = None) -> int:
         """Forward TradeManager events to TelegramController."""
         if not events:
             return 0
@@ -500,9 +618,9 @@ class AutonomousRunner:
         for ev in events_list:
             if not isinstance(ev, dict):
                 continue
-            logger.info("TradeManager event: %s", ev)
+            logger.info("TradeManager event%s: %s", f" [{account_label}]" if account_label else "", ev)
             if self._telegram is not None:
-                ok = self._telegram.send_event_alert(ev)
+                ok = self._telegram.send_event_alert(ev, account_label=account_label)
                 if ok:
                     sent += 1
         return sent
@@ -548,27 +666,66 @@ class AutonomousRunner:
         return result if isinstance(result, dict) else {"signals": []}
 
     def run_tick(self) -> List[Dict[str, Any]]:
-        """Run a single Contour 2 execution tick and send any resulting alerts to Telegram."""
+        """Run a single Contour 2 execution tick across all configured accounts."""
         self._ensure_components()
-        raw_events = self._trade_manager.tick()
-        self._last_tick_ok_utc = datetime.now(timezone.utc)
-        self._emit_events(raw_events)
-        if isinstance(raw_events, list):
-            return raw_events
-        if isinstance(raw_events, dict) and isinstance(raw_events.get("events"), list):
-            return raw_events["events"]
-        return []
+        all_events: List[Dict[str, Any]] = []
+        multi = len(self._account_runtimes) > 1
+        any_ok = False
+
+        for acc in self._account_runtimes:
+            lbl = acc["label"] if multi else None
+            try:
+                raw_events = acc["trade_manager"].tick()
+                any_ok = True
+                self._emit_events(raw_events, account_label=lbl)
+                if isinstance(raw_events, list):
+                    all_events.extend(raw_events)
+                elif isinstance(raw_events, dict) and isinstance(raw_events.get("events"), list):
+                    all_events.extend(raw_events["events"])
+            except Exception as exc:
+                tag = f"Tick [{lbl}]" if lbl else "TradeManager Tick (MT5/Broker)"
+                self._last_error = f"[{tag}] {exc}"
+                logger.error("Error during Contour 2 %s: %s", tag, exc, exc_info=True)
+                if self._telegram is not None:
+                    self._telegram.send_error_alert(component=tag, error=exc, cooldown_sec=300.0)
+                if not multi:
+                    raise
+
+        if any_ok:
+            self._last_tick_ok_utc = datetime.now(timezone.utc)
+        return all_events
 
     def run_scan(self, force_scan: bool = False) -> Dict[str, Any]:
-        """Run a single Contour 1 AI scan, pass signals to TradeManager, and notify Telegram."""
+        """Run ONE single Contour 1 AI scan and dispatch identical signals to all accounts (1% / 2%)."""
         self._ensure_components()
         scan_result = self.fetch_ai_signals(force_scan=force_scan)
         self._last_scan_ok_utc = datetime.now(timezone.utc)
         signals = scan_result.get("signals", []) if isinstance(scan_result, dict) else []
 
-        logger.info("AI scan returned %d signals. Passing to TradeManager...", len(signals))
-        trade_events = self._trade_manager.process_ai_signals(signals)
-        self._emit_events(trade_events)
+        multi = len(self._account_runtimes) > 1
+        logger.info(
+            "AI scan returned %d signals. Dispatching to %d account(s)...",
+            len(signals),
+            len(self._account_runtimes),
+        )
+        all_trade_events: List[Dict[str, Any]] = []
+        for acc in self._account_runtimes:
+            lbl = acc["label"] if multi else None
+            try:
+                ev = acc["trade_manager"].process_ai_signals(signals)
+                self._emit_events(ev, account_label=lbl)
+                if isinstance(ev, list):
+                    all_trade_events.extend(ev)
+                elif isinstance(ev, dict) and isinstance(ev.get("events"), list):
+                    all_trade_events.extend(ev["events"])
+            except Exception as exc:
+                tag = f"AI-Dispatch [{lbl}]" if lbl else "AI-Dispatch"
+                self._last_error = f"[{tag}] {exc}"
+                logger.error("Error dispatching signals to %s: %s", tag, exc, exc_info=True)
+                if self._telegram is not None:
+                    self._telegram.send_error_alert(component=tag, error=exc, cooldown_sec=120.0)
+                if not multi:
+                    raise
 
         # Отправляем краткую сводку скана на телефон (чтобы всегда видеть, что скан прошёл успешно)
         if self._telegram is not None and isinstance(scan_result, dict):
@@ -582,15 +739,16 @@ class AutonomousRunner:
                 self._telegram.send_message(str(tg_msg), parse_mode="HTML")
             else:
                 gpu_part = f" | GPU: <code>{html.escape(str(gpu_tag))}</code>" if gpu_tag else ""
+                acc_part = f" | Счета: <b>{len(self._account_runtimes)}</b>" if multi else ""
                 self._telegram.send_message(
-                    f"📡 <b>AI-скан завершён</b> ({html.escape(str(elapsed))}с{gpu_part})\n"
+                    f"📡 <b>AI-скан завершён</b> ({html.escape(str(elapsed))}с{gpu_part}{acc_part})\n"
                     f"Проверено пар: <b>{scanned}</b> | Входы: <b>{actionable}</b> | Лимитки: <b>{waiting}</b>",
                     parse_mode="HTML",
                 )
 
         return {
             "scan": scan_result,
-            "events": trade_events,
+            "events": all_trade_events,
         }
 
     def _persist_scan_slot(self, slot: str) -> None:
@@ -605,22 +763,39 @@ class AutonomousRunner:
         self._stop_event.set()
 
     def close(self) -> None:
-        """Безопасно освобождает все ресурсы (Telegram, MT5, SQLite, HTTP)."""
+        """Безопасно освобождает все ресурсы (Telegram, все MT5-брокеры, все SQLite БД, HTTP)."""
         if self._telegram is not None:
             try:
                 self._telegram.stop_polling()
             except Exception as exc:
                 logger.debug("Error stopping Telegram polling: %s", exc)
-        if self._broker is not None and callable(getattr(self._broker, "disconnect", None)):
+        closed_brokers: set = set()
+        closed_dbs: set = set()
+        for acc in self._account_runtimes:
+            b = acc.get("broker")
+            if b is not None and id(b) not in closed_brokers and callable(getattr(b, "disconnect", None)):
+                closed_brokers.add(id(b))
+                try:
+                    b.disconnect()
+                except Exception as exc:
+                    logger.debug("Error disconnecting broker %s: %s", acc.get("name"), exc)
+            d = acc.get("db")
+            if d is not None and id(d) not in closed_dbs and callable(getattr(d, "close", None)):
+                closed_dbs.add(id(d))
+                try:
+                    d.close()
+                except Exception as exc:
+                    logger.debug("Error closing DB %s: %s", acc.get("name"), exc)
+        if self._broker is not None and id(self._broker) not in closed_brokers and callable(getattr(self._broker, "disconnect", None)):
             try:
                 self._broker.disconnect()
-            except Exception as exc:
-                logger.debug("Error disconnecting broker: %s", exc)
-        if self._db is not None and callable(getattr(self._db, "close", None)):
+            except Exception:
+                pass
+        if self._db is not None and id(self._db) not in closed_dbs and callable(getattr(self._db, "close", None)):
             try:
                 self._db.close()
-            except Exception as exc:
-                logger.debug("Error closing TradeDatabase: %s", exc)
+            except Exception:
+                pass
         try:
             self._http.close()
         except Exception:
@@ -841,6 +1016,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Разрешить торговлю на РЕАЛЬНОМ счете MT5 (по умолчанию разрешен только DEMO)",
     )
     parser.add_argument(
+        "--dual-demo",
+        action="store_true",
+        help="Запустить двойной демо-контур (2 счёта: риск 1%% и риск 2%% на один Modal-скан)",
+    )
+    parser.add_argument(
         "--force",
         action="store_true",
         help="Игнорировать фильтр торговых сессий при --once-scan",
@@ -863,6 +1043,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if not (1 <= args.top <= args.pairs):
         parser.error(f"--top должно быть в диапазоне 1..{args.pairs}")
 
+    dual_flag = True if args.dual_demo else None
     runner = AutonomousRunner(
         num_pairs=args.pairs,
         top_n=args.top,
@@ -875,6 +1056,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         broker_type=args.broker,
         mt5_path=args.mt5_path,
         allow_live=args.allow_live,
+        dual_demo=dual_flag,
     )
 
     try:

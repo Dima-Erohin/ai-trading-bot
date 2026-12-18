@@ -133,6 +133,7 @@ class TelegramController:
         chat_id: Optional[Union[str, int]] = None,
         db: Any = None,
         trade_manager: Any = None,
+        accounts: Optional[List[Dict[str, Any]]] = None,
         get_next_scan_fn: Optional[Callable[[], Optional[datetime]]] = None,
         get_health_fn: Optional[Callable[[], Dict[str, Any]]] = None,
         on_pause: Optional[Callable[[], Any]] = None,
@@ -160,6 +161,11 @@ class TelegramController:
 
         self.db = db
         self.trade_manager = trade_manager
+        self.accounts: List[Dict[str, Any]] = list(accounts) if accounts else []
+        if self.accounts and self.db is None:
+            self.db = self.accounts[0].get("db")
+        if self.accounts and self.trade_manager is None:
+            self.trade_manager = self.accounts[0].get("trade_manager")
         self.get_next_scan_fn = get_next_scan_fn
         self.get_health_fn = get_health_fn
         self.on_pause = on_pause
@@ -478,9 +484,33 @@ class TelegramController:
             lines.append(f"<i>{reason}</i>")
         return "\n".join(lines)
 
-    def send_event_alert(self, event: Dict[str, Any]) -> bool:
-        """Format and send a single event alert."""
-        return self.send_message(self.format_event_alert(event), parse_mode="HTML")
+    def send_event_alert(self, event: Dict[str, Any], account_label: Optional[str] = None) -> bool:
+        """Format and send a single event alert, optionally tagged with account label (e.g. [DEMO 1%])."""
+        msg = self.format_event_alert(event)
+        if account_label:
+            msg = f"🏷 <b>[{_esc(account_label)}]</b>\n{msg}"
+        return self.send_message(msg, parse_mode="HTML")
+
+    def _select_target_accounts(self, arg: str = "") -> List[Dict[str, Any]]:
+        """Возвращает список целевых аккаунтов (все или один по имени/метке)."""
+        if not self.accounts:
+            return []
+        q = (arg or "").strip().lower()
+        if not q:
+            return list(self.accounts)
+        matched = [
+            a for a in self.accounts
+            if q == str(a.get("name", "")).lower() or q in str(a.get("label", "")).lower()
+        ]
+        return matched
+
+    def _get_status_snapshot_for(self, db_obj: Any, tm_obj: Any) -> Dict[str, Any]:
+        old_db, old_tm = self.db, self.trade_manager
+        try:
+            self.db, self.trade_manager = db_obj, tm_obj
+            return self._get_status_snapshot()
+        finally:
+            self.db, self.trade_manager = old_db, old_tm
 
     # ------------------------------------------------------------------
     # Command Handlers (decoupled from network for easy offline testing)
@@ -561,31 +591,9 @@ class TelegramController:
 
         return snapshot
 
-    def _cmd_status(self) -> str:
+    def _cmd_status(self, arg: str = "") -> str:
         now_utc = datetime.now(timezone.utc)
         session_name = get_market_session(now_utc)
-        snap = self._get_status_snapshot()
-
-        balance = snap.get("balance")
-        equity = snap.get("equity")
-        daily_pnl = snap.get("daily_pnl")
-        paused = bool(snap.get("paused", snap.get("is_paused", False)))
-        kill_switch = bool(snap.get("kill_switch", snap.get("kill_switch_active", False)))
-        pause_reason = snap.get("pause_reason") or snap.get("kill_switch_reason")
-        open_cnt = snap.get("open_positions_count")
-        pend_cnt = snap.get("pending_orders_count")
-
-        balance_str = f"{_as_float(balance):,.2f}" if balance is not None else "N/A"
-        equity_str = f" (Equity: {_as_float(equity):,.2f})" if equity is not None else ""
-        daily_pnl_str = f"{_as_float(daily_pnl):+.2f}" if daily_pnl is not None else "N/A"
-
-        state_parts: List[str] = []
-        if kill_switch:
-            state_parts.append("🚨 KILL-SWITCH")
-        if paused:
-            state_parts.append("⏸ PAUSED")
-        if not state_parts:
-            state_parts.append("🟢 ACTIVE")
 
         next_scan_str = "N/A"
         if self.get_next_scan_fn is not None:
@@ -603,6 +611,67 @@ class TelegramController:
                     )
             except Exception as exc:
                 logger.warning("get_next_scan_fn failed: %s", exc)
+
+        if len(self.accounts) > 1:
+            targets = self._select_target_accounts(arg)
+            if not targets:
+                return f"❓ Аккаунт <code>{_esc(arg)}</code> не найден."
+            lines = [
+                "🤖 <b>Kronos Dual-Demo Bot — Статус</b>",
+                f"🌍 Сессия: <b>{_esc(session_name)}</b>",
+            ]
+            for acc in targets:
+                label = str(acc.get("label") or acc.get("name") or "ACCOUNT")
+                risk_pct = acc.get("risk_pct")
+                snap = self._get_status_snapshot_for(acc.get("db"), acc.get("trade_manager"))
+                balance = snap.get("balance")
+                equity = snap.get("equity")
+                daily_pnl = snap.get("daily_pnl")
+                paused = bool(snap.get("paused", snap.get("is_paused", False)))
+                kill_switch = bool(snap.get("kill_switch", snap.get("kill_switch_active", False)))
+                state_parts = []
+                if kill_switch:
+                    state_parts.append("🚨 KILL-SWITCH")
+                if paused:
+                    state_parts.append("⏸ PAUSED")
+                if not state_parts:
+                    state_parts.append("🟢 ACTIVE")
+                bal_s = f"{_as_float(balance):,.2f}" if balance is not None else "N/A"
+                eq_s = f" (Eq: {_as_float(equity):,.2f})" if equity is not None else ""
+                dpnl_s = f"{_as_float(daily_pnl):+.2f}" if daily_pnl is not None else "N/A"
+                open_cnt = int(snap.get("open_positions_count") or 0)
+                pend_cnt = int(snap.get("pending_orders_count") or 0)
+                risk_tag = f" | риск {float(risk_pct):.1f}%" if risk_pct is not None else ""
+                lines.append(
+                    f"\n🏷 <b>[{_esc(label)}]</b>{_esc(risk_tag)} — <b>{_esc(' | '.join(state_parts))}</b>\n"
+                    f"  💰 Баланс: <code>{_esc(bal_s)}</code>{_esc(eq_s)} | День: <code>{_esc(dpnl_s)}</code>\n"
+                    f"  📊 Позиции: <b>{open_cnt}</b> | Лимитки: <b>{pend_cnt}</b>"
+                )
+            lines.append(f"\n🕒 Следующий AI-скан: <code>{_esc(next_scan_str)}</code>")
+            return "\n".join(lines)
+
+        snap = self._get_status_snapshot()
+
+        balance = snap.get("balance")
+        equity = snap.get("equity")
+        daily_pnl = snap.get("daily_pnl")
+        paused = bool(snap.get("paused", snap.get("is_paused", False)))
+        kill_switch = bool(snap.get("kill_switch", snap.get("kill_switch_active", False)))
+        pause_reason = snap.get("pause_reason") or snap.get("kill_switch_reason")
+        open_cnt = snap.get("open_positions_count")
+        pend_cnt = snap.get("pending_orders_count")
+
+        balance_str = f"{_as_float(balance):,.2f}" if balance is not None else "N/A"
+        equity_str = f" (Equity: {_as_float(equity):,.2f})" if equity is not None else ""
+        daily_pnl_str = f"{_as_float(daily_pnl):+.2f}" if daily_pnl is not None else "N/A"
+
+        state_parts = []
+        if kill_switch:
+            state_parts.append("🚨 KILL-SWITCH")
+        if paused:
+            state_parts.append("⏸ PAUSED")
+        if not state_parts:
+            state_parts.append("🟢 ACTIVE")
 
         lines = [
             "🤖 <b>Kronos Autonomous Bot — Статус</b>",
@@ -652,7 +721,25 @@ class TelegramController:
         ]
         return "\n".join(lines)
 
-    def _cmd_positions(self) -> str:
+    def _cmd_positions(self, arg: str = "") -> str:
+        if len(self.accounts) > 1:
+            targets = self._select_target_accounts(arg)
+            if not targets:
+                return f"❓ Аккаунт <code>{_esc(arg)}</code> не найден."
+            blocks = ["📊 <b>Позиции и Ордера (Dual-Demo)</b>"]
+            old_db, old_tm, old_accs = self.db, self.trade_manager, self.accounts
+            try:
+                self.accounts = []
+                for acc in targets:
+                    label = str(acc.get("label") or acc.get("name") or "ACCOUNT")
+                    self.db = acc.get("db")
+                    self.trade_manager = acc.get("trade_manager")
+                    sub = self._cmd_positions().replace("📊 <b>Позиции и Ордера</b>\n", "")
+                    blocks.append(f"\n🏷 <b>[{_esc(label)}]</b>\n{sub}")
+            finally:
+                self.db, self.trade_manager, self.accounts = old_db, old_tm, old_accs
+            return "\n".join(blocks)
+
         open_positions: List[Any] = []
         pending_orders: List[Any] = []
 
@@ -716,7 +803,25 @@ class TelegramController:
 
         return "\n".join(lines)
 
-    def _cmd_stats(self) -> str:
+    def _cmd_stats(self, arg: str = "") -> str:
+        if len(self.accounts) > 1:
+            targets = self._select_target_accounts(arg)
+            if not targets:
+                return f"❓ Аккаунт <code>{_esc(arg)}</code> не найден."
+            blocks = ["📈 <b>Сравнение статистики (Dual-Demo)</b>"]
+            old_db, old_tm, old_accs = self.db, self.trade_manager, self.accounts
+            try:
+                self.accounts = []
+                for acc in targets:
+                    label = str(acc.get("label") or acc.get("name") or "ACCOUNT")
+                    self.db = acc.get("db")
+                    self.trade_manager = acc.get("trade_manager")
+                    sub = self._cmd_stats().replace("📈 <b>Статистика торговли</b>\n", "").replace("📉 <b>Статистика</b>\n", "")
+                    blocks.append(f"\n🏷 <b>[{_esc(label)}]</b>\n{sub}")
+            finally:
+                self.db, self.trade_manager, self.accounts = old_db, old_tm, old_accs
+            return "\n".join(blocks)
+
         stats: Dict[str, Any] = {}
         if self.db is not None:
             for attr in ("get_stats", "get_performance_stats", "get_trade_stats"):
@@ -763,7 +868,19 @@ class TelegramController:
             lines.append(f"💵 Net PnL: <b>{_as_float(total_pnl):+.2f} USD</b>")
         return "\n".join(lines)
 
-    def _cmd_pause(self) -> str:
+    def _cmd_pause(self, arg: str = "") -> str:
+        if len(self.accounts) > 1 and self.on_pause is None:
+            targets = self._select_target_accounts(arg)
+            if not targets:
+                return f"❓ Аккаунт <code>{_esc(arg)}</code> не найден."
+            paused_labels = []
+            for acc in targets:
+                tm = acc.get("trade_manager")
+                if tm is not None and hasattr(tm, "pause"):
+                    tm.pause(reason="Telegram /pause")
+                    paused_labels.append(str(acc.get("label") or acc.get("name")))
+            return f"⏸ <b>Пауза включена для:</b> <code>{_esc(', '.join(paused_labels))}</code>."
+
         if self.on_pause is not None:
             self.on_pause()
         elif self.trade_manager is not None and hasattr(self.trade_manager, "pause"):
@@ -774,7 +891,22 @@ class TelegramController:
             return "⚠️ Не удалось поставить на паузу: TradeManager/DB не подключены."
         return "⏸ <b>Торговля поставлена на паузу.</b> Новые входы отключены; текущие позиции продолжают сопровождаться."
 
-    def _cmd_resume(self) -> str:
+    def _cmd_resume(self, arg: str = "") -> str:
+        if len(self.accounts) > 1 and self.on_resume is None:
+            targets = self._select_target_accounts(arg)
+            if not targets:
+                return f"❓ Аккаунт <code>{_esc(arg)}</code> не найден."
+            resumed_labels = []
+            for acc in targets:
+                tm = acc.get("trade_manager")
+                if tm is not None and hasattr(tm, "resume"):
+                    try:
+                        tm.resume(reset_kill_switch=True)
+                    except TypeError:
+                        tm.resume()
+                    resumed_labels.append(str(acc.get("label") or acc.get("name")))
+            return f"▶️ <b>Торговля возобновлена для:</b> <code>{_esc(', '.join(resumed_labels))}</code>."
+
         if self.on_resume is not None:
             self.on_resume()
         elif self.trade_manager is not None and hasattr(self.trade_manager, "resume"):
@@ -788,7 +920,24 @@ class TelegramController:
             return "⚠️ Не удалось снять паузу: TradeManager/DB не подключены."
         return "▶️ <b>Торговля возобновлена.</b> Пауза и дневной Kill-Switch сброшены."
 
-    def _cmd_close_all(self) -> str:
+    def _cmd_close_all(self, arg: str = "") -> str:
+        if len(self.accounts) > 1 and self.on_close_all is None:
+            targets = self._select_target_accounts(arg)
+            if not targets:
+                return f"❓ Аккаунт <code>{_esc(arg)}</code> не найден."
+            lines = ["🛑 <b>Экстренное закрытие (Dual-Demo):</b>"]
+            old_tm, old_accs = self.trade_manager, self.accounts
+            try:
+                self.accounts = []
+                for acc in targets:
+                    label = str(acc.get("label") or acc.get("name"))
+                    self.trade_manager = acc.get("trade_manager")
+                    sub = self._cmd_close_all()
+                    lines.append(f"\n🏷 <b>[{_esc(label)}]</b>\n{sub}")
+            finally:
+                self.trade_manager, self.accounts = old_tm, old_accs
+            return "\n".join(lines)
+
         result: Any = None
         if self.on_close_all is not None:
             result = self.on_close_all()
@@ -854,17 +1003,19 @@ class TelegramController:
         if not cleaned.startswith("/"):
             return None
 
-        token = cleaned.split()[0]
+        parts = cleaned.split(maxsplit=1)
+        token = parts[0]
+        arg = parts[1].strip() if len(parts) > 1 else ""
         command = token.split("@")[0].lower()
 
         handlers: Dict[str, Callable[[], str]] = {
-            "/status": self._cmd_status,
+            "/status": lambda: self._cmd_status(arg),
             "/health": self._cmd_health,
-            "/positions": self._cmd_positions,
-            "/stats": self._cmd_stats,
-            "/pause": self._cmd_pause,
-            "/resume": self._cmd_resume,
-            "/close_all": self._cmd_close_all,
+            "/positions": lambda: self._cmd_positions(arg),
+            "/stats": lambda: self._cmd_stats(arg),
+            "/pause": lambda: self._cmd_pause(arg),
+            "/resume": lambda: self._cmd_resume(arg),
+            "/close_all": lambda: self._cmd_close_all(arg),
             "/help": self._cmd_help,
             "/start": self._cmd_help,
         }

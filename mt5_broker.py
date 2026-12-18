@@ -91,10 +91,16 @@ class MT5Broker(BaseBroker):
         allow_live: bool = False,
         deviation: int = 20,
         max_order_retries: int = 3,
+        bridge_host: Optional[str] = None,
+        bridge_port: Optional[int] = None,
     ):
         global mt5
-        if mt5 is None:
-            mt5 = get_mt5_module()
+        self.bridge_host = bridge_host
+        self.bridge_port = bridge_port
+        if bridge_host is not None or mt5 is None:
+            self._mt5 = get_mt5_module(bridge_host=bridge_host, bridge_port=bridge_port)
+        else:
+            self._mt5 = mt5
 
         self.db = db
         self.terminal_path = terminal_path or os.getenv("MT5_TERMINAL_PATH") or getattr(config, "MT5_TERMINAL_PATH", None)
@@ -112,64 +118,66 @@ class MT5Broker(BaseBroker):
         self._all_broker_symbols: List[str] = []
         self._connected = False
         self._server_utc_offset_hours: Optional[float] = None
-        self._data_helper = DataProvider(source="mt5")
+        self._data_helper = DataProvider(
+            source="mt5",
+            mt5_bridge_host=self.bridge_host,
+            mt5_bridge_port=self.bridge_port,
+        )
         self.connect()
 
     def _ensure_connected(self) -> None:
         """Проверяет живое соединение с терминалом MT5 (или Wine-мостом) и при обрыве переподключается."""
-        global mt5
         with config.MT5_IPC_LOCK:
             try:
-                term = mt5.terminal_info() if mt5 is not None else None
-                acc = mt5.account_info() if term is not None else None
+                term = self._mt5.terminal_info() if self._mt5 is not None else None
+                acc = self._mt5.account_info() if term is not None else None
                 if term is not None and acc is not None and getattr(term, "connected", True):
                     return
             except Exception as exc:
                 logger.warning("[MT5Broker] Ошибка проверки соединения MT5 (%s) — сброс моста...", exc)
-                if is_mt5_bridge_mode():
-                    reset_mt5_bridge()
-                    mt5 = get_mt5_module()
+                if is_mt5_bridge_mode(bridge_host=self.bridge_host):
+                    reset_mt5_bridge(bridge_host=self.bridge_host, bridge_port=self.bridge_port)
+                    self._mt5 = get_mt5_module(bridge_host=self.bridge_host, bridge_port=self.bridge_port)
             logger.warning("[MT5Broker] Обнаружен разрыв связи с терминалом MT5 — выполняем переподключение...")
             self._connected = False
             self.connect()
 
     def connect(self) -> Dict[str, Any]:
         """Инициализирует подключение к терминалу MT5, проверяет Demo-режим и синхронизирует состояние."""
-        global mt5
-        if mt5 is None:
-            mt5 = get_mt5_module()
+        if self._mt5 is None:
+            self._mt5 = get_mt5_module(bridge_host=self.bridge_host, bridge_port=self.bridge_port)
         with config.MT5_IPC_LOCK:
             init_kwargs: Dict[str, Any] = {}
-            if self.terminal_path and not is_mt5_bridge_mode():
+            if self.terminal_path and not is_mt5_bridge_mode(bridge_host=self.bridge_host):
                 init_kwargs["path"] = self.terminal_path
             if self.login and self.password and self.server:
                 init_kwargs["login"] = self.login
                 init_kwargs["password"] = self.password
                 init_kwargs["server"] = self.server
 
-            if not mt5.initialize(**init_kwargs):
-                err = mt5.last_error()
+            if not self._mt5.initialize(**init_kwargs):
+                err = self._mt5.last_error()
                 raise RuntimeError(
                     f"Не удалось подключиться к MetaTrader 5 (path={self.terminal_path}): {err}. "
                     "Убедитесь, что терминал MT5 установлен и выполнен вход в торговый счет."
                 )
 
-            acc = mt5.account_info()
+            acc = self._mt5.account_info()
             if acc is None:
-                err = mt5.last_error()
-                mt5.shutdown()
+                err = self._mt5.last_error()
+                self._mt5.shutdown()
                 raise RuntimeError(f"MT5 запущен, но account_info() вернул None (выполните вход в счет): {err}")
 
-            is_demo = acc.trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO
+            is_demo = acc.trade_mode == self._mt5.ACCOUNT_TRADE_MODE_DEMO
             if not is_demo and not self.allow_live:
-                mode_name = "REAL" if acc.trade_mode == mt5.ACCOUNT_TRADE_MODE_REAL else str(acc.trade_mode)
-                mt5.shutdown()
+                mode_name = "REAL" if acc.trade_mode == self._mt5.ACCOUNT_TRADE_MODE_REAL else str(acc.trade_mode)
+                self._mt5.shutdown()
                 raise RuntimeError(
                     f"ЗАЩИТА: MT5 подключен к счету режима {mode_name} (login={acc.login}, server={acc.server}). "
                     "По умолчанию разрешен только DEMO-счет. Для реального счета передайте --allow-live."
                 )
 
-            term = mt5.terminal_info()
+            term = self._mt5.terminal_info()
             if term is not None and not term.trade_allowed:
                 logger.warning(
                     "В терминале MT5 отключена 'Алгоритмическая торговля' (trade_allowed=False). "
@@ -221,11 +229,11 @@ class MT5Broker(BaseBroker):
     def disconnect(self) -> None:
         with config.MT5_IPC_LOCK:
             if self._connected and mt5 is not None:
-                mt5.shutdown()
+                self._mt5.shutdown()
                 self._connected = False
 
     def _build_symbol_cache(self) -> None:
-        symbols = mt5.symbols_get()
+        symbols = self._mt5.symbols_get()
         if not symbols:
             return
         self._all_broker_symbols = [s.name for s in symbols]
@@ -248,7 +256,7 @@ class MT5Broker(BaseBroker):
             trade_mode_disabled = getattr(mt5, "SYMBOL_TRADE_MODE_DISABLED", 0)
 
             def _trade_priority(sym_name: str) -> int:
-                info = mt5.symbol_info(sym_name)
+                info = self._mt5.symbol_info(sym_name)
                 if info is None:
                     return -1
                 mode = int(getattr(info, "trade_mode", trade_mode_full))
@@ -259,7 +267,7 @@ class MT5Broker(BaseBroker):
             # 1. Точное совпадение
             for name in self._all_broker_symbols:
                 if name.upper() == base:
-                    if _trade_priority(name) > 0 and mt5.symbol_select(name, True):
+                    if _trade_priority(name) > 0 and self._mt5.symbol_select(name, True):
                         self._symbol_map[base] = name
                         return name
 
@@ -279,7 +287,7 @@ class MT5Broker(BaseBroker):
             if scored:
                 scored.sort()
                 for _, _, chosen in scored:
-                    if mt5.symbol_select(chosen, True):
+                    if self._mt5.symbol_select(chosen, True):
                         self._symbol_map[base] = chosen
                         return chosen
         return None
@@ -292,8 +300,8 @@ class MT5Broker(BaseBroker):
             if not sym:
                 return None
             with config.MT5_IPC_LOCK:
-                info = mt5.symbol_info(sym)
-                acc = mt5.account_info()
+                info = self._mt5.symbol_info(sym)
+                acc = self._mt5.account_info()
             if info is None:
                 return None
             return {
@@ -315,16 +323,16 @@ class MT5Broker(BaseBroker):
     def _candidate_filling_modes(sym_info: Any, is_pending: bool = False) -> List[int]:
         """Возвращает приоритетный список режимов исполнения (с fallback при 10030 INVALID_FILL)."""
         if is_pending:
-            return [mt5.ORDER_FILLING_RETURN, mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_FOK]
+            return [self._mt5.ORDER_FILLING_RETURN, self._mt5.ORDER_FILLING_IOC, self._mt5.ORDER_FILLING_FOK]
         filling = int(getattr(sym_info, "filling_mode", 0) or 0)
         modes: List[int] = []
         if filling & 1:
-            modes.append(mt5.ORDER_FILLING_FOK)
+            modes.append(self._mt5.ORDER_FILLING_FOK)
         if filling & 2:
-            modes.append(mt5.ORDER_FILLING_IOC)
-        if mt5.ORDER_FILLING_RETURN not in modes:
-            modes.append(mt5.ORDER_FILLING_RETURN)
-        for fallback in (mt5.ORDER_FILLING_IOC, mt5.ORDER_FILLING_FOK):
+            modes.append(self._mt5.ORDER_FILLING_IOC)
+        if self._mt5.ORDER_FILLING_RETURN not in modes:
+            modes.append(self._mt5.ORDER_FILLING_RETURN)
+        for fallback in (self._mt5.ORDER_FILLING_IOC, self._mt5.ORDER_FILLING_FOK):
             if fallback not in modes:
                 modes.append(fallback)
         return modes
@@ -392,9 +400,9 @@ class MT5Broker(BaseBroker):
                 raise ValueError(f"TP слишком близко к цене для {sym}: dist={abs(tp_price - exec_price):.6f} < min={min_dist:.6f}")
 
         # Проверка свободной маржи
-        acc = mt5.account_info()
+        acc = self._mt5.account_info()
         if acc is not None:
-            margin_req = mt5.order_calc_margin(order_type, sym, vol, exec_price)
+            margin_req = self._mt5.order_calc_margin(order_type, sym, vol, exec_price)
             if margin_req is not None and margin_req > float(acc.margin_free):
                 raise ValueError(
                     f"Недостаточно свободной маржи для {sym} ({vol} lot): "
@@ -411,7 +419,7 @@ class MT5Broker(BaseBroker):
         """Отправляет order_send с fallback по filling_mode (10030) и ретраями транзиентных ошибок."""
         invalid_fill = getattr(mt5, "TRADE_RETCODE_INVALID_FILL", 10030)
         done_codes = (
-            mt5.TRADE_RETCODE_DONE,
+            self._mt5.TRADE_RETCODE_DONE,
             getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010),
         )
         filling_modes = self._candidate_filling_modes(sym_info, is_pending=is_pending)
@@ -426,7 +434,7 @@ class MT5Broker(BaseBroker):
                     if fresh_px is not None:
                         req["price"] = fresh_px
 
-                res = mt5.order_send(req)
+                res = self._mt5.order_send(req)
                 last_res = res
                 if res is not None and res.retcode in done_codes:
                     return res
@@ -446,7 +454,7 @@ class MT5Broker(BaseBroker):
         """Корректно извлекает position_id из сделки MT5 (работает и для Hedging, и для Netting счетов)."""
         deal_ticket = int(getattr(result, "deal", 0) or 0)
         if deal_ticket > 0:
-            deals = mt5.history_deals_get(ticket=deal_ticket)
+            deals = self._mt5.history_deals_get(ticket=deal_ticket)
             if deals:
                 pos_id = int(getattr(deals[0], "position_id", 0) or 0)
                 if pos_id > 0:
@@ -461,7 +469,7 @@ class MT5Broker(BaseBroker):
     def get_account_info(self) -> Dict[str, Any]:
         self._ensure_connected()
         with config.MT5_IPC_LOCK:
-            acc = mt5.account_info()
+            acc = self._mt5.account_info()
         state = self.db.get_account_state()
         if acc is not None:
             balance = float(acc.balance)
@@ -472,7 +480,7 @@ class MT5Broker(BaseBroker):
             state["currency"] = acc.currency
             state["login"] = acc.login
             state["server"] = acc.server
-            state["is_demo"] = (acc.trade_mode == mt5.ACCOUNT_TRADE_MODE_DEMO)
+            state["is_demo"] = (acc.trade_mode == self._mt5.ACCOUNT_TRADE_MODE_DEMO)
         else:
             state.setdefault("equity", float(state.get("balance", 0.0)))
         return state
@@ -491,7 +499,7 @@ class MT5Broker(BaseBroker):
                 logger.warning(f"[MT5Broker] Символ {ticker} не найден у брокера MT5.")
                 continue
             with config.MT5_IPC_LOCK:
-                tick = mt5.symbol_info_tick(sym)
+                tick = self._mt5.symbol_info_tick(sym)
             if tick is None or tick.bid <= 0 or tick.ask <= 0:
                 continue
             bid = float(tick.bid)
@@ -524,10 +532,10 @@ class MT5Broker(BaseBroker):
         events: List[Dict[str, Any]] = []
 
         with config.MT5_IPC_LOCK:
-            live_positions_raw = mt5.positions_get()
-            live_orders_raw = mt5.orders_get()
+            live_positions_raw = self._mt5.positions_get()
+            live_orders_raw = self._mt5.orders_get()
             if live_positions_raw is None or live_orders_raw is None:
-                logger.warning(f"[MT5Broker] reconcile_state пропущен: сбой IPC ({mt5.last_error()}).")
+                logger.warning(f"[MT5Broker] reconcile_state пропущен: сбой IPC ({self._mt5.last_error()}).")
                 return events
 
             live_pos_by_ticket = {
@@ -553,7 +561,7 @@ class MT5Broker(BaseBroker):
                 matched_pos = live_pos_by_ticket.get(ord_ticket)
                 if matched_pos is None:
                     # Ищем по истории сделок для order=ord_ticket (Netting / разные тикеты)
-                    deals = mt5.history_deals_get(order=ord_ticket)
+                    deals = self._mt5.history_deals_get(order=ord_ticket)
                     if deals:
                         pos_ticket = int(getattr(deals[0], "position_id", 0) or ord_ticket)
                         matched_pos = live_pos_by_ticket.get(pos_ticket)
@@ -602,11 +610,11 @@ class MT5Broker(BaseBroker):
                     })
                 else:
                     # Проверяем, была ли сделка уже открыта И закрыта между тиками
-                    deals = mt5.history_deals_get(order=ord_ticket)
+                    deals = self._mt5.history_deals_get(order=ord_ticket)
                     if deals:
                         # Позиция открылась и сразу закрылась на сервере
                         pos_ticket = int(getattr(deals[0], "position_id", 0) or ord_ticket)
-                        pos_deals = mt5.history_deals_get(position=pos_ticket) or deals
+                        pos_deals = self._mt5.history_deals_get(position=pos_ticket) or deals
                         entry_px = float(getattr(pos_deals[0], "price", order["entry_price"]) or order["entry_price"])
                         exit_px = float(getattr(pos_deals[-1], "price", entry_px) or entry_px)
                         net_usd = round(sum(
@@ -691,7 +699,7 @@ class MT5Broker(BaseBroker):
                     continue
 
                 # Позиция закрылась на сервере MT5 — читаем реальную закрывающую сделку
-                pos_deals = mt5.history_deals_get(position=mt5_ticket) or ()
+                pos_deals = self._mt5.history_deals_get(position=mt5_ticket) or ()
                 out_deals = [d for d in pos_deals if int(getattr(d, "entry", -1)) in (1, 2)]  # DEAL_ENTRY_OUT / INOUT
                 if out_deals:
                     exit_px = float(out_deals[-1].price)
@@ -765,7 +773,7 @@ class MT5Broker(BaseBroker):
             for ticket, lp in live_pos_by_ticket.items():
                 if ticket in known_mt5_tickets:
                     continue
-                direction = "LONG" if int(lp.type) == mt5.POSITION_TYPE_BUY else "SHORT"
+                direction = "LONG" if int(lp.type) == self._mt5.POSITION_TYPE_BUY else "SHORT"
                 broker_sym = str(lp.symbol)
                 ticker = strip_broker_suffix(broker_sym)
                 display = DataProvider.get_display_symbol(ticker)
@@ -799,7 +807,7 @@ class MT5Broker(BaseBroker):
 
     def _update_account_after_close_locked(self, pnl_usd: float, now: datetime) -> Dict[str, Any]:
         """Обновляет баланс (из реального MT5), daily_pnl и consecutive_losses (внутри lock/tx)."""
-        acc = mt5.account_info()
+        acc = self._mt5.account_info()
         state = self.db.get_account_state()
         new_bal = float(acc.balance) if acc is not None else float(state["balance"]) + pnl_usd
         new_daily_pnl = round(float(state["daily_pnl"]) + pnl_usd, 2)
@@ -839,11 +847,11 @@ class MT5Broker(BaseBroker):
             raise RuntimeError(f"Символ {ticker} не найден в MT5")
 
         is_long = direction.upper() == "LONG"
-        order_type = mt5.ORDER_TYPE_BUY if is_long else mt5.ORDER_TYPE_SELL
+        order_type = self._mt5.ORDER_TYPE_BUY if is_long else self._mt5.ORDER_TYPE_SELL
 
         with config.MT5_IPC_LOCK:
-            sym_info = mt5.symbol_info(sym)
-            tick = mt5.symbol_info_tick(sym)
+            sym_info = self._mt5.symbol_info(sym)
+            tick = self._mt5.symbol_info_tick(sym)
             if sym_info is None or tick is None or tick.bid <= 0 or tick.ask <= 0:
                 raise RuntimeError(f"Нет котировки MT5 для {sym}")
 
@@ -865,7 +873,7 @@ class MT5Broker(BaseBroker):
             self._validate_stops_and_margin(sym, sym_info, order_type, is_long, exec_price, sl_price, tp_price, vol)
 
             request = {
-                "action": mt5.TRADE_ACTION_DEAL,
+                "action": self._mt5.TRADE_ACTION_DEAL,
                 "symbol": sym,
                 "volume": vol,
                 "type": order_type,
@@ -875,20 +883,20 @@ class MT5Broker(BaseBroker):
                 "deviation": self.deviation,
                 "magic": self.magic_number,
                 "comment": "KronosAI",
-                "type_time": mt5.ORDER_TIME_GTC,
+                "type_time": self._mt5.ORDER_TIME_GTC,
             }
 
             def _refresh_px() -> Optional[float]:
-                t = mt5.symbol_info_tick(sym)
+                t = self._mt5.symbol_info_tick(sym)
                 if t is None or t.bid <= 0 or t.ask <= 0:
                     return None
                 return _round_to_tick(float(t.ask if is_long else t.bid), sym_info)
 
             result = self._send_with_retries(request, sym_info, is_pending=False, refresh_price_fn=_refresh_px)
-            done_codes = (mt5.TRADE_RETCODE_DONE, getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010))
+            done_codes = (self._mt5.TRADE_RETCODE_DONE, getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010))
             if result is None or result.retcode not in done_codes:
                 code = getattr(result, "retcode", None)
-                comment = getattr(result, "comment", mt5.last_error())
+                comment = getattr(result, "comment", self._mt5.last_error())
                 raise RuntimeError(f"MT5 market order отклонен для {sym}: retcode={code}, comment={comment}")
 
             fill_price = float(result.price) if getattr(result, "price", 0.0) > 0 else exec_price
@@ -977,11 +985,11 @@ class MT5Broker(BaseBroker):
             raise RuntimeError(f"Символ {ticker} не найден в MT5")
 
         is_long = direction.upper() == "LONG"
-        order_type = mt5.ORDER_TYPE_BUY_LIMIT if is_long else mt5.ORDER_TYPE_SELL_LIMIT
+        order_type = self._mt5.ORDER_TYPE_BUY_LIMIT if is_long else self._mt5.ORDER_TYPE_SELL_LIMIT
 
         with config.MT5_IPC_LOCK:
-            sym_info = mt5.symbol_info(sym)
-            tick = mt5.symbol_info_tick(sym)
+            sym_info = self._mt5.symbol_info(sym)
+            tick = self._mt5.symbol_info_tick(sym)
             if sym_info is None or tick is None or tick.bid <= 0 or tick.ask <= 0:
                 raise RuntimeError(f"Нет symbol_info/tick MT5 для {sym}")
 
@@ -1005,7 +1013,7 @@ class MT5Broker(BaseBroker):
             server_exp_epoch = int(exp_utc.timestamp()) + self._get_server_offset_sec()
 
             request: Dict[str, Any] = {
-                "action": mt5.TRADE_ACTION_PENDING,
+                "action": self._mt5.TRADE_ACTION_PENDING,
                 "symbol": sym,
                 "volume": vol,
                 "type": order_type,
@@ -1014,15 +1022,15 @@ class MT5Broker(BaseBroker):
                 "tp": tp_price,
                 "magic": self.magic_number,
                 "comment": "KronosAI_Limit",
-                "type_time": mt5.ORDER_TIME_SPECIFIED if supports_specified else mt5.ORDER_TIME_GTC,
+                "type_time": self._mt5.ORDER_TIME_SPECIFIED if supports_specified else self._mt5.ORDER_TIME_GTC,
             }
             if supports_specified:
                 request["expiration"] = server_exp_epoch
 
             result = self._send_with_retries(request, sym_info, is_pending=True)
-            if result is None or result.retcode != mt5.TRADE_RETCODE_DONE:
+            if result is None or result.retcode != self._mt5.TRADE_RETCODE_DONE:
                 code = getattr(result, "retcode", None)
-                comment = getattr(result, "comment", mt5.last_error())
+                comment = getattr(result, "comment", self._mt5.last_error())
                 raise RuntimeError(f"MT5 limit order отклонен для {sym}: retcode={code}, comment={comment}")
 
             mt5_order_ticket = int(result.order)
@@ -1068,17 +1076,17 @@ class MT5Broker(BaseBroker):
         mt5_ticket = int(meta.get("mt5_order_ticket") or 0)
         if mt5_ticket > 0:
             with config.MT5_IPC_LOCK:
-                existing = mt5.orders_get(ticket=mt5_ticket)
+                existing = self._mt5.orders_get(ticket=mt5_ticket)
                 if existing is None:
                     logger.error(f"[MT5Broker] Сбой IPC при проверке ордера #{mt5_ticket} — отмена в БД заблокирована.")
                     return False
                 if len(existing) > 0:
-                    req = {"action": mt5.TRADE_ACTION_REMOVE, "order": mt5_ticket}
-                    res = mt5.order_send(req)
-                    if res is None or res.retcode not in (mt5.TRADE_RETCODE_DONE, mt5.TRADE_RETCODE_INVALID_ORDER):
+                    req = {"action": self._mt5.TRADE_ACTION_REMOVE, "order": mt5_ticket}
+                    res = self._mt5.order_send(req)
+                    if res is None or res.retcode not in (self._mt5.TRADE_RETCODE_DONE, self._mt5.TRADE_RETCODE_INVALID_ORDER):
                         logger.error(
                             f"[MT5Broker] ОТКАЗ отмены ордера MT5 #{mt5_ticket}: "
-                            f"retcode={getattr(res, 'retcode', None)}, comment={getattr(res, 'comment', mt5.last_error())} "
+                            f"retcode={getattr(res, 'retcode', None)}, comment={getattr(res, 'comment', self._mt5.last_error())} "
                             "(статус в БД сохранён PENDING!)"
                         )
                         return False
@@ -1098,24 +1106,24 @@ class MT5Broker(BaseBroker):
             return False
 
         with config.MT5_IPC_LOCK:
-            sym_info = mt5.symbol_info(sym)
+            sym_info = self._mt5.symbol_info(sym)
             if sym_info is None:
                 return False
             sl_val = _round_to_tick(float(new_sl), sym_info)
             tp_val = _round_to_tick(float(pos["take_profit"]), sym_info)
 
             req = {
-                "action": mt5.TRADE_ACTION_SLTP,
+                "action": self._mt5.TRADE_ACTION_SLTP,
                 "position": mt5_ticket,
                 "symbol": sym,
                 "sl": sl_val,
                 "tp": tp_val,
             }
-            res = mt5.order_send(req)
-            if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
+            res = self._mt5.order_send(req)
+            if res is None or res.retcode != self._mt5.TRADE_RETCODE_DONE:
                 logger.warning(
                     f"[MT5Broker] Не удалось изменить SL позиции MT5 #{mt5_ticket}: "
-                    f"retcode={getattr(res, 'retcode', None)}, comment={getattr(res, 'comment', mt5.last_error())}"
+                    f"retcode={getattr(res, 'retcode', None)}, comment={getattr(res, 'comment', self._mt5.last_error())}"
                 )
                 return False
         return self.db.update_position_sl(position_id, new_sl=sl_val, breakeven_moved=breakeven_moved)
@@ -1143,25 +1151,25 @@ class MT5Broker(BaseBroker):
 
         if mt5_ticket > 0 and sym:
             with config.MT5_IPC_LOCK:
-                live_positions = mt5.positions_get(ticket=mt5_ticket)
+                live_positions = self._mt5.positions_get(ticket=mt5_ticket)
                 if live_positions is None:
                     raise RuntimeError(
-                        f"Сбой IPC MT5 при проверке позиции #{mt5_ticket}: {mt5.last_error()} "
+                        f"Сбой IPC MT5 при проверке позиции #{mt5_ticket}: {self._mt5.last_error()} "
                         "(позиция НЕ закрыта в БД!)"
                     )
 
                 if len(live_positions) > 0:
                     lp = live_positions[0]
-                    sym_info = mt5.symbol_info(sym)
-                    tick = mt5.symbol_info_tick(sym)
+                    sym_info = self._mt5.symbol_info(sym)
+                    tick = self._mt5.symbol_info_tick(sym)
                     if sym_info is None or tick is None or tick.bid <= 0 or tick.ask <= 0:
                         raise RuntimeError(f"Нет живой котировки MT5 для закрытия {sym} #{mt5_ticket}")
 
                     is_long = pos["direction"].upper() == "LONG"
-                    close_type = mt5.ORDER_TYPE_SELL if is_long else mt5.ORDER_TYPE_BUY
+                    close_type = self._mt5.ORDER_TYPE_SELL if is_long else self._mt5.ORDER_TYPE_BUY
                     close_px = _round_to_tick(float(tick.bid if is_long else tick.ask), sym_info)
                     req = {
-                        "action": mt5.TRADE_ACTION_DEAL,
+                        "action": self._mt5.TRADE_ACTION_DEAL,
                         "position": mt5_ticket,
                         "symbol": sym,
                         "volume": float(lp.volume),
@@ -1170,20 +1178,20 @@ class MT5Broker(BaseBroker):
                         "deviation": self.deviation,
                         "magic": self.magic_number,
                         "comment": f"Kronos_{exit_reason}"[:31],
-                        "type_time": mt5.ORDER_TIME_GTC,
+                        "type_time": self._mt5.ORDER_TIME_GTC,
                     }
 
                     def _refresh_close_px() -> Optional[float]:
-                        t = mt5.symbol_info_tick(sym)
+                        t = self._mt5.symbol_info_tick(sym)
                         if t is None or t.bid <= 0 or t.ask <= 0:
                             return None
                         return _round_to_tick(float(t.bid if is_long else t.ask), sym_info)
 
                     res = self._send_with_retries(req, sym_info, is_pending=False, refresh_price_fn=_refresh_close_px)
-                    done_codes = (mt5.TRADE_RETCODE_DONE, getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010))
+                    done_codes = (self._mt5.TRADE_RETCODE_DONE, getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010))
                     if res is None or res.retcode not in done_codes:
                         code = getattr(res, "retcode", None)
-                        comment = getattr(res, "comment", mt5.last_error())
+                        comment = getattr(res, "comment", self._mt5.last_error())
                         raise RuntimeError(
                             f"MT5 ОТКЛОНИЛ закрытие позиции #{mt5_ticket} ({sym}): retcode={code}, comment={comment} "
                             "(позиция остаётся OPEN в БД!)"
@@ -1192,7 +1200,7 @@ class MT5Broker(BaseBroker):
                         actual_exit = float(res.price)
 
                 # Читаем фактический PnL + комиссию + своп из истории сделок MT5
-                deals = mt5.history_deals_get(position=mt5_ticket) or ()
+                deals = self._mt5.history_deals_get(position=mt5_ticket) or ()
                 if deals:
                     out_deals = [d for d in deals if int(getattr(d, "entry", -1)) in (1, 2)]
                     if out_deals and len(live_positions) == 0:
