@@ -31,7 +31,7 @@ RUN useradd -m -u 1000 appuser && \
 
 USER appuser
 
-HEALTHCHECK --interval=60s --timeout=10s --start-period=30s --retries=3 \
-    CMD python -c "import os, sys; sys.exit(0 if os.path.isdir('/app/reports') else 1)"
+HEALTHCHECK --interval=60s --timeout=10s --start-period=60s --retries=3 \
+    CMD python -c "import sys; from scheduler import check_trader_heartbeat; sys.exit(0 if check_trader_heartbeat() else 1)"
 
 CMD ["python", "scheduler.py", "--daemon", "--broker", "mt5"]

@@ -3,18 +3,24 @@
 - На Windows (локально или Windows VPS): использует нативный пакет `MetaTrader5`.
 - На Linux VPS / Docker (при заданном `bridge_host` или env `MT5_BRIDGE_HOST`):
   прозрачно подключается по RPyC к одному или нескольким контейнерам `mt5-wine`
-  (например, `mt5-wine-1pct:18812` и `mt5-wine-2pct:18812`) с изоляцией по `(host, port)`.
+  (например, `mt5-wine-1pct:18812` и `mt5-wine-2pct:18812`) с изоляцией замков и клиентов по `(host, port)`.
 """
 
+import inspect
 import logging
 import os
+import threading
 from typing import Any, Dict, Optional, Tuple
 
 import config
 
 logger = logging.getLogger("MT5Bridge")
 
+_clients_registry_lock = threading.Lock()
 _bridge_clients: Dict[Tuple[str, int], Any] = {}
+
+_locks_registry_lock = threading.Lock()
+_endpoint_locks: Dict[Tuple[str, int], threading.RLock] = {}
 
 
 def _resolve_endpoint(
@@ -31,12 +37,60 @@ def is_mt5_bridge_mode(bridge_host: Optional[str] = None) -> bool:
     return bool(host)
 
 
+def get_bridge_timeout_sec(timeout_sec: Optional[float] = None) -> float:
+    """Возвращает сетевой таймаут RPyC-моста MT5 (env MT5_BRIDGE_TIMEOUT_SEC, дефолт 20с)."""
+    if timeout_sec is not None:
+        return max(1.0, float(timeout_sec))
+    raw = os.getenv("MT5_BRIDGE_TIMEOUT_SEC", "").strip()
+    if raw:
+        try:
+            return max(1.0, float(raw))
+        except ValueError:
+            logger.warning("[MT5Bridge] Некорректный MT5_BRIDGE_TIMEOUT_SEC=%r, используем дефолт.", raw)
+    return max(1.0, float(getattr(config, "MT5_BRIDGE_TIMEOUT_SEC", 20.0)))
+
+
+def get_mt5_lock(
+    bridge_host: Optional[str] = None,
+    bridge_port: Optional[int] = None,
+) -> threading.RLock:
+    """
+    Возвращает реентерабельный замок IPC для MT5:
+    - Для удалённого RPyC-моста (`bridge_host` задан): отдельный `threading.RLock` на каждый `(host, port)`.
+    - Для нативного Windows MT5 (без `bridge_host`): единый общий `config.MT5_IPC_LOCK`.
+    """
+    host, port = _resolve_endpoint(bridge_host, bridge_port)
+    if not host:
+        return config.MT5_IPC_LOCK
+    key = (host, port)
+    with _locks_registry_lock:
+        lock = _endpoint_locks.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _endpoint_locks[key] = lock
+        return lock
+
+
+def _apply_rpyc_timeout(client: Any, timeout_sec: float) -> None:
+    """Проставляет sync_request_timeout на внутреннем RPyC-соединении клиента mt5linux."""
+    for attr in ("conn", "_conn", "_MetaTrader5__conn", "_connection", "connection"):
+        conn = getattr(client, attr, None)
+        if conn is None:
+            continue
+        cfg = getattr(conn, "_config", None)
+        if isinstance(cfg, dict):
+            cfg["sync_request_timeout"] = float(timeout_sec)
+    client_cfg = getattr(client, "_config", None)
+    if isinstance(client_cfg, dict):
+        client_cfg["sync_request_timeout"] = float(timeout_sec)
+
+
 def reset_mt5_bridge(
     bridge_host: Optional[str] = None,
     bridge_port: Optional[int] = None,
 ) -> None:
     """Сбрасывает кэшированное RPyC-подключение для указанного (host, port) или всех мостов."""
-    with config.MT5_IPC_LOCK:
+    with _clients_registry_lock:
         if bridge_host is None and bridge_port is None:
             _bridge_clients.clear()
             return
@@ -56,8 +110,10 @@ def get_mt5_module(
     host, port = _resolve_endpoint(bridge_host, bridge_port)
     if host:
         key = (host, port)
-        with config.MT5_IPC_LOCK:
-            client = _bridge_clients.get(key)
+        ep_lock = get_mt5_lock(host, port)
+        with ep_lock:
+            with _clients_registry_lock:
+                client = _bridge_clients.get(key)
             if client is None:
                 try:
                     from mt5linux import MetaTrader5 as RemoteMT5
@@ -66,9 +122,26 @@ def get_mt5_module(
                         "Задан MT5_BRIDGE_HOST, но пакет 'mt5linux' не установлен. "
                         "Установите: pip install mt5linux rpyc"
                     ) from exc
-                logger.info("[MT5Bridge] Подключение к удалённому MT5 Wine-мосту %s:%d...", host, port)
-                client = RemoteMT5(host=host, port=port)
-                _bridge_clients[key] = client
+                timeout_sec = get_bridge_timeout_sec()
+                logger.info(
+                    "[MT5Bridge] Подключение к удалённому MT5 Wine-мосту %s:%d (timeout=%.1fs)...",
+                    host,
+                    port,
+                    timeout_sec,
+                )
+                kwargs: Dict[str, Any] = {"host": host, "port": port}
+                try:
+                    sig_params = inspect.signature(RemoteMT5.__init__).parameters
+                    if "timeout" in sig_params:
+                        kwargs["timeout"] = timeout_sec
+                    elif "sync_request_timeout" in sig_params:
+                        kwargs["sync_request_timeout"] = timeout_sec
+                except (TypeError, ValueError):
+                    pass
+                client = RemoteMT5(**kwargs)
+                _apply_rpyc_timeout(client, timeout_sec)
+                with _clients_registry_lock:
+                    _bridge_clients[key] = client
             return client
 
     try:

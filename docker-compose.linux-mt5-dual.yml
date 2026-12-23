@@ -27,7 +27,7 @@ services:
     networks:
       - kronos-dual-net
     healthcheck:
-      test: ["CMD-SHELL", "nc -z 127.0.0.1 18812 || exit 1"]
+      test: ["CMD", "python3", "/opt/healthcheck.py"]
       interval: 20s
       timeout: 5s
       retries: 15
@@ -50,7 +50,7 @@ services:
     networks:
       - kronos-dual-net
     healthcheck:
-      test: ["CMD-SHELL", "nc -z 127.0.0.1 18812 || exit 1"]
+      test: ["CMD", "python3", "/opt/healthcheck.py"]
       interval: 20s
       timeout: 5s
       retries: 15
@@ -64,9 +64,9 @@ services:
     container_name: kronos-dual-demo-trader
     depends_on:
       mt5-wine-1pct:
-        condition: service_healthy
+        condition: service_started
       mt5-wine-2pct:
-        condition: service_healthy
+        condition: service_started
     mem_limit: 512m
     volumes:
       - ./reports:/app/reports

@@ -19,6 +19,8 @@ RUN dpkg --add-architecture i386 && \
         xauth \
         procps \
         netcat-openbsd \
+        python3 \
+        python3-rpyc \
         cabextract \
         winbind \
         wine \
@@ -32,11 +34,15 @@ RUN mkdir -p /opt/installers /mt5 && \
     curl -fsSL "https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe" -o /opt/installers/mt5setup.exe
 
 COPY docker/mt5-wine/mt5_rpyc_server.py /opt/mt5_rpyc_server.py
+COPY docker/mt5-wine/healthcheck.py /opt/healthcheck.py
 COPY docker/mt5-wine/entrypoint.sh /usr/local/bin/mt5-entrypoint.sh
 RUN chmod +x /usr/local/bin/mt5-entrypoint.sh
 
 EXPOSE 18812
 
 VOLUME ["/mt5"]
+
+HEALTHCHECK --interval=20s --timeout=5s --start-period=120s --retries=15 \
+    CMD ["python3", "/opt/healthcheck.py"]
 
 ENTRYPOINT ["/usr/local/bin/mt5-entrypoint.sh"]

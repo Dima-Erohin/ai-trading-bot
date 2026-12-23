@@ -1,3 +1,4 @@
+import concurrent.futures
 import html
 import json
 import logging
@@ -177,6 +178,7 @@ class TelegramController:
         self.poll_timeout = int(poll_timeout)
         self.poll_interval = float(poll_interval)
         self.retry_backoff_sec = float(retry_backoff_sec)
+        self.close_all_timeout_sec = float(os.getenv("TELEGRAM_CLOSE_ALL_TIMEOUT_SEC", "20.0") or "20.0")
 
         # Раздельные HTTP-сессии для потокобезопасности (outbound alerts vs background polling)
         self._send_session = requests.Session()
@@ -928,35 +930,18 @@ class TelegramController:
             return "▶️ <b>Торговля возобновлена.</b> Пауза и дневные счётчики риска сброшены."
         return "▶️ <b>Торговля возобновлена.</b> Пауза снята (дневные счётчики риска сохранены)."
 
-    def _cmd_close_all(self, arg: str = "") -> str:
-        if len(self.accounts) > 1 and self.on_close_all is None:
-            targets = self._select_target_accounts(arg)
-            if not targets:
-                return f"❓ Аккаунт <code>{_esc(arg)}</code> не найден."
-            lines = ["🛑 <b>Экстренное закрытие (Dual-Demo):</b>"]
-            old_tm, old_accs = self.trade_manager, self.accounts
-            try:
-                self.accounts = []
-                for acc in targets:
-                    label = str(acc.get("label") or acc.get("name"))
-                    self.trade_manager = acc.get("trade_manager")
-                    sub = self._cmd_close_all()
-                    lines.append(f"\n🏷 <b>[{_esc(label)}]</b>\n{sub}")
-            finally:
-                self.trade_manager, self.accounts = old_tm, old_accs
-            return "\n".join(lines)
-
+    def _execute_close_all_for_tm(self, tm: Any, use_callback: bool = False) -> str:
         result: Any = None
-        if self.on_close_all is not None:
+        if use_callback and self.on_close_all is not None:
             result = self.on_close_all()
-        elif self.trade_manager is not None and hasattr(self.trade_manager, "emergency_close_all"):
-            result = self.trade_manager.emergency_close_all()
+        elif tm is not None and hasattr(tm, "emergency_close_all"):
+            result = tm.emergency_close_all()
         else:
             return "⚠️ Не удалось выполнить /close_all: TradeManager не подключён."
 
         report = (
-            getattr(self.trade_manager, "last_emergency_close_report", None)
-            if self.trade_manager is not None
+            getattr(tm, "last_emergency_close_report", None)
+            if tm is not None
             else None
         )
         rem_open = 0
@@ -1034,6 +1019,52 @@ class TelegramController:
                 f"<i>Проверьте терминал MT5 вручную!</i>"
             )
         return "🛑 <b>Экстренное закрытие выполнено (торговля на паузе).</b>"
+
+    def _cmd_close_all(self, arg: str = "") -> str:
+        if len(self.accounts) > 1 and self.on_close_all is None:
+            targets = self._select_target_accounts(arg)
+            if not targets:
+                return f"❓ Аккаунт <code>{_esc(arg)}</code> не найден."
+            lines = ["🛑 <b>Экстренное закрытие (Dual-Demo):</b>"]
+            timeout_sec = max(0.05, float(getattr(self, "close_all_timeout_sec", 20.0)))
+            executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=max(1, len(targets)),
+                thread_name_prefix="TGCloseAll",
+            )
+            futures: List[Any] = []
+            try:
+                for acc in targets:
+                    label = str(acc.get("label") or acc.get("name"))
+                    tm = acc.get("trade_manager")
+                    fut = executor.submit(self._execute_close_all_for_tm, tm, False)
+                    futures.append((label, fut))
+
+                concurrent.futures.wait(
+                    [f for _, f in futures],
+                    timeout=timeout_sec,
+                    return_when=concurrent.futures.ALL_COMPLETED,
+                )
+
+                for label, fut in futures:
+                    if fut.done():
+                        try:
+                            sub = fut.result()
+                        except Exception as exc:
+                            sub = (
+                                f"❌ <b>Ошибка экстренного закрытия:</b> <code>{_esc(str(exc)[:300])}</code>\n"
+                                f"<i>Проверьте терминал MT5 вручную!</i>"
+                            )
+                    else:
+                        sub = (
+                            f"⚠️ <b>Таймаут экстренного закрытия (&gt;{timeout_sec:.1f}с)</b> — "
+                            f"операция по счёту зависла.\n<i>Проверьте терминал MT5 вручную!</i>"
+                        )
+                    lines.append(f"\n🏷 <b>[{_esc(label)}]</b>\n{sub}")
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)
+            return "\n".join(lines)
+
+        return self._execute_close_all_for_tm(self.trade_manager, use_callback=True)
 
     def _cmd_help(self) -> str:
         lines = ["🧭 <b>Команды управления Kronos Bot:</b>"]

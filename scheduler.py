@@ -1,4 +1,5 @@
 import argparse
+import concurrent.futures
 from dataclasses import dataclass
 import gzip
 import html
@@ -118,6 +119,82 @@ def _normalize_utc(now_utc: Optional[datetime] = None) -> datetime:
     if now_utc.tzinfo is None:
         return now_utc.replace(tzinfo=timezone.utc)
     return now_utc.astimezone(timezone.utc)
+
+
+def get_heartbeat_path(path: Optional[str] = None) -> str:
+    """Возвращает путь к файлу heartbeat (TRADER_HEARTBEAT_PATH или <REPORTS_DIR>/.heartbeat)."""
+    if path is not None and str(path).strip():
+        return str(path).strip()
+    env_path = os.getenv("TRADER_HEARTBEAT_PATH", "").strip()
+    if env_path:
+        return env_path
+    return str(config.REPORTS_DIR / ".heartbeat")
+
+
+def _parse_iso_utc(raw: Any) -> Optional[datetime]:
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return _normalize_utc(dt)
+
+
+def check_trader_heartbeat(
+    path: Optional[str] = None,
+    max_age_sec: float = 180.0,
+    now_utc: Optional[datetime] = None,
+) -> bool:
+    """
+    Проверяет свежесть и состояние heartbeat-файла автономного трейдера.
+    Возвращает False, если:
+    - файл отсутствует или повреждён;
+    - updated_at_utc старше max_age_sec (по умолчанию 180с);
+    - все настроенные профили мертвы (mt5_connected=False, status='error' или их last_tick_utc протух).
+    Возвращает True (включая degraded-живой Dual-Demo), если хотя бы один профиль подключён и тикает.
+    """
+    hb_path = get_heartbeat_path(path)
+    try:
+        with open(hb_path, "r", encoding="utf-8") as fh:
+            payload = json.load(fh)
+    except (OSError, ValueError, TypeError):
+        return False
+
+    if not isinstance(payload, dict):
+        return False
+
+    now = _normalize_utc(now_utc)
+    updated_at = _parse_iso_utc(payload.get("updated_at_utc"))
+    if updated_at is None:
+        return False
+    if (now - updated_at).total_seconds() > float(max_age_sec):
+        return False
+
+    accounts = payload.get("accounts")
+    if not isinstance(accounts, dict) or not accounts:
+        return False
+
+    for entry in accounts.values():
+        if not isinstance(entry, dict):
+            continue
+        if not bool(entry.get("mt5_connected", False)):
+            continue
+        status = str(entry.get("status", "")).strip().lower()
+        if status == "error":
+            continue
+        last_tick = _parse_iso_utc(entry.get("last_tick_utc"))
+        if last_tick is None:
+            continue
+        if (now - last_tick).total_seconds() <= float(max_age_sec):
+            return True
+
+    return False
 
 
 def _validate_scan_hours(scan_hours: Sequence[int]) -> List[int]:
@@ -350,6 +427,20 @@ class AutonomousRunner:
         self._last_scan_ok_utc: Optional[datetime] = None
         self._last_error: Optional[str] = None
         self._data_provider: Any = None
+        self._active_data_runtime_name: Optional[str] = None
+        self.heartbeat_path: Optional[str] = None
+        self.profile_reinit_cooldown_sec: float = float(
+            os.getenv("PROFILE_REINIT_COOLDOWN_SEC", "30.0") or "30.0"
+        )
+        self._tick_state_lock = threading.Lock()
+        self._tick_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        default_wait = min(
+            max(1.0, float(self.tick_interval_sec) * 0.8),
+            float(getattr(config, "MT5_BRIDGE_TIMEOUT_SEC", 20.0)) + 5.0,
+        )
+        self.tick_wait_timeout_sec: float = float(
+            os.getenv("TICK_WAIT_TIMEOUT_SEC", "").strip() or default_wait
+        )
 
         # Lazily initialized components
         self._db: Any = None
@@ -360,9 +451,134 @@ class AutonomousRunner:
         self._telegram: Optional[TelegramController] = None
         self._local_bot: Any = None
 
+    def _build_profile_components(
+        self,
+        prof: AccountProfile,
+        is_multi: bool,
+        existing_db: Any = None,
+        existing_rm: Any = None,
+    ) -> Tuple[Any, Any, Any, Any]:
+        from storage import TradeDatabase
+        from risk_manager import RiskManager
+        from trade_manager import TradeManager
+
+        acc_db = existing_db
+        if acc_db is None:
+            acc_db = _instantiate_with_supported_kwargs(
+                TradeDatabase,
+                db_path=prof.db_path or self.db_path,
+                path=prof.db_path or self.db_path,
+                initial_balance=float(getattr(config, "INITIAL_BALANCE", 10000.0)),
+            )
+
+        acc_rm = existing_rm
+        if acc_rm is None:
+            acc_rm = _instantiate_with_supported_kwargs(
+                RiskManager,
+                risk_per_trade_pct=prof.risk_per_trade_pct,
+                max_total_open_risk_pct=prof.max_total_open_risk_pct,
+                daily_max_loss_pct=prof.daily_max_loss_pct,
+            )
+
+        if self.broker_type == "mt5":
+            from mt5_broker import MT5Broker
+
+            acc_broker = MT5Broker(
+                db=acc_db,
+                terminal_path=self.mt5_path,
+                login=prof.login,
+                password=prof.password,
+                server=prof.server,
+                magic_number=prof.magic_number,
+                allow_live=self.allow_live,
+                bridge_host=prof.bridge_host,
+                bridge_port=prof.bridge_port,
+                dual_demo=(self.dual_demo or is_multi),
+            )
+        else:
+            from broker import PaperBroker
+
+            acc_broker = _instantiate_with_supported_kwargs(PaperBroker, db=acc_db)
+
+        acc_tm = _instantiate_with_supported_kwargs(
+            TradeManager,
+            db=acc_db,
+            broker=acc_broker,
+            risk_manager=acc_rm,
+            news_filter=self._news_filter,
+        )
+        return acc_db, acc_broker, acc_rm, acc_tm
+
+    def _refresh_primary_refs(self) -> None:
+        """Обновляет первичные single-account ссылки на первый доступный профиль."""
+        if not self._account_runtimes:
+            return
+        primary = next(
+            (
+                acc
+                for acc in self._account_runtimes
+                if acc.get("status", "available") == "available" and acc.get("trade_manager") is not None
+            ),
+            self._account_runtimes[0],
+        )
+        self._db = primary.get("db")
+        self._broker = primary.get("broker")
+        self._risk_manager = primary.get("risk_manager")
+        self._trade_manager = primary.get("trade_manager")
+        if self._telegram is not None:
+            if self._telegram.db is None and self._db is not None:
+                self._telegram.db = self._db
+            if self._telegram.trade_manager is None and self._trade_manager is not None:
+                self._telegram.trade_manager = self._trade_manager
+
+    def _retry_degraded_profiles(self) -> None:
+        """Периодически пытается переинициализировать недоступные (degraded) профили."""
+        if not self._account_runtimes:
+            return
+        is_multi = len(self._account_runtimes) > 1
+        now_m = time.monotonic()
+        for acc in self._account_runtimes:
+            if acc.get("status", "available") != "degraded" and acc.get("trade_manager") is not None:
+                continue
+            prof = acc.get("profile")
+            if prof is None:
+                continue
+            last_try = float(acc.get("last_init_attempt_monotonic", 0.0) or 0.0)
+            if (now_m - last_try) < self.profile_reinit_cooldown_sec:
+                continue
+            acc["last_init_attempt_monotonic"] = now_m
+            lbl = acc.get("label") or acc.get("name") or "account"
+            try:
+                if self.broker_type == "mt5" and prof.bridge_host:
+                    from mt5_bridge import reset_mt5_bridge
+
+                    reset_mt5_bridge(bridge_host=prof.bridge_host, bridge_port=prof.bridge_port)
+                acc_db, acc_broker, acc_rm, acc_tm = self._build_profile_components(
+                    prof=prof,
+                    is_multi=is_multi,
+                    existing_db=acc.get("db"),
+                    existing_rm=acc.get("risk_manager"),
+                )
+                acc["db"] = acc_db
+                acc["broker"] = acc_broker
+                acc["risk_manager"] = acc_rm
+                acc["trade_manager"] = acc_tm
+                acc["status"] = "available"
+                acc["available"] = True
+                acc["last_error"] = None
+                acc["data_provider"] = None
+                logger.info("[ProfileRecovery] Профиль [%s] успешно восстановлен и подключён.", lbl)
+                self._refresh_primary_refs()
+            except Exception as exc:
+                acc["status"] = "degraded"
+                acc["available"] = False
+                acc["last_error"] = str(exc)
+                logger.warning("[ProfileRecovery] Повторная инициализация [%s] не удалась: %s", lbl, exc)
+
     def _ensure_components(self) -> None:
         """Lazily wire TradeDatabase, Broker, RiskManager, NewsFilter, TradeManager, TelegramController."""
         if self._account_runtimes and self._telegram is not None:
+            self._retry_degraded_profiles()
             return
 
         if self._news_filter is None:
@@ -371,10 +587,6 @@ class AutonomousRunner:
             self._news_filter = _instantiate_with_supported_kwargs(NewsFilter)
 
         if not self._account_runtimes:
-            from storage import TradeDatabase
-            from risk_manager import RiskManager
-            from trade_manager import TradeManager
-
             profiles = self.account_profiles or [
                 AccountProfile(
                     name="primary",
@@ -388,47 +600,48 @@ class AutonomousRunner:
                     magic_number=int(getattr(config, "MT5_MAGIC_NUMBER", 20261209)),
                 )
             ]
+            is_multi = len(profiles) > 1
 
             for prof in profiles:
-                acc_db = _instantiate_with_supported_kwargs(
-                    TradeDatabase,
-                    db_path=prof.db_path or self.db_path,
-                    path=prof.db_path or self.db_path,
-                    initial_balance=float(getattr(config, "INITIAL_BALANCE", 10000.0)),
-                )
-                if self.broker_type == "mt5":
-                    from mt5_broker import MT5Broker
+                acc_db = None
+                acc_rm = None
+                acc_broker = None
+                acc_tm = None
+                init_error: Optional[str] = None
+                try:
+                    from storage import TradeDatabase
+                    from risk_manager import RiskManager
 
-                    acc_broker = MT5Broker(
-                        db=acc_db,
-                        terminal_path=self.mt5_path,
-                        login=prof.login,
-                        password=prof.password,
-                        server=prof.server,
-                        magic_number=prof.magic_number,
-                        allow_live=self.allow_live,
-                        bridge_host=prof.bridge_host,
-                        bridge_port=prof.bridge_port,
-                        dual_demo=(self.dual_demo or len(profiles) > 1),
+                    acc_db = _instantiate_with_supported_kwargs(
+                        TradeDatabase,
+                        db_path=prof.db_path or self.db_path,
+                        path=prof.db_path or self.db_path,
+                        initial_balance=float(getattr(config, "INITIAL_BALANCE", 10000.0)),
                     )
-                else:
-                    from broker import PaperBroker
+                    acc_rm = _instantiate_with_supported_kwargs(
+                        RiskManager,
+                        risk_per_trade_pct=prof.risk_per_trade_pct,
+                        max_total_open_risk_pct=prof.max_total_open_risk_pct,
+                        daily_max_loss_pct=prof.daily_max_loss_pct,
+                    )
+                    acc_db, acc_broker, acc_rm, acc_tm = self._build_profile_components(
+                        prof=prof,
+                        is_multi=is_multi,
+                        existing_db=acc_db,
+                        existing_rm=acc_rm,
+                    )
+                except Exception as exc:
+                    if not is_multi:
+                        raise
+                    init_error = str(exc)
+                    self._last_error = f"[Init {prof.label or prof.name}] {init_error}"
+                    logger.error(
+                        "[ProfileInit] Сбой инициализации профиля [%s]: %s. Продолжаем запуск остальных профилей.",
+                        prof.label or prof.name,
+                        exc,
+                        exc_info=True,
+                    )
 
-                    acc_broker = _instantiate_with_supported_kwargs(PaperBroker, db=acc_db)
-
-                acc_rm = _instantiate_with_supported_kwargs(
-                    RiskManager,
-                    risk_per_trade_pct=prof.risk_per_trade_pct,
-                    max_total_open_risk_pct=prof.max_total_open_risk_pct,
-                    daily_max_loss_pct=prof.daily_max_loss_pct,
-                )
-                acc_tm = _instantiate_with_supported_kwargs(
-                    TradeManager,
-                    db=acc_db,
-                    broker=acc_broker,
-                    risk_manager=acc_rm,
-                    news_filter=self._news_filter,
-                )
                 self._account_runtimes.append({
                     "name": prof.name,
                     "label": prof.label,
@@ -438,22 +651,28 @@ class AutonomousRunner:
                     "broker": acc_broker,
                     "risk_manager": acc_rm,
                     "trade_manager": acc_tm,
+                    "status": "available" if acc_tm is not None else "degraded",
+                    "available": acc_tm is not None,
+                    "last_error": init_error,
+                    "last_init_attempt_monotonic": time.monotonic(),
+                    "last_tick_utc": None,
+                    "data_provider": None,
                 })
 
-            # Первичные ссылки для обратной совместимости (single-account атрибуты)
-            first = self._account_runtimes[0]
-            self._db = first["db"]
-            self._broker = first["broker"]
-            self._risk_manager = first["risk_manager"]
-            self._trade_manager = first["trade_manager"]
+            # Первичные ссылки для обратной совместимости (первый доступный профиль)
+            self._refresh_primary_refs()
 
-            if hasattr(self._db, "get_state") and self.scheduler.last_scan_slot is None:
-                try:
-                    saved_slot = self._db.get_state("last_scan_slot")
-                    if saved_slot:
-                        self.scheduler.mark_scanned(str(saved_slot))
-                except Exception as exc:
-                    logger.debug("Could not restore last_scan_slot from DB: %s", exc)
+            if self.scheduler.last_scan_slot is None:
+                for acc in self._account_runtimes:
+                    db_obj = acc.get("db")
+                    if db_obj is not None and hasattr(db_obj, "get_state"):
+                        try:
+                            saved_slot = db_obj.get_state("last_scan_slot")
+                            if saved_slot:
+                                self.scheduler.mark_scanned(str(saved_slot))
+                                break
+                        except Exception as exc:
+                            logger.debug("Could not restore last_scan_slot from DB: %s", exc)
 
         if self._telegram is None:
             tg_accounts = self._account_runtimes if len(self._account_runtimes) > 1 else None
@@ -485,7 +704,86 @@ class AutonomousRunner:
             "last_error": self._last_error or "Нет ошибок",
         }
 
+    def _is_runtime_healthy_for_data(self, acc: Dict[str, Any]) -> bool:
+        if acc.get("status", "available") == "degraded" or not acc.get("available", True):
+            return False
+        if self.broker_type == "mt5":
+            broker = acc.get("broker")
+            if broker is None and acc.get("data_provider") is None:
+                return False
+            if broker is not None and getattr(broker, "_connected", True) is False:
+                return False
+        return True
+
+    def _get_data_provider_for_runtime(self, acc: Dict[str, Any]) -> Any:
+        existing = acc.get("data_provider")
+        if existing is not None:
+            return existing
+        broker = acc.get("broker")
+        data_helper = getattr(broker, "_data_helper", None) if broker is not None else None
+        if data_helper is not None and callable(getattr(data_helper, "fetch_ohlcv", None)):
+            return data_helper
+        from data_provider import DataProvider
+
+        data_src = "mt5" if self.broker_type == "mt5" else getattr(config, "DATA_SOURCE", "yfinance")
+        prof = acc.get("profile")
+        b_host = getattr(broker, "bridge_host", None) if broker is not None else None
+        b_port = getattr(broker, "bridge_port", None) if broker is not None else None
+        if b_host is None and prof is not None:
+            b_host = prof.bridge_host
+            b_port = prof.bridge_port
+        dp = DataProvider(
+            source=data_src,
+            mt5_broker=broker,
+            mt5_bridge_host=b_host,
+            mt5_bridge_port=b_port,
+        )
+        acc["data_provider"] = dp
+        return dp
+
+    def _get_ordered_data_candidates(self) -> List[Tuple[str, str, Any]]:
+        """Возвращает упорядоченный список кандидатов (name, label, DataProvider) для контролируемого failover."""
+        if self.broker_type == "mt5" and self._account_runtimes:
+            healthy = [acc for acc in self._account_runtimes if self._is_runtime_healthy_for_data(acc)]
+            ordered = list(healthy)
+            # Если уже переключились на рабочий резервный профиль — ставим его первым, пока он здоров
+            if self._active_data_runtime_name:
+                for idx, acc in enumerate(ordered):
+                    if acc.get("name") == self._active_data_runtime_name:
+                        if idx > 0:
+                            ordered.insert(0, ordered.pop(idx))
+                        break
+            if not ordered:
+                ordered = [
+                    acc
+                    for acc in self._account_runtimes
+                    if acc.get("data_provider") is not None or acc.get("broker") is not None or acc.get("profile") is not None
+                ]
+            candidates: List[Tuple[str, str, Any]] = []
+            for acc in ordered:
+                name = str(acc.get("name") or "account")
+                label = str(acc.get("label") or name)
+                candidates.append((name, label, self._get_data_provider_for_runtime(acc)))
+            if candidates:
+                return candidates
+
+        dp = self._ensure_data_provider()
+        return [("default", getattr(dp, "source", "default"), dp)]
+
     def _ensure_data_provider(self) -> Any:
+        if self.broker_type == "mt5" and self._account_runtimes:
+            healthy = [acc for acc in self._account_runtimes if self._is_runtime_healthy_for_data(acc)]
+            chosen = None
+            if self._active_data_runtime_name:
+                chosen = next((a for a in healthy if a.get("name") == self._active_data_runtime_name), None)
+            if chosen is None and healthy:
+                chosen = healthy[0]
+            if chosen is not None:
+                dp = self._get_data_provider_for_runtime(chosen)
+                self._data_provider = dp
+                self._active_data_runtime_name = str(chosen.get("name") or "")
+                return dp
+
         if self._data_provider is None:
             from data_provider import DataProvider
 
@@ -503,6 +801,63 @@ class AutonomousRunner:
                 mt5_bridge_port=b_port,
             )
         return self._data_provider
+
+    def _fetch_ohlcv_with_failover(
+        self,
+        symbols: Sequence[str],
+        timeframe: str,
+        lookback: int,
+        drop_incomplete_bar: bool,
+        enforce_freshness: bool,
+    ) -> Dict[str, pd.DataFrame]:
+        """Загружает OHLCV через первичный источник с автоматическим failover на следующий здоровый MT5Broker."""
+        candidates = self._get_ordered_data_candidates()
+        failed_sources: List[str] = []
+        last_exc: Optional[Exception] = None
+
+        for name, label, dp in candidates:
+            try:
+                data = dp.fetch_ohlcv(
+                    symbols=list(symbols),
+                    timeframe=timeframe,
+                    lookback=lookback,
+                    drop_incomplete_bar=drop_incomplete_bar,
+                    enforce_freshness=enforce_freshness,
+                )
+                if data:
+                    if failed_sources:
+                        logger.warning(
+                            "[DataFailover] Источник данных (%s) переключён с [%s] на [%s] (загружено %d инструментов).",
+                            timeframe,
+                            ", ".join(failed_sources),
+                            label,
+                            len(data),
+                        )
+                    self._data_provider = dp
+                    if name != "default":
+                        self._active_data_runtime_name = name
+                    return data
+                failed_sources.append(f"{label} (empty)")
+                logger.warning(
+                    "[DataFailover] Источник [%s] вернул пустые %s свечи — пробуем следующий активный брокер...",
+                    label,
+                    timeframe,
+                )
+            except Exception as exc:
+                last_exc = exc
+                failed_sources.append(f"{label} ({exc})")
+                logger.warning(
+                    "[DataFailover] Ошибка источника [%s] при загрузке %s свечей: %s — переключение на резервный брокер...",
+                    label,
+                    timeframe,
+                    exc,
+                )
+
+        err_tail = f": {last_exc}" if last_exc is not None else ""
+        raise RuntimeError(
+            f"[ModalClient] Не удалось загрузить свежие {timeframe} свечи ни с одного источника "
+            f"({'; '.join(failed_sources)}){err_tail}"
+        )
 
     def _fetch_signals_from_modal(self, force_scan: bool = False) -> Dict[str, Any]:
         """
@@ -523,30 +878,26 @@ class AutonomousRunner:
 
         logger.info(
             "[ModalClient] Подготовка свежих 1h + 15m свечей (%s) для %d инструментов...",
-            dp.source,
+            getattr(dp, "source", "mt5"),
             len(target_symbols),
         )
-        pairs_1h = dp.fetch_ohlcv(
+        pairs_1h = self._fetch_ohlcv_with_failover(
             symbols=target_symbols,
             timeframe=config.MACRO_TIMEFRAME,
             lookback=config.MACRO_LOOKBACK,
             drop_incomplete_bar=config.DROP_INCOMPLETE_BAR,
             enforce_freshness=(not force_scan),
         )
-        if not pairs_1h:
-            raise RuntimeError(f"[ModalClient] Не удалось загрузить свежие 1h свечи ({dp.source}) ни по одной паре.")
 
         # Для 15m загружаем только те символы, по которым есть свежие 1h бары
         symbols_15m = list(pairs_1h.keys())
-        pairs_15m = dp.fetch_ohlcv(
+        pairs_15m = self._fetch_ohlcv_with_failover(
             symbols=symbols_15m,
             timeframe=config.MICRO_TIMEFRAME,
             lookback=config.MICRO_LOOKBACK,
             drop_incomplete_bar=config.DROP_INCOMPLETE_BAR,
             enforce_freshness=(not force_scan),
         )
-        if not pairs_15m:
-            raise RuntimeError(f"[ModalClient] Не удалось загрузить свежие 15m свечи ({dp.source}).")
 
         payload_obj: Dict[str, Any] = {
             "force_scan": bool(force_scan),
@@ -694,6 +1045,127 @@ class AutonomousRunner:
         )
         return result if isinstance(result, dict) else {"signals": []}
 
+    def _get_account_tick_lock(self, acc: Dict[str, Any]) -> threading.Lock:
+        with self._tick_state_lock:
+            lock = acc.get("tick_lock")
+            if lock is None:
+                lock = threading.Lock()
+                acc["tick_lock"] = lock
+            return lock
+
+    def _get_tick_executor(self, worker_count: int) -> concurrent.futures.ThreadPoolExecutor:
+        with self._tick_state_lock:
+            if self._tick_executor is None:
+                self._tick_executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=max(2, int(worker_count)),
+                    thread_name_prefix="AccountTick",
+                )
+            return self._tick_executor
+
+    def _is_account_mt5_connected(self, acc: Dict[str, Any]) -> bool:
+        """Неблокирующая проверка состояния подключения брокера для heartbeat."""
+        broker = acc.get("broker")
+        if broker is None:
+            return False if self.broker_type == "mt5" else (acc.get("trade_manager") is not None)
+        is_conn_fn = getattr(broker, "is_connected", None)
+        if callable(is_conn_fn):
+            try:
+                return bool(is_conn_fn())
+            except Exception:
+                return False
+        if self.broker_type == "mt5":
+            return bool(getattr(broker, "_connected", False))
+        return bool(getattr(broker, "_connected", True))
+
+    def _write_heartbeat(self) -> None:
+        """Атомарно записывает JSON heartbeat (temp-файл + os.replace) со статусом каждого профиля."""
+        target = get_heartbeat_path(self.heartbeat_path)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        accounts_payload: Dict[str, Dict[str, Any]] = {}
+
+        for idx, acc in enumerate(self._account_runtimes):
+            name = str(acc.get("name") or f"account_{idx + 1}")
+            mt5_conn = self._is_account_mt5_connected(acc)
+            raw_tick_status = acc.get("tick_status")
+            if raw_tick_status in ("ok", "degraded", "error"):
+                hb_status = raw_tick_status
+                if hb_status == "ok" and not mt5_conn:
+                    hb_status = "degraded"
+            elif acc.get("status") == "degraded" or acc.get("trade_manager") is None:
+                hb_status = "degraded"
+            else:
+                hb_status = "ok" if mt5_conn else "degraded"
+
+            accounts_payload[name] = {
+                "label": str(acc.get("label") or name),
+                "last_tick_utc": acc.get("last_tick_utc"),
+                "status": hb_status,
+                "mt5_connected": bool(mt5_conn),
+                "last_error": acc.get("last_error"),
+            }
+
+        payload = {
+            "updated_at_utc": now_iso,
+            "pid": os.getpid(),
+            "broker_type": self.broker_type,
+            "accounts": accounts_payload,
+        }
+
+        parent = os.path.dirname(os.path.abspath(target))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{target}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+            os.replace(tmp_path, target)
+        except Exception as exc:
+            logger.warning("Could not write trader heartbeat to %s: %s", target, exc)
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+
+    def _execute_single_account_tick(
+        self,
+        acc: Dict[str, Any],
+        multi: bool,
+        tick_lock: Optional[threading.Lock] = None,
+    ) -> Tuple[bool, List[Dict[str, Any]]]:
+        lbl = acc.get("label") if multi else None
+        events_out: List[Dict[str, Any]] = []
+        try:
+            tm = acc.get("trade_manager")
+            if tm is None:
+                acc["tick_status"] = "degraded"
+                return (False, events_out)
+            raw_events = tm.tick()
+            acc["last_tick_utc"] = datetime.now(timezone.utc).isoformat()
+            acc["last_error"] = None
+            acc["tick_status"] = "ok" if self._is_account_mt5_connected(acc) else "degraded"
+            self._emit_events(raw_events, account_label=lbl)
+            if isinstance(raw_events, list):
+                events_out.extend(raw_events)
+            elif isinstance(raw_events, dict) and isinstance(raw_events.get("events"), list):
+                events_out.extend(raw_events["events"])
+            return (True, events_out)
+        except Exception as exc:
+            tag = f"Tick [{lbl}]" if lbl else "TradeManager Tick (MT5/Broker)"
+            self._last_error = f"[{tag}] {exc}"
+            acc["last_error"] = str(exc)
+            acc["tick_status"] = "error"
+            logger.error("Error during Contour 2 %s: %s", tag, exc, exc_info=True)
+            if self._telegram is not None:
+                self._telegram.send_error_alert(component=tag, error=exc, cooldown_sec=300.0)
+            if not multi:
+                raise
+            return (False, events_out)
+        finally:
+            if tick_lock is not None:
+                tick_lock.release()
+
     def run_tick(self) -> List[Dict[str, Any]]:
         """Run a single Contour 2 execution tick across all configured accounts."""
         self._ensure_components()
@@ -701,28 +1173,74 @@ class AutonomousRunner:
         multi = len(self._account_runtimes) > 1
         any_ok = False
 
-        for acc in self._account_runtimes:
-            lbl = acc["label"] if multi else None
-            try:
-                raw_events = acc["trade_manager"].tick()
-                any_ok = True
-                self._emit_events(raw_events, account_label=lbl)
-                if isinstance(raw_events, list):
-                    all_events.extend(raw_events)
-                elif isinstance(raw_events, dict) and isinstance(raw_events.get("events"), list):
-                    all_events.extend(raw_events["events"])
-            except Exception as exc:
-                tag = f"Tick [{lbl}]" if lbl else "TradeManager Tick (MT5/Broker)"
-                self._last_error = f"[{tag}] {exc}"
-                logger.error("Error during Contour 2 %s: %s", tag, exc, exc_info=True)
-                if self._telegram is not None:
-                    self._telegram.send_error_alert(component=tag, error=exc, cooldown_sec=300.0)
-                if not multi:
-                    raise
+        try:
+            if not multi:
+                for acc in self._account_runtimes:
+                    ok, evs = self._execute_single_account_tick(acc, multi=False, tick_lock=None)
+                    if ok:
+                        any_ok = True
+                    all_events.extend(evs)
+            else:
+                executor = self._get_tick_executor(len(self._account_runtimes))
+                submitted: List[Tuple[Dict[str, Any], concurrent.futures.Future]] = []
+                for acc in self._account_runtimes:
+                    lbl = acc.get("label") or acc.get("name") or "account"
+                    if acc.get("trade_manager") is None:
+                        acc["tick_status"] = "degraded"
+                        continue
+                    acc_lock = self._get_account_tick_lock(acc)
+                    if not acc_lock.acquire(blocking=False):
+                        acc["tick_status"] = "degraded"
+                        logger.warning(
+                            "Skipping overlapping tick for [%s]: previous tick is still running.",
+                            lbl,
+                        )
+                        continue
+                    try:
+                        fut = executor.submit(self._execute_single_account_tick, acc, True, acc_lock)
+                        submitted.append((acc, fut))
+                    except Exception:
+                        acc_lock.release()
+                        raise
 
-        if any_ok:
-            self._last_tick_ok_utc = datetime.now(timezone.utc)
-        return all_events
+                if submitted:
+                    timeout_sec = max(0.05, float(getattr(self, "tick_wait_timeout_sec", 20.0)))
+                    concurrent.futures.wait(
+                        [f for _, f in submitted],
+                        timeout=timeout_sec,
+                        return_when=concurrent.futures.ALL_COMPLETED,
+                    )
+                    for acc, fut in submitted:
+                        lbl = acc.get("label") or acc.get("name") or "account"
+                        if fut.done():
+                            try:
+                                ok, evs = fut.result()
+                                if ok:
+                                    any_ok = True
+                                all_events.extend(evs)
+                            except Exception as exc:
+                                tag = f"Tick [{lbl}]"
+                                self._last_error = f"[{tag}] {exc}"
+                                acc["last_error"] = str(exc)
+                                acc["tick_status"] = "error"
+                                logger.error("Unexpected error collecting %s: %s", tag, exc, exc_info=True)
+                        else:
+                            acc["tick_status"] = "degraded"
+                            acc["last_error"] = f"tick timeout (>{timeout_sec:.1f}s)"
+                            logger.warning(
+                                "Tick [%s] still running after %.2fs; continuing without blocking other accounts.",
+                                lbl,
+                                timeout_sec,
+                            )
+
+            if any_ok:
+                self._last_tick_ok_utc = datetime.now(timezone.utc)
+            return all_events
+        finally:
+            try:
+                self._write_heartbeat()
+            except Exception as exc:
+                logger.debug("Heartbeat update skipped due to error: %s", exc)
 
     def run_scan(self, force_scan: bool = False) -> Dict[str, Any]:
         """Run ONE single Contour 1 AI scan and dispatch identical signals to all accounts (1% / 2%)."""
@@ -740,8 +1258,17 @@ class AutonomousRunner:
         all_trade_events: List[Dict[str, Any]] = []
         for acc in self._account_runtimes:
             lbl = acc["label"] if multi else None
+            tm = acc.get("trade_manager")
+            if tm is None:
+                logger.warning(
+                    "Skipping AI signal dispatch for [%s]: profile is currently %s (%s).",
+                    lbl or acc.get("name"),
+                    acc.get("status", "degraded"),
+                    acc.get("last_error") or "unavailable",
+                )
+                continue
             try:
-                ev = acc["trade_manager"].process_ai_signals(signals)
+                ev = tm.process_ai_signals(signals)
                 self._emit_events(ev, account_label=lbl)
                 if isinstance(ev, list):
                     all_trade_events.extend(ev)
@@ -792,7 +1319,15 @@ class AutonomousRunner:
         self._stop_event.set()
 
     def close(self) -> None:
-        """Безопасно освобождает все ресурсы (Telegram, все MT5-брокеры, все SQLite БД, HTTP)."""
+        """Безопасно освобождает все ресурсы (Telegram, исполнители тиков, все MT5-брокеры, все SQLite БД, HTTP)."""
+        with self._tick_state_lock:
+            tick_exec = self._tick_executor
+            self._tick_executor = None
+        if tick_exec is not None:
+            try:
+                tick_exec.shutdown(wait=False, cancel_futures=True)
+            except Exception as exc:
+                logger.debug("Error shutting down tick executor: %s", exc)
         if self._telegram is not None:
             try:
                 self._telegram.stop_polling()

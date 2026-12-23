@@ -15,7 +15,7 @@ from storage import TradeDatabase
 
 logger = logging.getLogger("MT5Broker")
 
-from mt5_bridge import get_mt5_module, is_mt5_bridge_mode, reset_mt5_bridge
+from mt5_bridge import get_mt5_lock, get_mt5_module, is_mt5_bridge_mode, reset_mt5_bridge
 
 
 _TRANSIENT_RETCODES = frozenset({
@@ -162,6 +162,7 @@ class MT5Broker(BaseBroker):
         # Немедленная проверка двухключевой защиты Live и безусловного запрета Live в Dual-Demo
         validate_live_trading_guard(allow_live=self.allow_live, dual_demo=self.dual_demo)
 
+        self._ipc_lock = get_mt5_lock(bridge_host=self.bridge_host, bridge_port=self.bridge_port)
         self._mt5 = get_mt5_module(bridge_host=bridge_host, bridge_port=bridge_port)
 
         self.db = db
@@ -276,7 +277,7 @@ class MT5Broker(BaseBroker):
 
     def _ensure_connected(self) -> None:
         """Проверяет живое соединение с терминалом MT5 (или Wine-мостом), идентичность счёта и при обрыве переподключается."""
-        with config.MT5_IPC_LOCK:
+        with self._ipc_lock:
             try:
                 term = self._mt5.terminal_info() if self._mt5 is not None else None
                 acc = self._mt5.account_info() if term is not None else None
@@ -322,7 +323,7 @@ class MT5Broker(BaseBroker):
         validate_live_trading_guard(allow_live=self.allow_live, dual_demo=self.dual_demo)
         if self._mt5 is None:
             self._mt5 = get_mt5_module(bridge_host=self.bridge_host, bridge_port=self.bridge_port)
-        with config.MT5_IPC_LOCK:
+        with self._ipc_lock:
             init_kwargs: Dict[str, Any] = {}
             if self.terminal_path and not is_mt5_bridge_mode(bridge_host=self.bridge_host):
                 init_kwargs["path"] = self.terminal_path
@@ -432,7 +433,7 @@ class MT5Broker(BaseBroker):
         return info
 
     def disconnect(self) -> None:
-        with config.MT5_IPC_LOCK:
+        with self._ipc_lock:
             if self._connected and self._mt5 is not None:
                 self._mt5.shutdown()
                 self._connected = False
@@ -450,7 +451,7 @@ class MT5Broker(BaseBroker):
         if not base:
             return None
 
-        with config.MT5_IPC_LOCK:
+        with self._ipc_lock:
             if base in self._symbol_map:
                 return self._symbol_map[base]
 
@@ -504,7 +505,7 @@ class MT5Broker(BaseBroker):
             sym = self.resolve_symbol(ticker)
             if not sym:
                 return None
-            with config.MT5_IPC_LOCK:
+            with self._ipc_lock:
                 info = self._mt5.symbol_info(sym)
                 acc = self._mt5.account_info()
             if info is None:
@@ -617,7 +618,7 @@ class MT5Broker(BaseBroker):
             sym = self.resolve_symbol(ticker)
             if not sym:
                 return None
-            with config.MT5_IPC_LOCK:
+            with self._ipc_lock:
                 sym_info = self._mt5.symbol_info(sym)
                 return self._calc_exact_loss_locked(
                     sym=sym,
@@ -1392,7 +1393,7 @@ class MT5Broker(BaseBroker):
 
     def get_account_info(self) -> Dict[str, Any]:
         self._ensure_connected()
-        with config.MT5_IPC_LOCK:
+        with self._ipc_lock:
             acc = self._assert_account_identity()
         state = self.db.get_account_state()
         if acc is not None:
@@ -1422,7 +1423,7 @@ class MT5Broker(BaseBroker):
             if not sym:
                 logger.warning(f"[MT5Broker] Символ {ticker} не найден у брокера MT5.")
                 continue
-            with config.MT5_IPC_LOCK:
+            with self._ipc_lock:
                 tick = self._mt5.symbol_info_tick(sym)
             if tick is None or tick.bid <= 0 or tick.ask <= 0:
                 continue
@@ -1466,7 +1467,7 @@ class MT5Broker(BaseBroker):
         now = _to_utc_dt(now_utc)
         events: List[Dict[str, Any]] = []
 
-        with config.MT5_IPC_LOCK:
+        with self._ipc_lock:
             self._assert_account_identity()
             live_positions_raw = self._mt5.positions_get()
             live_orders_raw = self._mt5.orders_get()
@@ -2551,7 +2552,7 @@ class MT5Broker(BaseBroker):
         is_long = direction.upper() == "LONG"
         order_type = self._mt5.ORDER_TYPE_BUY if is_long else self._mt5.ORDER_TYPE_SELL
 
-        with config.MT5_IPC_LOCK:
+        with self._ipc_lock:
             self._assert_account_identity()
             sym_info = self._mt5.symbol_info(sym)
             if sym_info is None:
@@ -2831,7 +2832,7 @@ class MT5Broker(BaseBroker):
         is_long = direction.upper() == "LONG"
         order_type = self._mt5.ORDER_TYPE_BUY_LIMIT if is_long else self._mt5.ORDER_TYPE_SELL_LIMIT
 
-        with config.MT5_IPC_LOCK:
+        with self._ipc_lock:
             self._assert_account_identity()
             sym_info = self._mt5.symbol_info(sym)
             tick = self._mt5.symbol_info_tick(sym)
@@ -3010,7 +3011,7 @@ class MT5Broker(BaseBroker):
         mt5_ticket = int(meta.get("mt5_order_ticket") or 0)
         needs_reconcile = False
         if mt5_ticket > 0:
-            with config.MT5_IPC_LOCK:
+            with self._ipc_lock:
                 self._assert_account_identity()
                 existing = self._mt5.orders_get(ticket=mt5_ticket)
                 if existing is None:
@@ -3095,7 +3096,7 @@ class MT5Broker(BaseBroker):
         if not sym:
             return False
 
-        with config.MT5_IPC_LOCK:
+        with self._ipc_lock:
             self._assert_account_identity()
             try:
                 live_lp, resolved_ticket, _ = self._find_live_position_for_db_pos(pos, sym)
@@ -3153,7 +3154,7 @@ class MT5Broker(BaseBroker):
         actual_exit = float(exit_price)
         real_net_usd: Optional[float] = None
 
-        with config.MT5_IPC_LOCK:
+        with self._ipc_lock:
             self._assert_account_identity()
             lp, resolved_ticket, resolved_ident = self._find_live_position_for_db_pos(pos, sym)
             was_live = lp is not None
@@ -3320,7 +3321,7 @@ class MT5Broker(BaseBroker):
             pnl_r = round(diff / init_risk_px, 4) if init_risk_px > 1e-12 else 0.0
             pnl_usd = round(pnl_r * risk_amt, 2)
 
-        with config.MT5_IPC_LOCK:
+        with self._ipc_lock:
             self._assert_account_identity()
             with self.db.transaction():
                 closed_ok = self.db.close_position(
