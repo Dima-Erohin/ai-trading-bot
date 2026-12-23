@@ -222,35 +222,222 @@ class TradeManager:
         self._manual_paused: bool = False
         self._last_reconcile_ok: bool = True
         self._last_reconcile_error: Optional[str] = None
+        self._last_daily_reset_ok: bool = True
+        self._last_daily_reset_error: Optional[str] = None
         self.last_emergency_close_report: Optional[Dict[str, Any]] = None
         self._lock = threading.RLock()
 
-    def _maybe_reset_daily_state(self, now: datetime) -> None:
-        """Сбрасывает дневную статистику в SQLite при наступлении нового дня UTC (если broker.db доступен)."""
+    def _maybe_reset_daily_state(self, now: datetime) -> bool:
+        """
+        Сбрасывает дневную статистику в SQLite при наступлении нового дня UTC (00:00 UTC),
+        предварительно запрашивая свежий снимок счёта у брокера (broker.get_account_info()).
+        Базой нового дня всегда является свежий Balance на 00:00 UTC.
+        При сбое получения свежего снимка не фиксирует устаревшую базу из SQLite и возвращает False.
+        """
         db = getattr(self.broker, "db", None)
         if db is None:
-            return
+            self._last_daily_reset_ok = True
+            self._last_daily_reset_error = None
+            return True
+
+        reset_fn = None
         for method_name in ("reset_daily_counters_if_new_day", "reset_daily_state_if_new_day"):
-            fn = getattr(db, method_name, None)
-            if callable(fn):
-                try:
-                    fn(now)
-                except Exception as exc:
-                    logger.warning(f"[TradeManager] Ошибка daily reset: {exc}")
-                return
+            candidate = getattr(db, method_name, None)
+            if callable(candidate):
+                reset_fn = candidate
+                break
+        if reset_fn is None:
+            self._last_daily_reset_ok = True
+            self._last_daily_reset_error = None
+            return True
 
-    def _maybe_trigger_kill_switch(self, now: datetime) -> Optional[Dict[str, Any]]:
-        """Проверяет срабатывание Kill-Switch после закрытия позиций и ставит счет на паузу."""
+        # Проверяем, действительно ли наступил новый торговый день UTC
+        target_date = now.strftime("%Y-%m-%d")
+        get_db_state = getattr(db, "get_account_state", None)
+        if callable(get_db_state):
+            try:
+                db_state = get_db_state() or {}
+                cur_date = str(db_state.get("daily_date_utc") or "")
+                if cur_date and target_date <= cur_date:
+                    self._last_daily_reset_ok = True
+                    self._last_daily_reset_error = None
+                    return True
+            except Exception as exc:
+                self._last_daily_reset_ok = False
+                self._last_daily_reset_error = f"Ошибка чтения daily_date_utc из SQLite: {exc}"
+                logger.warning(f"[TradeManager] {self._last_daily_reset_error}")
+                return False
+
+        # Наступил новый день UTC: сначала получаем свежий снимок счёта от брокера
+        try:
+            fresh_info = self.broker.get_account_info()
+        except Exception as exc:
+            self._last_daily_reset_ok = False
+            self._last_daily_reset_error = (
+                f"Сбой получения свежего снимка счёта при смене дня UTC ({target_date}): {exc}"
+            )
+            logger.error(f"[TradeManager] {self._last_daily_reset_error}")
+            return False
+
+        fresh_balance = (
+            _to_optional_float(fresh_info.get("balance"))
+            if isinstance(fresh_info, dict)
+            else None
+        )
+        if fresh_balance is None or fresh_balance <= 0.0:
+            self._last_daily_reset_ok = False
+            self._last_daily_reset_error = (
+                f"Невалидный снимок счёта при смене дня UTC ({target_date}): "
+                f"balance={fresh_info.get('balance') if isinstance(fresh_info, dict) else fresh_info!r}"
+            )
+            logger.error(f"[TradeManager] {self._last_daily_reset_error}")
+            return False
+
+        try:
+            accepts_fresh_bal = False
+            try:
+                sig = inspect.signature(reset_fn)
+                accepts_fresh_bal = (
+                    "fresh_balance" in sig.parameters
+                    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                )
+            except (TypeError, ValueError):
+                accepts_fresh_bal = False
+
+            if accepts_fresh_bal:
+                reset_fn(now, fresh_balance=fresh_balance)
+            else:
+                if callable(getattr(db, "update_account_state", None)):
+                    db.update_account_state(balance=fresh_balance, updated_at_utc=now)
+                reset_fn(now)
+            self._last_daily_reset_ok = True
+            self._last_daily_reset_error = None
+            return True
+        except Exception as exc:
+            self._last_daily_reset_ok = False
+            self._last_daily_reset_error = f"Ошибка daily reset ({target_date}): {exc}"
+            logger.warning(f"[TradeManager] {self._last_daily_reset_error}")
+            return False
+
+    def _cancel_pending_orders_on_kill_switch(self, now: datetime) -> List[Dict[str, Any]]:
+        """
+        Отменяет все активные PENDING-ордера при активации Kill-Switch (T14 / X-5),
+        изолируя ошибки по каждому ордеру и фиксируя ORDER_ERROR при сбое отмены или гонке исполнения.
+        """
+        events: List[Dict[str, Any]] = []
+        try:
+            pending_orders = list(self.broker.get_pending_orders() or [])
+        except Exception as exc:
+            err_msg = f"[ERROR] Kill-Switch: не удалось получить список PENDING-ордеров: {exc}"
+            logger.error(err_msg)
+            events.append(
+                _make_event(
+                    "ORDER_ERROR",
+                    "",
+                    "SYSTEM",
+                    err_msg,
+                    {"operation": "KILL_SWITCH_LIST_PENDING", "error": str(exc)},
+                )
+            )
+            return events
+
+        db = getattr(self.broker, "db", None)
+        for order in pending_orders:
+            order_id = order["id"]
+            ticker = str(order.get("ticker", ""))
+            symbol = str(order.get("symbol") or _get_display_symbol(ticker))
+            direction = str(order.get("direction", "")).upper()
+            try:
+                cancelled = self.broker.cancel_order(order_id, "KILL_SWITCH", now_utc=now)
+                if cancelled:
+                    msg = f"[KILL_SWITCH] Отменен лимитный ордер {direction} {symbol} (#{order_id})"
+                    logger.warning(msg)
+                    events.append(
+                        _make_event(
+                            "ORDER_CANCELLED",
+                            ticker,
+                            symbol,
+                            msg,
+                            {
+                                "order_id": order_id,
+                                "order_type": "LIMIT",
+                                "direction": direction,
+                                "price": order.get("entry_price"),
+                                "reason": "KILL_SWITCH",
+                            },
+                        )
+                    )
+                else:
+                    refreshed_status: Optional[str] = None
+                    if db is not None and callable(getattr(db, "get_order", None)):
+                        refreshed = db.get_order(order_id)
+                        if refreshed is not None:
+                            refreshed_status = str(refreshed.get("status") or "").upper()
+                    if refreshed_status == "FILLED":
+                        err_msg = (
+                            f"[ERROR] Kill-Switch: лимитный ордер {direction} {symbol} (#{order_id}) "
+                            "успел исполниться (FILLED) во время отмены"
+                        )
+                    else:
+                        err_msg = (
+                            f"[ERROR] Kill-Switch: не удалось отменить лимитный ордер "
+                            f"{direction} {symbol} (#{order_id}): cancel_order вернул False "
+                            f"(status={refreshed_status or 'UNKNOWN'})"
+                        )
+                    logger.error(err_msg)
+                    events.append(
+                        _make_event(
+                            "ORDER_ERROR",
+                            ticker,
+                            symbol,
+                            err_msg,
+                            {
+                                "operation": "KILL_SWITCH_CANCEL",
+                                "order_id": order_id,
+                                "status": refreshed_status,
+                                "error": err_msg,
+                            },
+                        )
+                    )
+            except Exception as exc:
+                err_msg = f"[ERROR] Kill-Switch: ошибка отмены лимитного ордера {symbol} (#{order_id}): {exc}"
+                logger.error(err_msg)
+                events.append(
+                    _make_event(
+                        "ORDER_ERROR",
+                        ticker,
+                        symbol,
+                        err_msg,
+                        {
+                            "operation": "KILL_SWITCH_CANCEL",
+                            "order_id": order_id,
+                            "error": str(exc),
+                        },
+                    )
+                )
+
+        return events
+
+    def _maybe_trigger_kill_switch(self, now: datetime) -> List[Dict[str, Any]]:
+        """
+        Проверяет срабатывание Kill-Switch, ставит счет на паузу и немедленно
+        отменяет все активные PENDING-ордера на сервере (T14 / X-5).
+        """
         if not callable(getattr(self.risk_manager, "check_kill_switch", None)):
-            return None
+            return []
 
-        account_state = self.broker.get_account_info() or {}
+        try:
+            account_state = self.broker.get_account_info() or {}
+        except Exception as exc:
+            logger.warning(f"[TradeManager] Ошибка чтения account_info в Kill-Switch: {exc}")
+            return []
+
         if bool(account_state.get("is_paused", False)):
-            return None
+            return []
 
         blocked, reason = self.risk_manager.check_kill_switch(account_state)
         if not blocked:
-            return None
+            return []
 
         db = getattr(self.broker, "db", None)
         if db is not None and callable(getattr(db, "update_account_state", None)):
@@ -275,18 +462,22 @@ class TradeManager:
 
         msg = f"[KILL_SWITCH] {reason}"
         logger.warning(msg)
-        return _make_event(
-            "KILL_SWITCH",
-            "",
-            "SYSTEM",
-            msg,
-            {
-                "reason": reason,
-                "pnl": account_state.get("daily_pnl"),
-                "daily_pnl": account_state.get("daily_pnl"),
-                "consecutive_losses": account_state.get("consecutive_losses"),
-            },
-        )
+        events: List[Dict[str, Any]] = [
+            _make_event(
+                "KILL_SWITCH",
+                "",
+                "SYSTEM",
+                msg,
+                {
+                    "reason": reason,
+                    "pnl": account_state.get("daily_pnl"),
+                    "daily_pnl": account_state.get("daily_pnl"),
+                    "consecutive_losses": account_state.get("consecutive_losses"),
+                },
+            )
+        ]
+        events.extend(self._cancel_pending_orders_on_kill_switch(now))
+        return events
 
     def pause(self, reason: str = "MANUAL: Пауза пользователем") -> None:
         """Ставит открытие новых сделок на паузу (сопровождение открытых позиций продолжается)."""
@@ -301,20 +492,33 @@ class TradeManager:
                     updated_at_utc=_to_utc(),
                 )
 
-    def resume(self, reset_kill_switch: bool = True) -> None:
+    def resume(
+        self,
+        reset_daily_counters: bool = False,
+        *,
+        reset_kill_switch: Optional[bool] = None,
+    ) -> None:
         """
         Снимает ручную/дневную паузу торговли.
-        При reset_kill_switch=True сбрасывает consecutive_losses и обновляет базовый дневной баланс,
-        чтобы RiskManager.check_kill_switch() не продолжал блокировать сделки после ручного /resume.
+        По умолчанию (reset_daily_counters=False) снимает паузу БЕЗ сброса
+        daily_pnl, consecutive_losses и daily_start_balance.
+        Явный сброс дневных счётчиков риска выполняется только при reset_daily_counters=True.
         """
         with self._lock:
             self._manual_paused = False
+            should_reset = (
+                bool(reset_daily_counters or reset_kill_switch)
+                if reset_kill_switch is not None
+                else bool(reset_daily_counters)
+            )
             db = getattr(self.broker, "db", None)
             if db is not None and callable(getattr(db, "update_account_state", None)):
                 now = _to_utc()
-                if reset_kill_switch:
+                if should_reset:
                     state = self.broker.get_account_info() or {}
-                    cur_bal = float(state.get("equity") or state.get("balance") or state.get("daily_start_balance") or 0.0)
+                    cur_bal = _to_optional_float(state.get("balance"))
+                    if cur_bal is None or cur_bal <= 0.0:
+                        cur_bal = _to_optional_float(state.get("daily_start_balance"))
                     kwargs: Dict[str, Any] = {
                         "is_paused": False,
                         "pause_reason": None,
@@ -322,7 +526,7 @@ class TradeManager:
                         "daily_pnl": 0.0,
                         "updated_at_utc": now,
                     }
-                    if cur_bal > 0.0:
+                    if cur_bal is not None and cur_bal > 0.0:
                         kwargs["daily_start_balance"] = cur_bal
                     db.update_account_state(**kwargs)
                 else:
@@ -634,7 +838,7 @@ class TradeManager:
 
         with self._lock:
             now = _to_utc(now_utc)
-            self._maybe_reset_daily_state(now)
+            daily_reset_ok = self._maybe_reset_daily_state(now)
             events: List[Dict[str, Any]] = []
 
             # 0. Синхронизируем состояние брокера перед принятием решений
@@ -644,10 +848,38 @@ class TradeManager:
             # 1. Защита от разворота до открытия новых позиций
             rev_events = self._apply_reversal_protection(signals, now)
             events.extend(rev_events)
-            if any(e.get("type") == "POSITION_CLOSED" for e in events):
-                ks_ev = self._maybe_trigger_kill_switch(now)
-                if ks_ev is not None:
-                    events.append(ks_ev)
+
+            # 1.4. Блокируем новые входы, если на смене дня UTC не удалось получить свежий снимок счёта (T16)
+            if not daily_reset_ok:
+                reset_err = str(
+                    self._last_daily_reset_error
+                    or "Сбой получения свежего снимка счёта при смене дня UTC"
+                )
+                logger.warning(
+                    f"[TradeManager] Новые входы заблокированы: {reset_err}."
+                )
+                for sig in signals:
+                    action = str(sig.get("action", "")).strip().upper()
+                    if action not in ("LONG", "SHORT", "WAIT_PULLBACK"):
+                        continue
+                    ticker = str(sig.get("ticker", "")).strip()
+                    if not ticker:
+                        continue
+                    symbol = str(sig.get("symbol") or _get_display_symbol(ticker))
+                    msg = f"[DAILY RESET BLOCK] {symbol} ({action}): новые входы заблокированы — {reset_err}"
+                    events.append(
+                        _make_event(
+                            "SIGNAL_BLOCKED_DAILY_RESET",
+                            ticker,
+                            symbol,
+                            msg,
+                            {"action": action, "reason": reset_err},
+                        )
+                    )
+                return events
+
+            # 1.45. Проверяем Kill-Switch (при срабатывании ставит паузу и отменяет все PENDING-ордера)
+            events.extend(self._maybe_trigger_kill_switch(now))
 
             # 1.5. Блокируем новые входы, если последняя сверка брокера завершилась сбоем (X-3)
             reconcile_ok, reconcile_err = self._is_reconcile_healthy()
@@ -805,6 +1037,8 @@ class TradeManager:
                         eval_kwargs["sl_price"] = stop_loss
                     if "broker" in eval_params:
                         eval_kwargs["broker"] = self.broker
+                    if "require_equity" in eval_params:
+                        eval_kwargs["require_equity"] = True
                 except (TypeError, ValueError):
                     pass
 
@@ -1474,10 +1708,11 @@ class TradeManager:
             # 2. В выходные рынок закрыт — не шлём ордера на закрытие/отмену в закрытый рынок
             session = get_market_session(now)
             if session == "WEEKEND" and bool(getattr(config, "BLOCK_WEEKEND", True)):
-                ks_ev = self._maybe_trigger_kill_switch(now)
-                if ks_ev is not None:
-                    events.append(ks_ev)
+                events.extend(self._maybe_trigger_kill_switch(now))
                 return events
+
+            # 2.5. Проверяем Kill-Switch ДО обработки лимиток (чтобы отменить PENDING при просадке equity)
+            events.extend(self._maybe_trigger_kill_switch(now))
 
             allow_client_triggers = not (session == "ROLLOVER" and bool(getattr(config, "BLOCK_ROLLOVER", True)))
 
@@ -1503,10 +1738,8 @@ class TradeManager:
                     )
                 )
 
-            # 3. Проверяем Kill-Switch на КАЖДОМ тике (включая плавающую просадку equity!)
-            ks_ev = self._maybe_trigger_kill_switch(now)
-            if ks_ev is not None:
-                events.append(ks_ev)
+            # 3. Повторно проверяем Kill-Switch после сопровождения позиций (на случай закрытия по SL)
+            events.extend(self._maybe_trigger_kill_switch(now))
             return events
 
     def emergency_close_all(self, now_utc: Optional[datetime] = None) -> List[Dict[str, Any]]:

@@ -69,12 +69,19 @@ _CLOSED_STATUSES = frozenset({
 })
 
 
-def _is_pos_finite(val: Any) -> bool:
+def _parse_finite_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
     try:
         f = float(val)
-        return math.isfinite(f) and f > 0.0
+        return f if math.isfinite(f) else None
     except (TypeError, ValueError):
-        return False
+        return None
+
+
+def _is_pos_finite(val: Any) -> bool:
+    f = _parse_finite_float(val)
+    return f is not None and f > 0.0
 
 
 def _floor_lot(raw_lots: float, step: float = 0.01) -> float:
@@ -273,6 +280,7 @@ class RiskManager:
         direction: Optional[str] = None,
         sl_price: Optional[float] = None,
         broker: Optional[Any] = None,
+        require_equity: bool = False,
     ) -> Dict[str, Any]:
         """
         Рассчитывает объем позиции в лотах под фиксированный процент риска от баланса.
@@ -469,17 +477,24 @@ class RiskManager:
                 f"(лимит {self.max_consecutive_losses})",
             )
 
+        if "equity" in state:
+            eq_val = _parse_finite_float(state.get("equity"))
+            if eq_val is not None and eq_val <= 0.0:
+                return (
+                    True,
+                    f"Kill-Switch: критическое equity <= 0 ({eq_val:.2f})",
+                )
+
         daily_start_balance = state.get("daily_start_balance")
         if _is_pos_finite(daily_start_balance):
             start_bal = float(daily_start_balance)
-            current_equity = state.get("equity")
-            if not _is_pos_finite(current_equity):
-                current_equity = state.get("balance")
+            eq_val = _parse_finite_float(state.get("equity")) if "equity" in state else None
+            daily_pnl_val = _parse_finite_float(state.get("daily_pnl"))
 
-            if _is_pos_finite(current_equity):
-                drawdown_pct = ((float(current_equity) - start_bal) / start_bal) * 100.0
-            elif state.get("daily_pnl") is not None and math.isfinite(float(state["daily_pnl"])):
-                drawdown_pct = (float(state["daily_pnl"]) / start_bal) * 100.0
+            if eq_val is not None and eq_val > 0.0:
+                drawdown_pct = ((eq_val - start_bal) / start_bal) * 100.0
+            elif daily_pnl_val is not None:
+                drawdown_pct = (daily_pnl_val / start_bal) * 100.0
             else:
                 drawdown_pct = 0.0
 
@@ -520,6 +535,21 @@ class RiskManager:
                     return f"сиротская {kind} {label} с неизвестным риском"
         return None
 
+    @staticmethod
+    def _extract_unrealized_pnl(item: Dict[str, Any]) -> Optional[float]:
+        """Извлекает текущий плавающий PnL открытой позиции, если он доступен."""
+        for key in ("unrealized_pnl", "floating_pnl", "profit"):
+            val = _parse_finite_float(item.get(key))
+            if val is not None:
+                return val
+        meta = item.get("meta")
+        if isinstance(meta, dict):
+            for key in ("unrealized_pnl", "floating_pnl", "profit"):
+                val = _parse_finite_float(meta.get(key))
+                if val is not None:
+                    return val
+        return None
+
     def evaluate_trade_approval(
         self,
         ticker: str,
@@ -535,6 +565,7 @@ class RiskManager:
         direction: Optional[str] = None,
         sl_price: Optional[float] = None,
         broker: Optional[Any] = None,
+        require_equity: bool = False,
     ) -> Dict[str, Any]:
         """
         Комплексная проверка допуска новой сделки:
@@ -565,6 +596,14 @@ class RiskManager:
         cand_norm = strip_broker_suffix(ticker)
 
         state = account_state or {}
+        if "equity" in state or require_equity:
+            eq_val = _parse_finite_float(state.get("equity"))
+            if eq_val is None or eq_val <= 0.0:
+                return _reject(
+                    f"Невалидный снимок аккаунта: equity отсутствует или не является "
+                    f"конечным положительным числом ({state.get('equity')!r})"
+                )
+
         raw_balance = state.get("balance")
         if raw_balance is None:
             raw_balance = state.get("equity")
@@ -667,13 +706,61 @@ class RiskManager:
             for item in active_open + active_pending
             if _is_pos_finite(item.get("risk_amount"))
         )
+        new_risk_val = float(sizing["risk_amount"])
         max_open_risk_usd = balance_val * (self.max_total_open_risk_pct / 100.0)
-        if max_open_risk_usd > 0 and (existing_risk + float(sizing["risk_amount"])) > max_open_risk_usd + 1e-6:
+        if max_open_risk_usd > 0 and (existing_risk + new_risk_val) > max_open_risk_usd + 1e-6:
             return _reject(
                 f"Превышен лимит совокупного открытого риска: "
-                f"${existing_risk + float(sizing['risk_amount']):.2f} > ${max_open_risk_usd:.2f} "
+                f"${existing_risk + new_risk_val:.2f} > ${max_open_risk_usd:.2f} "
                 f"({self.max_total_open_risk_pct:.1f}% баланса)"
             )
+
+        # Проверка остатка дневного риск-бюджета без двойного учёта плавающего убытка (T13 / P0-5)
+        daily_start_balance = state.get("daily_start_balance")
+        if _is_pos_finite(daily_start_balance) and self.daily_max_loss_pct > 0.0:
+            start_bal = float(daily_start_balance)
+            equity_floor = start_bal - start_bal * (self.daily_max_loss_pct / 100.0)
+            eq_parsed = _parse_finite_float(state.get("equity")) if "equity" in state else None
+            current_equity = eq_parsed if (eq_parsed is not None and eq_parsed > 0.0) else balance_val
+            available_cushion = max(0.0, current_equity - equity_floor)
+
+            remaining_open_downside = 0.0
+            for pos in active_open:
+                pos_risk = (
+                    float(pos.get("risk_amount") or 0.0)
+                    if _is_pos_finite(pos.get("risk_amount"))
+                    else 0.0
+                )
+                upnl = self._extract_unrealized_pnl(pos)
+                if upnl is not None:
+                    remaining_open_downside += max(0.0, pos_risk + upnl)
+                else:
+                    remaining_open_downside += pos_risk
+
+            pending_orders_risk = sum(
+                float(o.get("risk_amount") or 0.0)
+                for o in active_pending
+                if _is_pos_finite(o.get("risk_amount"))
+            )
+            active_intents_reserved_risk = sum(
+                float(i.get("reserved_risk") or 0.0)
+                for i in (active_intents or [])
+                if isinstance(i, dict) and _is_pos_finite(i.get("reserved_risk"))
+            )
+            remaining_daily_budget = (
+                available_cushion
+                - remaining_open_downside
+                - pending_orders_risk
+                - active_intents_reserved_risk
+            )
+            if new_risk_val > remaining_daily_budget + 1e-6:
+                return _reject(
+                    f"Превышен остаток дневного риск-бюджета: "
+                    f"${new_risk_val:.2f} > ${max(0.0, remaining_daily_budget):.2f} "
+                    f"(запас дня=${available_cushion:.2f}, "
+                    f"остаток риска открытых=${remaining_open_downside:.2f}, "
+                    f"отложенных=${pending_orders_risk:.2f})"
+                )
 
         return {
             "approved": True,

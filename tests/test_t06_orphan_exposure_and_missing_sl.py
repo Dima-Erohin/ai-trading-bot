@@ -216,7 +216,7 @@ def make_env(monkeypatch, tmp_path):
         monkeypatch.setattr(mt5_broker.DataProvider, "detect_mt5_server_utc_offset_hours", lambda self, mt5: 0.0)
         db = TradeDatabase(db_path=str(tmp_path / "t06.db"), initial_balance=10000.0)
         broker = MT5Broker(db=db, magic_number=20261209)
-        rm = RiskManager(max_open_positions=5, max_total_open_risk_pct=5.0)
+        rm = RiskManager(max_open_positions=5, daily_max_loss_pct=5.0, max_total_open_risk_pct=5.0)
         tm = TradeManager(broker=broker, risk_manager=rm)
         return tm, broker, fake_mt5, db
 

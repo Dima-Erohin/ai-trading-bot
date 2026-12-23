@@ -1406,7 +1406,7 @@ class MT5Broker(BaseBroker):
             state["server"] = acc.server
             state["is_demo"] = (acc.trade_mode == self._mt5.ACCOUNT_TRADE_MODE_DEMO)
         else:
-            state.setdefault("equity", float(state.get("balance", 0.0)))
+            state["equity"] = None
         return state
 
     def get_quotes(self, tickers: List[str]) -> Dict[str, Dict[str, Any]]:
