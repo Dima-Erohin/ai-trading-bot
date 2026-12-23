@@ -693,14 +693,18 @@ class NewsFilter:
                 else:
                     self._apply_feed_failure(self._nextweek_state, nw_url, now)
             elif can_fetch_nw and tw_attempted and tw_fetched is None:
-                # thisweek упал -> nextweek тоже не обновился
-                self._nextweek_state.last_ok = False
-                self._nextweek_state.degraded = not (
-                    self._nextweek_state.events is not None
-                    and self._is_cache_fresh(
-                        self._nextweek_state.fetched_at, now, max_hours=DEFAULT_STALE_MAX_HOURS
-                    )
-                )
+                # thisweek упал / получил 429 -> nextweek пропущен; пропагируем backoff и Retry-After,
+                # чтобы следующий вызов внутри TradeManager._lock не бил в FF_NEXTWEEK_URL (S5 / T23).
+                prev_nw_retry_after = self._nextweek_state.retry_after_until
+                self._apply_feed_failure(self._nextweek_state, cal_url, now)
+                tw_retry_after = self._thisweek_state.retry_after_until
+                retry_candidates = [
+                    dt
+                    for dt in (prev_nw_retry_after, self._nextweek_state.retry_after_until, tw_retry_after)
+                    if dt is not None
+                ]
+                if retry_candidates:
+                    self._nextweek_state.retry_after_until = max(retry_candidates)
 
             self._sync_compat_fields(now)
 

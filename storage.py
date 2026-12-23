@@ -264,6 +264,25 @@ class TradeDatabase:
 
                 CREATE INDEX IF NOT EXISTS idx_order_intents_status ON order_intents(status);
                 CREATE INDEX IF NOT EXISTS idx_order_intents_symbol ON order_intents(symbol);
+
+                CREATE TABLE IF NOT EXISTS signal_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp_utc TEXT NOT NULL,
+                    ticker TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    rank INTEGER,
+                    action TEXT NOT NULL,
+                    direction TEXT,
+                    confidence_score REAL,
+                    rrr REAL,
+                    decision TEXT NOT NULL CHECK (decision IN ('ACCEPTED', 'REJECTED')),
+                    rejection_reason TEXT,
+                    details_json TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_signal_audit_timestamp ON signal_audit(timestamp_utc);
+                CREATE INDEX IF NOT EXISTS idx_signal_audit_symbol ON signal_audit(symbol);
+                CREATE INDEX IF NOT EXISTS idx_signal_audit_decision ON signal_audit(decision);
                 """
             )
             # Безопасная идемпотентная миграция старых БД для поддержки CLOSED_PENDING_HISTORY
@@ -1259,3 +1278,86 @@ class TradeDatabase:
     def get_active_order_intents(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
         """Возвращает незакрытые order_intents в статусах SUBMITTED или UNKNOWN."""
         return self.get_order_intents(statuses=["SUBMITTED", "UNKNOWN"], symbol=symbol)
+
+    # ------------------------------------------------------------------
+    # Signal Audit Log (T31: принятые и отклонённые кандидаты)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _signal_audit_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["details"] = _deserialize_json_field(d.get("details_json"))
+        return d
+
+    def log_signal_audit(
+        self,
+        *,
+        ticker: str,
+        symbol: str,
+        action: str,
+        decision: str,
+        rank: Optional[int] = None,
+        direction: Optional[str] = None,
+        confidence_score: Optional[float] = None,
+        rrr: Optional[float] = None,
+        rejection_reason: Optional[str] = None,
+        details: Optional[Any] = None,
+        timestamp_utc: Optional[Union[datetime, str]] = None,
+    ) -> int:
+        """Сохраняет запись аудита кандидата (ACCEPTED/REJECTED) с причиной отклонения."""
+        norm_decision = str(decision or "").strip().upper()
+        if norm_decision not in ("ACCEPTED", "REJECTED"):
+            raise ValueError(f"Unsupported signal_audit decision: {decision}")
+        ts_iso = _format_utc(timestamp_utc)
+        details_str = _serialize_json_field(details, None)
+        norm_rank = int(rank) if rank is not None else None
+        norm_conf = float(confidence_score) if confidence_score is not None else None
+        norm_rrr = float(rrr) if rrr is not None else None
+        norm_reason = str(rejection_reason).strip() if rejection_reason else None
+        with self.transaction():
+            cur = self._conn.execute(
+                """
+                INSERT INTO signal_audit (
+                    timestamp_utc, ticker, symbol, rank, action, direction,
+                    confidence_score, rrr, decision, rejection_reason, details_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts_iso,
+                    str(ticker),
+                    str(symbol),
+                    norm_rank,
+                    str(action),
+                    None if direction is None else str(direction),
+                    norm_conf,
+                    norm_rrr,
+                    norm_decision,
+                    norm_reason,
+                    details_str,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def get_signal_audit(
+        self,
+        limit: int = 100,
+        symbol: Optional[str] = None,
+        decision: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Возвращает записи аудита кандидатов (от новых к старым) с опциональной фильтрацией."""
+        clauses: List[str] = []
+        params: List[Any] = []
+        if symbol is not None:
+            clauses.append("symbol = ?")
+            params.append(str(symbol))
+        if decision is not None:
+            clauses.append("decision = ?")
+            params.append(str(decision).strip().upper())
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM signal_audit {where_sql} ORDER BY id DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._signal_audit_row_to_dict(r) for r in rows]

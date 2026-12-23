@@ -159,6 +159,58 @@ def _cfg_float(upper_name: str, lower_name: str, default: float) -> float:
     return float(default if val is None else val)
 
 
+def _normalize_signal_rejection_reason(raw_reason: Optional[str]) -> str:
+    """Нормализует текст причины отклонения риск-менеджера к компактному машинному коду (T31)."""
+    text = str(raw_reason or "").strip()
+    if not text:
+        return "RISK_REJECTED"
+    up = text.upper()
+    known_codes = (
+        "EQUITY_KILL_SWITCH",
+        "MAX_OPEN_POSITIONS",
+        "MAX_TOTAL_OPEN_RISK",
+        "CURRENCY_CORRELATION",
+        "NEWS_BLOCKED",
+        "INVALID_GEOMETRY",
+        "DUPLICATE_SYMBOL",
+        "LOW_CONFIDENCE",
+        "PREDICTED_STOP_HIT",
+        "DAILY_RESET_BLOCKED",
+        "RECONCILE_BLOCKED",
+        "DAILY_RISK_BUDGET",
+        "ACTIVE_ORDER_INTENTS",
+        "UNPROTECTED_EXPOSURE",
+        "LOT_SIZE_ZERO",
+        "ORDER_ERROR",
+        "PAUSED",
+    )
+    if up in known_codes:
+        return up
+    if "KILL-SWITCH" in up or "KILL_SWITCH" in up or "EQUITY" in up:
+        return "EQUITY_KILL_SWITCH"
+    if "ВАЛЮТ" in up or "КОРРЕЛЯЦ" in up or "CORRELAT" in up:
+        return "CURRENCY_CORRELATION"
+    if "СОВОКУПНОГО ОТКРЫТОГО РИСКА" in up or "TOTAL_OPEN_RISK" in up:
+        return "MAX_TOTAL_OPEN_RISK"
+    if "ЛИМИТ ОТКРЫТЫХ" in up or ("МАКСИМУМ" in up and "ПОЗИЦ" in up) or "MAX_OPEN_POSITIONS" in up:
+        return "MAX_OPEN_POSITIONS"
+    if "ОСТАТОК ДНЕВНОГО РИСК-БЮДЖЕТА" in up or ("DAILY" in up and "BUDGET" in up):
+        return "DAILY_RISK_BUDGET"
+    if "УЖЕ ЕСТЬ ОТКРЫТАЯ ПОЗИЦИЯ" in up or ("УЖЕ ЕСТЬ" in up and "ОРДЕР" in up) or "DUPLICATE" in up:
+        return "DUPLICATE_SYMBOL"
+    if "ORDER_INTENTS" in up or ("НЕЗАКРЫТЫЕ" in up and "INTENT" in up):
+        return "ACTIVE_ORDER_INTENTS"
+    if "БЕЗ СЕРВЕРНОГО SL" in up or "НЕИЗВЕСТНЫМ РИСКОМ" in up or "UNPROTECTED" in up:
+        return "UNPROTECTED_EXPOSURE"
+    if "ПАУЗ" in up or "PAUS" in up:
+        return "PAUSED"
+    if "НОВОСТ" in up or "NEWS" in up:
+        return "NEWS_BLOCKED"
+    if "ЛОТ <= 0" in up or ("LOT" in up and "<= 0" in up):
+        return "LOT_SIZE_ZERO"
+    return "RISK_REJECTED"
+
+
 class TradeManager:
     """
     Быстрый контур исполнения и сопровождения сделок (без AI):
@@ -234,7 +286,77 @@ class TradeManager:
         self._last_daily_reset_ok: bool = True
         self._last_daily_reset_error: Optional[str] = None
         self.last_emergency_close_report: Optional[Dict[str, Any]] = None
+        self.signal_audit_log: List[Dict[str, Any]] = []
         self._lock = threading.RLock()
+
+    def _record_signal_audit(
+        self,
+        *,
+        now: datetime,
+        sig: Dict[str, Any],
+        ticker: str,
+        symbol: str,
+        action: str,
+        decision: str,
+        direction: Optional[str] = None,
+        rejection_reason: Optional[str] = None,
+        detail: Optional[str] = None,
+    ) -> None:
+        """Фиксирует принятие/отклонение кандидата в памяти и в SQLite signal_audit (T31)."""
+        raw_rank = sig.get("rank", sig.get("screener_rank"))
+        rank_val: Optional[int] = None
+        if raw_rank is not None:
+            try:
+                rank_val = int(raw_rank)
+            except (TypeError, ValueError):
+                rank_val = None
+        conf_val = _to_optional_float(sig.get("confidence_score"))
+        rrr_val = _to_optional_float(
+            sig.get("pullback_rrr") if action == "WAIT_PULLBACK" and sig.get("pullback_rrr") is not None else sig.get("risk_reward_ratio")
+        )
+        norm_reason = (
+            _normalize_signal_rejection_reason(rejection_reason)
+            if decision == "REJECTED"
+            else None
+        )
+        details_payload: Optional[Dict[str, Any]] = None
+        if detail or (rejection_reason and norm_reason and str(rejection_reason) != norm_reason):
+            details_payload = {
+                "raw_reason": str(detail or rejection_reason),
+            }
+        rec = {
+            "timestamp_utc": now.isoformat(),
+            "ticker": ticker,
+            "symbol": symbol,
+            "rank": rank_val,
+            "action": action,
+            "direction": direction,
+            "confidence_score": conf_val,
+            "rrr": rrr_val,
+            "decision": decision,
+            "rejection_reason": norm_reason,
+            "details": details_payload,
+        }
+        self.signal_audit_log.append(rec)
+        db = getattr(self.broker, "db", None)
+        log_fn = getattr(db, "log_signal_audit", None) if db is not None else None
+        if callable(log_fn):
+            try:
+                log_fn(
+                    ticker=ticker,
+                    symbol=symbol,
+                    action=action,
+                    decision=decision,
+                    rank=rank_val,
+                    direction=direction,
+                    confidence_score=conf_val,
+                    rrr=rrr_val,
+                    rejection_reason=norm_reason,
+                    details=details_payload,
+                    timestamp_utc=now,
+                )
+            except Exception as exc:
+                logger.warning(f"[TradeManager] Не удалось записать signal_audit для {symbol}: {exc}")
 
     def _maybe_reset_daily_state(self, now: datetime) -> bool:
         """
@@ -328,9 +450,29 @@ class TradeManager:
             logger.warning(f"[TradeManager] {self._last_daily_reset_error}")
             return False
 
+    def _is_kill_switch_pause(self, account_state: Dict[str, Any]) -> bool:
+        """
+        Определяет, вызвана ли текущая пауза именно Kill-Switch (а НЕ обычной ручной паузой /pause).
+        """
+        if not bool(account_state.get("is_paused", False)):
+            return False
+        pause_reason = str(account_state.get("pause_reason") or "").strip()
+        reason_up = pause_reason.upper()
+        if reason_up.startswith("MANUAL"):
+            return False
+        if "KILL-SWITCH" in reason_up or "KILL_SWITCH" in reason_up:
+            return True
+        if callable(getattr(self.risk_manager, "check_kill_switch", None)):
+            probe_state = dict(account_state)
+            probe_state["is_paused"] = False
+            blocked, _ = self.risk_manager.check_kill_switch(probe_state)
+            return bool(blocked)
+        return False
+
     def _cancel_pending_orders_on_kill_switch(self, now: datetime) -> List[Dict[str, Any]]:
         """
-        Отменяет все активные PENDING-ордера при активации Kill-Switch (T14 / X-5),
+        Отменяет все активные PENDING-ордера при активации Kill-Switch (T14 / X-5 / S4),
+        уважая закрытие сессии инструмента и cooldown 10018 MARKET_CLOSED (T24),
         изолируя ошибки по каждому ордеру и фиксируя ORDER_ERROR при сбое отмены или гонке исполнения.
         """
         events: List[Dict[str, Any]] = []
@@ -356,9 +498,27 @@ class TradeManager:
             ticker = str(order.get("ticker", ""))
             symbol = str(order.get("symbol") or _get_display_symbol(ticker))
             direction = str(order.get("direction", "")).upper()
+            defer_key = ("KILL_SWITCH", order_id)
+
+            retry_until = self._deferred_market_closed.get(defer_key)
+            if retry_until is not None and now < retry_until:
+                continue
+
+            tradable, closed_reason = self._is_instrument_tradable_now(ticker, now)
+            if not tradable:
+                if defer_key not in self._deferred_session_logged:
+                    logger.info(
+                        f"[KILL_SWITCH:DEFERRED] Лимитка {direction} {symbol} (#{order_id}): "
+                        f"{closed_reason} — отмена по Kill-Switch отложена до открытия сессии."
+                    )
+                    self._deferred_session_logged.add(defer_key)
+                continue
+
             try:
                 cancelled = self.broker.cancel_order(order_id, "KILL_SWITCH", now_utc=now)
                 if cancelled:
+                    self._deferred_market_closed.pop(defer_key, None)
+                    self._deferred_session_logged.discard(defer_key)
                     msg = f"[KILL_SWITCH] Отменен лимитный ордер {direction} {symbol} (#{order_id})"
                     logger.warning(msg)
                     events.append(
@@ -375,6 +535,13 @@ class TradeManager:
                                 "reason": "KILL_SWITCH",
                             },
                         )
+                    )
+                elif getattr(self.broker, "last_cancel_retcode", None) == 10018:
+                    next_try = now + timedelta(seconds=self.market_closed_retry_cooldown_sec)
+                    self._deferred_market_closed[defer_key] = next_try
+                    logger.info(
+                        f"[KILL_SWITCH:DEFERRED] Лимитка {direction} {symbol} (#{order_id}): "
+                        f"10018 MARKET_CLOSED — повтор отмены не ранее {next_try.strftime('%H:%M:%S UTC')}."
                     )
                 else:
                     refreshed_status: Optional[str] = None
@@ -409,6 +576,14 @@ class TradeManager:
                         )
                     )
             except Exception as exc:
+                if self._is_market_closed_error(exc):
+                    next_try = now + timedelta(seconds=self.market_closed_retry_cooldown_sec)
+                    self._deferred_market_closed[defer_key] = next_try
+                    logger.info(
+                        f"[KILL_SWITCH:DEFERRED] Лимитка {direction} {symbol} (#{order_id}): "
+                        f"рынок закрыт ({exc}) — повтор отмены не ранее {next_try.strftime('%H:%M:%S UTC')}."
+                    )
+                    continue
                 err_msg = f"[ERROR] Kill-Switch: ошибка отмены лимитного ордера {symbol} (#{order_id}): {exc}"
                 logger.error(err_msg)
                 events.append(
@@ -427,10 +602,18 @@ class TradeManager:
 
         return events
 
-    def _maybe_trigger_kill_switch(self, now: datetime) -> List[Dict[str, Any]]:
+    def _maybe_trigger_kill_switch(
+        self,
+        now: datetime,
+        *,
+        retry_paused_pending: bool = True,
+    ) -> List[Dict[str, Any]]:
         """
         Проверяет срабатывание Kill-Switch, ставит счет на паузу и немедленно
         отменяет все активные PENDING-ордера на сервере (T14 / X-5).
+        Если счёт уже стоит на паузе по причине Kill-Switch и остались неотменённые
+        PENDING-ордера (например, после 10018 MARKET_CLOSED или сбоя IPC), продолжает
+        повторять их отмену на следующих тиках до обнуления (S4).
         """
         if not callable(getattr(self.risk_manager, "check_kill_switch", None)):
             return []
@@ -442,6 +625,23 @@ class TradeManager:
             return []
 
         if bool(account_state.get("is_paused", False)):
+            if retry_paused_pending and self._is_kill_switch_pause(account_state):
+                try:
+                    pending = self.broker.get_pending_orders() or []
+                except Exception as exc:
+                    err_msg = f"[ERROR] Kill-Switch: не удалось получить список PENDING-ордеров: {exc}"
+                    logger.error(err_msg)
+                    return [
+                        _make_event(
+                            "ORDER_ERROR",
+                            "",
+                            "SYSTEM",
+                            err_msg,
+                            {"operation": "KILL_SWITCH_LIST_PENDING", "error": str(exc)},
+                        )
+                    ]
+                if pending:
+                    return self._cancel_pending_orders_on_kill_switch(now)
             return []
 
         blocked, reason = self.risk_manager.check_kill_switch(account_state)
@@ -925,6 +1125,16 @@ class TradeManager:
                         continue
                     symbol = str(sig.get("symbol") or _get_display_symbol(ticker))
                     msg = f"[DAILY RESET BLOCK] {symbol} ({action}): новые входы заблокированы — {reset_err}"
+                    self._record_signal_audit(
+                        now=now,
+                        sig=sig,
+                        ticker=ticker,
+                        symbol=symbol,
+                        action=action,
+                        decision="REJECTED",
+                        rejection_reason="DAILY_RESET_BLOCKED",
+                        detail=reset_err,
+                    )
                     events.append(
                         _make_event(
                             "SIGNAL_BLOCKED_DAILY_RESET",
@@ -954,6 +1164,16 @@ class TradeManager:
                         continue
                     symbol = str(sig.get("symbol") or _get_display_symbol(ticker))
                     msg = f"[RECONCILE BLOCK] {symbol} ({action}): новые входы заблокированы — {reconcile_err}"
+                    self._record_signal_audit(
+                        now=now,
+                        sig=sig,
+                        ticker=ticker,
+                        symbol=symbol,
+                        action=action,
+                        decision="REJECTED",
+                        rejection_reason="RECONCILE_BLOCKED",
+                        detail=reconcile_err,
+                    )
                     events.append(
                         _make_event(
                             "SIGNAL_BLOCKED_RECONCILE",
@@ -986,13 +1206,42 @@ class TradeManager:
                 sig_conf = _to_optional_float(sig.get("confidence_score"))
                 if sig_conf is not None and sig_conf < min_conf:
                     logger.info(f"[TradeManager] Пропуск {symbol} ({action}): уверенность {sig_conf:.1f}% < {min_conf:.0f}%.")
+                    self._record_signal_audit(
+                        now=now,
+                        sig=sig,
+                        ticker=ticker,
+                        symbol=symbol,
+                        action=action,
+                        decision="REJECTED",
+                        rejection_reason="LOW_CONFIDENCE",
+                        detail=f"confidence {sig_conf:.1f}% < {min_conf:.0f}%",
+                    )
                     continue
                 if bool(sig.get("predicted_stop_hit", False)):
                     logger.info(f"[TradeManager] Пропуск {symbol} ({action}): predicted_stop_hit=True.")
+                    self._record_signal_audit(
+                        now=now,
+                        sig=sig,
+                        ticker=ticker,
+                        symbol=symbol,
+                        action=action,
+                        decision="REJECTED",
+                        rejection_reason="PREDICTED_STOP_HIT",
+                    )
                     continue
 
                 if not _is_valid_price(sig.get("stop_loss")) or not _is_valid_price(sig.get("take_profit")):
                     logger.warning(f"[TradeManager] Пропуск {symbol} ({action}): невалидные SL/TP.")
+                    self._record_signal_audit(
+                        now=now,
+                        sig=sig,
+                        ticker=ticker,
+                        symbol=symbol,
+                        action=action,
+                        decision="REJECTED",
+                        rejection_reason="INVALID_GEOMETRY",
+                        detail="Invalid SL/TP",
+                    )
                     continue
 
                 stop_loss = float(sig["stop_loss"])
@@ -1003,19 +1252,62 @@ class TradeManager:
                 if action in ("LONG", "SHORT"):
                     if not _is_valid_price(raw_entry):
                         logger.warning(f"[TradeManager] Пропуск {symbol} ({action}): невалидный entry_price.")
+                        self._record_signal_audit(
+                            now=now,
+                            sig=sig,
+                            ticker=ticker,
+                            symbol=symbol,
+                            action=action,
+                            direction=action,
+                            decision="REJECTED",
+                            rejection_reason="INVALID_GEOMETRY",
+                            detail="Invalid entry_price",
+                        )
                         continue
                     direction = action
                     order_entry = float(raw_entry)
                     if direction == "LONG" and not (stop_loss < order_entry < take_profit):
                         logger.warning(f"[TradeManager] Пропуск {symbol} (LONG): нарушена геометрия SL < Entry < TP.")
+                        self._record_signal_audit(
+                            now=now,
+                            sig=sig,
+                            ticker=ticker,
+                            symbol=symbol,
+                            action=action,
+                            direction=direction,
+                            decision="REJECTED",
+                            rejection_reason="INVALID_GEOMETRY",
+                            detail="Violated SL < Entry < TP",
+                        )
                         continue
                     if direction == "SHORT" and not (take_profit < order_entry < stop_loss):
                         logger.warning(f"[TradeManager] Пропуск {symbol} (SHORT): нарушена геометрия TP < Entry < SL.")
+                        self._record_signal_audit(
+                            now=now,
+                            sig=sig,
+                            ticker=ticker,
+                            symbol=symbol,
+                            action=action,
+                            direction=direction,
+                            decision="REJECTED",
+                            rejection_reason="INVALID_GEOMETRY",
+                            detail="Violated TP < Entry < SL",
+                        )
                         continue
                 else:
                     # WAIT_PULLBACK
                     if not _is_valid_price(pullback_entry):
                         logger.warning(f"[TradeManager] Пропуск {symbol} (WAIT_PULLBACK): невалидный pullback_entry.")
+                        self._record_signal_audit(
+                            now=now,
+                            sig=sig,
+                            ticker=ticker,
+                            symbol=symbol,
+                            action=action,
+                            decision="REJECTED",
+                            rejection_reason="INVALID_GEOMETRY",
+                            detail="Invalid pullback_entry",
+                        )
                         continue
                     ref_entry = float(raw_entry) if _is_valid_price(raw_entry) else float(pullback_entry)
                     if take_profit > ref_entry:
@@ -1024,14 +1316,46 @@ class TradeManager:
                         direction = "SHORT"
                     else:
                         logger.warning(f"[TradeManager] Пропуск {symbol} (WAIT_PULLBACK): TP равен entry_price.")
+                        self._record_signal_audit(
+                            now=now,
+                            sig=sig,
+                            ticker=ticker,
+                            symbol=symbol,
+                            action=action,
+                            decision="REJECTED",
+                            rejection_reason="INVALID_GEOMETRY",
+                            detail="TP equals entry_price",
+                        )
                         continue
 
                     order_entry = float(pullback_entry)
                     if direction == "LONG" and not (stop_loss < order_entry < take_profit):
                         logger.warning(f"[TradeManager] Пропуск {symbol} (WAIT_PULLBACK LONG): нарушена геометрия SL < Limit < TP.")
+                        self._record_signal_audit(
+                            now=now,
+                            sig=sig,
+                            ticker=ticker,
+                            symbol=symbol,
+                            action=action,
+                            direction=direction,
+                            decision="REJECTED",
+                            rejection_reason="INVALID_GEOMETRY",
+                            detail="Violated SL < Limit < TP",
+                        )
                         continue
                     if direction == "SHORT" and not (take_profit < order_entry < stop_loss):
                         logger.warning(f"[TradeManager] Пропуск {symbol} (WAIT_PULLBACK SHORT): нарушена геометрия TP < Limit < SL.")
+                        self._record_signal_audit(
+                            now=now,
+                            sig=sig,
+                            ticker=ticker,
+                            symbol=symbol,
+                            action=action,
+                            direction=direction,
+                            decision="REJECTED",
+                            rejection_reason="INVALID_GEOMETRY",
+                            detail="Violated TP < Limit < SL",
+                        )
                         continue
 
                 # Проверка новостного фильтра
@@ -1040,6 +1364,17 @@ class TradeManager:
                     if blocked:
                         msg = f"[NEWS BLOCK] {symbol} ({action}): {news_reason}"
                         logger.info(msg)
+                        self._record_signal_audit(
+                            now=now,
+                            sig=sig,
+                            ticker=ticker,
+                            symbol=symbol,
+                            action=action,
+                            direction=direction,
+                            decision="REJECTED",
+                            rejection_reason="NEWS_BLOCKED",
+                            detail=news_reason,
+                        )
                         events.append(
                             _make_event(
                                 "SIGNAL_BLOCKED_NEWS",
@@ -1067,6 +1402,17 @@ class TradeManager:
                         logger.warning(
                             f"[TradeManager] Пропуск {symbol} (WAIT_PULLBACK SHORT): дистанция SL - Limit "
                             f"({stop_loss - order_entry:.{decimals}f}) <= spread ({spread_price:.{decimals}f})."
+                        )
+                        self._record_signal_audit(
+                            now=now,
+                            sig=sig,
+                            ticker=ticker,
+                            symbol=symbol,
+                            action=action,
+                            direction=direction,
+                            decision="REJECTED",
+                            rejection_reason="INVALID_GEOMETRY",
+                            detail="SL - Limit <= spread",
                         )
                         continue
                     # Лимитка исполняется строго по limit_price -> риск = |limit_price - stop_loss| без +spread
@@ -1134,6 +1480,17 @@ class TradeManager:
                         reject_reason = "Рассчитанный лот <= 0"
                     msg = f"[RISK REJECT] {symbol} ({action}): {reject_reason}"
                     logger.info(msg)
+                    self._record_signal_audit(
+                        now=now,
+                        sig=sig,
+                        ticker=ticker,
+                        symbol=symbol,
+                        action=action,
+                        direction=direction,
+                        decision="REJECTED",
+                        rejection_reason=reject_reason,
+                        detail=reject_reason,
+                    )
                     events.append(
                         _make_event(
                             "SIGNAL_REJECTED_RISK",
@@ -1195,6 +1552,38 @@ class TradeManager:
                         actual_risk_pips = (
                             _to_optional_float(order_res.get("risk_pips")) or sl_pips
                         ) if isinstance(order_res, dict) else sl_pips
+                        planned_risk_usd = (
+                            _to_optional_float(order_res.get("planned_risk_usd"))
+                            if isinstance(order_res, dict)
+                            else None
+                        )
+                        if planned_risk_usd is None:
+                            planned_risk_usd = round(float(risk_amount), 2)
+                        actual_risk_usd = (
+                            _to_optional_float(order_res.get("actual_risk_usd"))
+                            if isinstance(order_res, dict)
+                            else None
+                        )
+                        if actual_risk_usd is None:
+                            actual_risk_usd = round(float(actual_risk), 2)
+                        actual_spread_pips = (
+                            _to_optional_float(order_res.get("actual_spread_pips"))
+                            if isinstance(order_res, dict)
+                            else None
+                        )
+                        if actual_spread_pips is None:
+                            actual_spread_pips = round(float(spread_pips), 4)
+                        slippage_pips = (
+                            _to_optional_float(order_res.get("slippage_pips"))
+                            if isinstance(order_res, dict)
+                            else None
+                        )
+                        if slippage_pips is None:
+                            slippage_pips = round(
+                                ((order_entry - actual_entry) if direction == "LONG" else (actual_entry - order_entry))
+                                / pip_size,
+                                4,
+                            )
 
                         msg = (
                             f"[MARKET] Открыт {direction} {symbol} @ {actual_entry:.{decimals}f} | "
@@ -1202,6 +1591,15 @@ class TradeManager:
                             f"Лот: {actual_lot:.2f} | Риск: ${actual_risk:.2f} ({actual_risk_pips:.1f}p)"
                         )
                         logger.info(msg)
+                        self._record_signal_audit(
+                            now=now,
+                            sig=sig,
+                            ticker=ticker,
+                            symbol=symbol,
+                            action=action,
+                            direction=direction,
+                            decision="ACCEPTED",
+                        )
                         events.append(
                             _make_event(
                                 "ORDER_FILLED",
@@ -1218,8 +1616,12 @@ class TradeManager:
                                     "lots": actual_lot,
                                     "lot_size": actual_lot,
                                     "risk_amount": actual_risk,
+                                    "planned_risk_usd": planned_risk_usd,
+                                    "actual_risk_usd": actual_risk_usd,
+                                    "actual_spread_pips": actual_spread_pips,
+                                    "slippage_pips": slippage_pips,
                                     "risk_pips": actual_risk_pips,
-                                    "spread_pips": spread_pips,
+                                    "spread_pips": actual_spread_pips,
                                     "reason": sig.get("reason") or "Market entry",
                                     "order": order_res,
                                 },
@@ -1251,6 +1653,15 @@ class TradeManager:
                             f"Лот: {lot_size:.2f} | TTL до {expires_at.strftime('%H:%M UTC')}"
                         )
                         logger.info(msg)
+                        self._record_signal_audit(
+                            now=now,
+                            sig=sig,
+                            ticker=ticker,
+                            symbol=symbol,
+                            action=action,
+                            direction=direction,
+                            decision="ACCEPTED",
+                        )
                         events.append(
                             _make_event(
                                 "ORDER_PLACED",
@@ -1285,6 +1696,17 @@ class TradeManager:
                 except Exception as exc:
                     err_msg = f"[ERROR] Ошибка выставления {action} {symbol}: {exc}"
                     logger.error(err_msg)
+                    self._record_signal_audit(
+                        now=now,
+                        sig=sig,
+                        ticker=ticker,
+                        symbol=symbol,
+                        action=action,
+                        direction=direction,
+                        decision="REJECTED",
+                        rejection_reason="ORDER_ERROR",
+                        detail=str(exc),
+                    )
                     events.append(
                         _make_event(
                             "ORDER_ERROR",
@@ -1900,7 +2322,7 @@ class TradeManager:
                 )
 
             # 3. Повторно проверяем Kill-Switch после сопровождения позиций (на случай закрытия по SL)
-            events.extend(self._maybe_trigger_kill_switch(now))
+            events.extend(self._maybe_trigger_kill_switch(now, retry_paused_pending=False))
             return events
 
     def emergency_close_all(self, now_utc: Optional[datetime] = None) -> List[Dict[str, Any]]:

@@ -36,11 +36,19 @@ class DataProvider:
         mt5_bridge_port: Optional[int] = None,
         utc_offset_ttl_sec: Optional[float] = None,
     ):
+        from mt5_bridge import get_mt5_lock
+
         self.pairs = pairs or config.FOREX_PAIRS
         self.source = (source or getattr(config, "DATA_SOURCE", "yfinance")).strip().lower()
         self.mt5_broker = mt5_broker
         self.mt5_bridge_host = mt5_bridge_host
         self.mt5_bridge_port = mt5_bridge_port
+        broker_lock = getattr(mt5_broker, "_ipc_lock", None) if mt5_broker is not None else None
+        self._ipc_lock = (
+            broker_lock
+            if broker_lock is not None
+            else get_mt5_lock(bridge_host=self.mt5_bridge_host, bridge_port=self.mt5_bridge_port)
+        )
         self._mt5_symbol_cache: Optional[List[str]] = None
         self._mt5_utc_offset_hours: Optional[float] = None
         self._mt5_utc_offset_cached_at: Optional[float] = None
@@ -113,7 +121,7 @@ class DataProvider:
         from mt5_bridge import get_mt5_module, is_mt5_bridge_mode
 
         mt5 = get_mt5_module(bridge_host=self.mt5_bridge_host, bridge_port=self.mt5_bridge_port)
-        with config.MT5_IPC_LOCK:
+        with self._ipc_lock:
             if mt5.terminal_info() is None:
                 if is_mt5_bridge_mode(bridge_host=self.mt5_bridge_host):
                     ok = mt5.initialize()
@@ -193,7 +201,7 @@ class DataProvider:
 
         # 1. Сначала пробуем probe_symbol (быстрый путь без лишних резолвов)
         if probe_symbol:
-            with config.MT5_IPC_LOCK:
+            with self._ipc_lock:
                 measured = _try_tick_offset(probe_symbol)
             if measured is not None:
                 return _commit_offset(measured, f"по тику {probe_symbol}")
@@ -207,7 +215,7 @@ class DataProvider:
             if resolved and resolved not in candidates:
                 candidates.append(resolved)
 
-        with config.MT5_IPC_LOCK:
+        with self._ipc_lock:
             for sym in candidates:
                 if sym == probe_symbol:
                     continue
@@ -256,7 +264,7 @@ class DataProvider:
                 base = strip_broker_suffix(ticker)
                 pre_visible: Optional[bool] = None
                 try:
-                    with config.MT5_IPC_LOCK:
+                    with self._ipc_lock:
                         pre_info = mt5.symbol_info(base)
                         if pre_info is not None:
                             pre_visible = bool(getattr(pre_info, "visible", True))
@@ -267,7 +275,7 @@ class DataProvider:
                     return None, False
                 return sym, (pre_visible is False)
 
-        with config.MT5_IPC_LOCK:
+        with self._ipc_lock:
             if not self._mt5_symbol_cache:
                 syms = mt5.symbols_get()
                 if syms:
@@ -504,7 +512,7 @@ class DataProvider:
         for poll_idx in range(max(1, int(max_polls))):
             still_waiting: List[str] = []
             for sym in pending:
-                with config.MT5_IPC_LOCK:
+                with self._ipc_lock:
                     info = mt5.symbol_info(sym)
                     is_vis = bool(getattr(info, "visible", False)) if info is not None else False
                     rates = mt5.copy_rates_from_pos(sym, mt5_tf, 0, min_bars) if is_vis else None
@@ -528,7 +536,7 @@ class DataProvider:
         m15_tf = getattr(mt5, "TIMEFRAME_M15", None)
         if m15_tf is None:
             return None
-        with config.MT5_IPC_LOCK:
+        with self._ipc_lock:
             m15_rates = mt5.copy_rates_from_pos(broker_sym, m15_tf, 0, 8)
         if m15_rates is None or len(m15_rates) == 0:
             return None
@@ -591,7 +599,7 @@ class DataProvider:
                 if was_newly_selected:
                     newly_selected_syms.append(broker_sym)
                 else:
-                    with config.MT5_IPC_LOCK:
+                    with self._ipc_lock:
                         info = mt5.symbol_info(broker_sym)
                         if info is not None and not getattr(info, "visible", True):
                             mt5.symbol_select(broker_sym, True)
@@ -626,14 +634,14 @@ class DataProvider:
 
                 df = None
                 for read_attempt in range(attempts):
-                    with config.MT5_IPC_LOCK:
+                    with self._ipc_lock:
                         # Берём с pos=0 и отрезаем ТОЛЬКО действительно незакрытый бар по истинному UTC
                         rates = mt5.copy_rates_from_pos(broker_sym, mt5_tf, 0, fetch_count)
 
                     if rates is None or len(rates) < lookback:
                         got = 0 if rates is None else len(rates)
                         if read_attempt + 1 < attempts:
-                            with config.MT5_IPC_LOCK:
+                            with self._ipc_lock:
                                 mt5.symbol_select(broker_sym, True)
                             if retry_delay_sec > 0.0:
                                 time.sleep(retry_delay_sec)
@@ -686,7 +694,7 @@ class DataProvider:
                                             f"[MT5] {broker_sym}: H1 ({h1_last} UTC) отстаёт от M15 ({m15_last} UTC) "
                                             f"на {lag_h:.2f} торг.ч — повторный запрос ({read_attempt + 1}/{attempts})..."
                                         )
-                                        with config.MT5_IPC_LOCK:
+                                        with self._ipc_lock:
                                             mt5.symbol_select(broker_sym, True)
                                         if retry_delay_sec > 0.0:
                                             time.sleep(retry_delay_sec)
@@ -705,7 +713,7 @@ class DataProvider:
                         if not is_fresh:
                             if read_attempt + 1 < attempts:
                                 # Даём терминалу время на синхронизацию кэша и пробуем прочитать ещё раз
-                                with config.MT5_IPC_LOCK:
+                                with self._ipc_lock:
                                     mt5.symbol_select(broker_sym, True)
                                 if retry_delay_sec > 0.0:
                                     time.sleep(max(retry_delay_sec, 0.7))

@@ -169,10 +169,34 @@ class PaperBroker(BaseBroker):
     ) -> None:
         self._db = db if db is not None else TradeDatabase()
         self._quote_provider = quote_provider
+        self._last_quotes: Dict[str, Dict[str, float]] = {}
 
     @property
     def db(self) -> TradeDatabase:
         return self._db
+
+    @staticmethod
+    def _compute_position_unrealized_pnl(
+        pos: Dict[str, Any],
+        quote: Optional[Dict[str, Any]],
+    ) -> Optional[float]:
+        if not quote:
+            return None
+        try:
+            is_long = str(pos["direction"]).upper() == "LONG"
+            mark_px = float(quote["bid"] if is_long else quote["ask"])
+            entry_px = float(pos["entry_price"])
+            initial_risk = abs(entry_px - float(pos["initial_sl"]))
+            if not (math.isfinite(mark_px) and math.isfinite(entry_px) and math.isfinite(initial_risk)):
+                return None
+            if initial_risk <= 1e-12:
+                return None
+            diff = (mark_px - entry_px) if is_long else (entry_px - mark_px)
+            risk_amt = float(pos.get("risk_amount") or 0.0)
+            upnl = (diff / initial_risk) * risk_amt
+            return round(upnl, 2) if math.isfinite(upnl) else None
+        except Exception:
+            return None
 
     def get_account_info(self) -> Dict[str, Any]:
         state = self._db.get_account_state()
@@ -370,6 +394,8 @@ class PaperBroker(BaseBroker):
         for ticker in tickers:
             if ticker in raw_quotes and raw_quotes[ticker] is not None:
                 normalized[ticker] = self._normalize_quote(ticker, raw_quotes[ticker])
+        if normalized:
+            self._last_quotes.update(normalized)
         return normalized
 
     def place_market_order(
@@ -838,7 +864,25 @@ class PaperBroker(BaseBroker):
         }
 
     def get_open_positions(self) -> List[Dict[str, Any]]:
-        return self._db.get_open_positions()
+        positions = self._db.get_open_positions()
+        if not positions:
+            return []
+        quotes: Dict[str, Dict[str, float]] = dict(self._last_quotes)
+        if self._quote_provider is not None:
+            try:
+                tickers = list(dict.fromkeys(str(p["ticker"]) for p in positions if p.get("ticker")))
+                if tickers:
+                    quotes.update(self.get_quotes(tickers))
+            except Exception:
+                pass
+        enriched: List[Dict[str, Any]] = []
+        for pos in positions:
+            item = dict(pos)
+            upnl = self._compute_position_unrealized_pnl(item, quotes.get(str(item.get("ticker", ""))))
+            if upnl is not None:
+                item["unrealized_pnl"] = upnl
+            enriched.append(item)
+        return enriched
 
     def get_pending_orders(self) -> List[Dict[str, Any]]:
         return self._db.get_pending_orders()

@@ -18,8 +18,11 @@ RUN pip install --no-cache-dir \
     "pandas>=2.2.0,<4.0.0" \
     "requests>=2.32.0" \
     "yfinance>=0.2.50" \
-    "mt5linux>=0.1.9" \
-    "rpyc>=5.3.0"
+    "rpyc==5.3.1"
+
+# mt5linux==0.1.9 имеет устаревшие жёсткие requires_dist (rpyc==5.0.1, numpy==1.21.4, requests==2.26.0),
+# поэтому ставится отдельным шагом с --no-deps поверх закреплённого rpyc==5.3.1.
+RUN pip install --no-cache-dir --no-deps "mt5linux==0.1.9"
 
 COPY config.py market_regime.py data_provider.py mt5_bridge.py \
      storage.py broker.py mt5_broker.py risk_manager.py \

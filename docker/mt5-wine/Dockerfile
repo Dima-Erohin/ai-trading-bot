@@ -6,7 +6,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
     DISPLAY=:99 \
     WINEDEBUG=-all \
     WINEARCH=win64 \
-    WINEPREFIX=/mt5/wineprefix
+    WINEPREFIX=/mt5/wineprefix \
+    MT5_PIP_SPECS="MetaTrader5==5.0.45 rpyc==5.3.1 numpy==1.26.4" \
+    MT5_NO_DEPS_PIP_SPECS="mt5linux==0.1.9"
 
 # Установка Wine (64+32 bit для установщика MT5), Xvfb и базовых утилит без GUI-оболочки
 RUN dpkg --add-architecture i386 && \
@@ -36,7 +38,7 @@ RUN mkdir -p /opt/installers /mt5 && \
 COPY docker/mt5-wine/mt5_rpyc_server.py /opt/mt5_rpyc_server.py
 COPY docker/mt5-wine/healthcheck.py /opt/healthcheck.py
 COPY docker/mt5-wine/entrypoint.sh /usr/local/bin/mt5-entrypoint.sh
-RUN chmod +x /usr/local/bin/mt5-entrypoint.sh
+RUN sed -i 's/\r$//' /usr/local/bin/mt5-entrypoint.sh && chmod +x /usr/local/bin/mt5-entrypoint.sh
 
 EXPOSE 18812
 

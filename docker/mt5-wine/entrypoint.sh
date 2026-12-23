@@ -29,9 +29,10 @@ if [ ! -f "$WINE_PY" ]; then
     wine /opt/installers/python-installer.exe /quiet InstallAllUsers=1 PrependPath=1 TargetDir="C:\\Python311" Include_test=0
     wineserver -w || true
 
-    echo "[mt5-wine] Установка MetaTrader5 + rpyc + mt5linux в Wine Python..."
+    echo "[mt5-wine] Установка закреплённых версий MetaTrader5 + rpyc + numpy в Wine Python..."
     wine "$WINE_PY" -m pip install --upgrade pip
-    wine "$WINE_PY" -m pip install --no-cache-dir MetaTrader5 rpyc mt5linux numpy
+    wine "$WINE_PY" -m pip install --no-cache-dir MetaTrader5==5.0.45 rpyc==5.3.1 numpy==1.26.4
+    wine "$WINE_PY" -m pip install --no-cache-dir --no-deps mt5linux==0.1.9
 fi
 
 # 2. Первичная установка MetaTrader 5 (если ещё не установлен в volume /mt5/terminal)

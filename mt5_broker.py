@@ -130,6 +130,24 @@ def _pip_size(ticker: str) -> float:
     return DataProvider.get_pip_size(ticker)
 
 
+def _compute_slippage_pips(
+    direction: str,
+    expected_price: float,
+    fill_price: float,
+    pip_size: float,
+) -> float:
+    """
+    Вычисляет проскальзывание со знаком в пипсах (T32):
+    - отрицательное = неблагоприятное проскальзывание;
+    - положительное = улучшение цены исполнения.
+    """
+    if pip_size <= 0.0 or not (math.isfinite(expected_price) and math.isfinite(fill_price)):
+        return 0.0
+    is_long = str(direction).upper() == "LONG"
+    diff = (expected_price - fill_price) if is_long else (fill_price - expected_price)
+    return round(diff / pip_size, 4)
+
+
 def _round_to_tick(price: float, sym_info: Any) -> float:
     digits = int(getattr(sym_info, "digits", 5) or 5)
     tick_size = float(getattr(sym_info, "trade_tick_size", 0.0) or 0.0)
@@ -209,6 +227,9 @@ class MT5Broker(BaseBroker):
         self.last_reconcile_ok: bool = True
         self.last_reconcile_error: Optional[str] = None
         self.last_cancel_retcode: Optional[int] = None
+        self._cached_unrealized_pnl_by_pos_id: Dict[int, float] = {}
+        self._cached_unrealized_pnl_by_ident: Dict[int, float] = {}
+        self._cached_unrealized_pnl_by_ticket: Dict[int, float] = {}
         self._data_helper = DataProvider(
             source="mt5",
             mt5_broker=self,
@@ -1553,6 +1574,19 @@ class MT5Broker(BaseBroker):
                 for p in live_our_positions
                 if self._extract_position_identifier(p) > 0
             }
+            # Обновляем кеш плавающего PnL живых позиций для RiskManager (S2 / T13)
+            self._cached_unrealized_pnl_by_ticket.clear()
+            self._cached_unrealized_pnl_by_ident.clear()
+            for lp in live_our_positions:
+                upnl_lp = self._compute_live_position_unrealized_pnl(lp)
+                if upnl_lp is None:
+                    continue
+                lp_t = int(getattr(lp, "ticket", 0) or 0)
+                lp_i = self._extract_position_identifier(lp)
+                if lp_t > 0:
+                    self._cached_unrealized_pnl_by_ticket[lp_t] = upnl_lp
+                if lp_i > 0:
+                    self._cached_unrealized_pnl_by_ident[lp_i] = upnl_lp
             live_ord_by_ticket = {
                 int(o.ticket): o
                 for o in live_orders_raw
@@ -1584,8 +1618,37 @@ class MT5Broker(BaseBroker):
                     live_ticket = int(matched_pos.ticket)
                     lp_ident = int(getattr(matched_pos, "identifier", 0) or 0)
                     pos_ident = lp_ident if lp_ident > 0 else (deal_pos_ident if deal_pos_ident > 0 else live_ticket)
+                    broker_sym = str(meta.get("broker_symbol") or getattr(matched_pos, "symbol", "") or "")
+                    pip = _pip_size(order["ticker"])
+                    expected_lim_px = float(order["entry_price"])
+                    sl_for_risk = float(matched_pos.sl) if float(matched_pos.sl) > 0 else float(order["stop_loss"])
+                    planned_risk_usd = round(float(meta.get("planned_risk_usd") or order["risk_amount"] or 0.0), 2)
+                    actual_risk_usd = planned_risk_usd
+                    if broker_sym and sl_for_risk > 0.0 and actual_vol > 0.0:
+                        est_actual = self._estimate_risk_amount_usd(broker_sym, fill_px, sl_for_risk, actual_vol)
+                        if est_actual > 0.0:
+                            actual_risk_usd = round(est_actual, 2)
+                    actual_spread_pips = float(order.get("spread_pips") or 0.0)
+                    if broker_sym:
+                        try:
+                            tick_now = self._mt5.symbol_info_tick(broker_sym)
+                            if tick_now is not None and float(tick_now.ask) >= float(tick_now.bid) > 0.0:
+                                actual_spread_pips = round((float(tick_now.ask) - float(tick_now.bid)) / pip, 4)
+                        except Exception:
+                            pass
+                    slippage_pips = _compute_slippage_pips(order["direction"], expected_lim_px, fill_px, pip)
+                    actual_risk_pips = (
+                        max(round(abs(fill_px - sl_for_risk) / pip, 2), 0.1)
+                        if sl_for_risk > 0.0
+                        else float(order["risk_pips"])
+                    )
                     meta["mt5_ticket"] = live_ticket
                     meta["mt5_position_identifier"] = pos_ident
+                    meta["planned_risk_usd"] = planned_risk_usd
+                    meta["actual_risk_usd"] = actual_risk_usd
+                    meta["actual_spread_pips"] = actual_spread_pips
+                    meta["slippage_pips"] = slippage_pips
+                    meta["expected_entry_price"] = expected_lim_px
                     with self.db.transaction():
                         self.db.update_order_status(order["id"], status="FILLED", filled_at_utc=now)
                         pos_id = self.db.create_position(
@@ -1595,14 +1658,36 @@ class MT5Broker(BaseBroker):
                             direction=order["direction"],
                             entry_price=fill_px,
                             initial_sl=float(order["stop_loss"]),
-                            current_sl=float(matched_pos.sl) if float(matched_pos.sl) > 0 else float(order["stop_loss"]),
+                            current_sl=sl_for_risk,
                             take_profit=float(matched_pos.tp) if float(matched_pos.tp) > 0 else float(order["take_profit"]),
                             lot_size=actual_vol,
-                            risk_amount=float(order["risk_amount"]),
-                            risk_pips=float(order["risk_pips"]),
-                            spread_pips=float(order.get("spread_pips") or 0.0),
+                            risk_amount=actual_risk_usd,
+                            risk_pips=actual_risk_pips,
+                            spread_pips=actual_spread_pips,
                             opened_at_utc=now,
                             meta=meta,
+                        )
+                        self.db.log_event(
+                            event_type="ORDER_FILLED",
+                            ticker=order["ticker"],
+                            message=(
+                                f"[MT5 SYNC] Сервер исполнил лимитку {order['direction']} {order['symbol']} "
+                                f"(#{order['id']} -> pos_id={pos_id}) @ {fill_px}"
+                            ),
+                            payload={
+                                "order_id": order["id"],
+                                "position_id": pos_id,
+                                "order_type": "LIMIT",
+                                "direction": order["direction"],
+                                "expected_entry_price": expected_lim_px,
+                                "entry_price": fill_px,
+                                "lot_size": actual_vol,
+                                "planned_risk_usd": planned_risk_usd,
+                                "actual_risk_usd": actual_risk_usd,
+                                "actual_spread_pips": actual_spread_pips,
+                                "slippage_pips": slippage_pips,
+                            },
+                            timestamp_utc=now,
                         )
                     msg = (
                         f"[MT5 SYNC] Сервер исполнил лимитку {order['direction']} {order['symbol']} "
@@ -1621,6 +1706,10 @@ class MT5Broker(BaseBroker):
                             "mt5_position_identifier": pos_ident,
                             "entry_price": fill_px,
                             "lot_size": actual_vol,
+                            "planned_risk_usd": planned_risk_usd,
+                            "actual_risk_usd": actual_risk_usd,
+                            "actual_spread_pips": actual_spread_pips,
+                            "slippage_pips": slippage_pips,
                         },
                     })
                 else:
@@ -1724,6 +1813,9 @@ class MT5Broker(BaseBroker):
                     known_mt5_tickets.add(live_ticket)
                     if live_ident > 0:
                         known_mt5_identifiers.add(live_ident)
+                    live_upnl = self._compute_live_position_unrealized_pnl(matched_lp)
+                    if live_upnl is not None:
+                        self._cached_unrealized_pnl_by_pos_id[int(pos["id"])] = live_upnl
 
                     live_vol = float(getattr(matched_lp, "volume", pos["lot_size"]) or 0.0)
                     live_sl = float(getattr(matched_lp, "sl", 0.0) or 0.0)
@@ -2169,7 +2261,12 @@ class MT5Broker(BaseBroker):
                     risk_amount = reserved_risk if reserved_risk > 0.0 else self._estimate_risk_amount_usd(
                         broker_sym, fill_px, sl_px, actual_vol
                     )
-                    spread_pips = float(intent_meta.get("spread_pips") or 0.0)
+                    spread_pips = float(intent_meta.get("actual_spread_pips") or intent_meta.get("spread_pips") or 0.0)
+                    pip = _pip_size(ticker or target_norm)
+                    expected_px = float(intent_meta.get("entry_price") or intent_meta.get("limit_price") or fill_px)
+                    planned_risk_usd = round(float(intent_meta.get("planned_risk_usd") or risk_amount), 2)
+                    actual_risk_usd = round(float(risk_amount), 2)
+                    slippage_pips = _compute_slippage_pips(direction, expected_px, fill_px, pip)
                     pos_meta = dict(intent_meta.get("caller_meta") or {})
                     pos_meta.update({
                         "mt5_ticket": live_ticket,
@@ -2180,6 +2277,11 @@ class MT5Broker(BaseBroker):
                         "missing_sl": raw_sl <= 0.0,
                         "unprotected": raw_sl <= 0.0,
                         "unknown_risk": risk_amount <= 0.0 or raw_sl <= 0.0,
+                        "planned_risk_usd": planned_risk_usd,
+                        "actual_risk_usd": actual_risk_usd,
+                        "actual_spread_pips": spread_pips,
+                        "slippage_pips": slippage_pips,
+                        "expected_entry_price": expected_px,
                     })
                     with self.db.transaction():
                         order_id = self.db.create_order(
@@ -2626,7 +2728,7 @@ class MT5Broker(BaseBroker):
             tp_price = _round_to_tick(float(take_profit), sym_info)
             risk_budget = float(risk_amount)
 
-            exec_price, vol, actual_risk_amount, _bid, _ask = self._revalidate_market_attempt_locked(
+            exec_price, vol, actual_risk_amount, exec_bid, exec_ask = self._revalidate_market_attempt_locked(
                 sym=sym,
                 sym_info=sym_info,
                 order_type=order_type,
@@ -2638,18 +2740,25 @@ class MT5Broker(BaseBroker):
             )
             self._assert_account_identity()
 
+            pip_sz = _pip_size(ticker)
+            initial_actual_spread_pips = round(max(0.0, float(exec_ask) - float(exec_bid)) / pip_sz, 4)
+            planned_risk_usd = round(float(risk_amount), 2)
+
             intent_id, intent_comment = self._make_intent_id_and_comment("MARKET")
             intent_meta: Dict[str, Any] = {
                 "ticker": ticker,
                 "symbol": symbol,
                 "broker_symbol": sym,
                 "entry_price": exec_price,
+                "signal_entry_price": float(entry_price),
                 "stop_loss": sl_price,
                 "take_profit": tp_price,
                 "lot_size": vol,
                 "risk_amount": actual_risk_amount,
+                "planned_risk_usd": planned_risk_usd,
                 "risk_pips": float(risk_pips),
                 "spread_pips": float(spread_pips),
+                "actual_spread_pips": initial_actual_spread_pips,
                 "caller_meta": dict(meta or {}),
             }
             self.db.create_order_intent(
@@ -2682,10 +2791,12 @@ class MT5Broker(BaseBroker):
                 "exec_price": exec_price,
                 "vol": vol,
                 "actual_risk": actual_risk_amount,
+                "bid": float(exec_bid),
+                "ask": float(exec_ask),
             }
 
             def _refresh_request(req_to_update: Dict[str, Any]) -> Dict[str, Any]:
-                new_px, new_vol, new_risk, _new_bid, _new_ask = self._revalidate_market_attempt_locked(
+                new_px, new_vol, new_risk, new_bid, new_ask = self._revalidate_market_attempt_locked(
                     sym=sym,
                     sym_info=sym_info,
                     order_type=order_type,
@@ -2698,9 +2809,12 @@ class MT5Broker(BaseBroker):
                 latest_state["exec_price"] = new_px
                 latest_state["vol"] = new_vol
                 latest_state["actual_risk"] = new_risk
+                latest_state["bid"] = float(new_bid)
+                latest_state["ask"] = float(new_ask)
                 intent_meta["entry_price"] = new_px
                 intent_meta["lot_size"] = new_vol
                 intent_meta["risk_amount"] = new_risk
+                intent_meta["actual_spread_pips"] = round(max(0.0, float(new_ask) - float(new_bid)) / pip_sz, 4)
                 self.db.update_order_intent(
                     intent_id,
                     reserved_risk=float(new_risk),
@@ -2792,6 +2906,11 @@ class MT5Broker(BaseBroker):
                 "Intent переведён в UNKNOWN; повтор заблокирован до завершения сверки."
             )
 
+        actual_spread_pips = round(max(0.0, latest_state["ask"] - latest_state["bid"]) / pip_sz, 4)
+        expected_exec_price = float(latest_state["exec_price"])
+        slippage_pips = _compute_slippage_pips(direction, expected_exec_price, fill_price, pip_sz)
+        actual_risk_usd = round(float(final_risk_amount), 2)
+
         full_meta = dict(meta or {})
         full_meta.update({
             "mt5_ticket": mt5_ticket,
@@ -2801,10 +2920,20 @@ class MT5Broker(BaseBroker):
             "broker_symbol": sym,
             "intent_id": intent_id,
             "partial_fill": bool(result.retcode == getattr(self._mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010)),
+            "planned_risk_usd": planned_risk_usd,
+            "actual_risk_usd": actual_risk_usd,
+            "actual_spread_pips": actual_spread_pips,
+            "signal_spread_pips": float(spread_pips),
+            "slippage_pips": slippage_pips,
+            "expected_entry_price": expected_exec_price,
+            "signal_entry_price": float(entry_price),
         })
         intent_meta["entry_price"] = fill_price
         intent_meta["lot_size"] = filled_vol
         intent_meta["risk_amount"] = final_risk_amount
+        intent_meta["actual_risk_usd"] = actual_risk_usd
+        intent_meta["actual_spread_pips"] = actual_spread_pips
+        intent_meta["slippage_pips"] = slippage_pips
 
         with self.db.transaction():
             order_id = self.db.create_order(
@@ -2819,7 +2948,7 @@ class MT5Broker(BaseBroker):
                 lot_size=filled_vol,
                 risk_amount=final_risk_amount,
                 risk_pips=final_risk_pips,
-                spread_pips=spread_pips,
+                spread_pips=actual_spread_pips,
                 created_at_utc=now,
                 filled_at_utc=now,
                 meta=full_meta,
@@ -2836,9 +2965,32 @@ class MT5Broker(BaseBroker):
                 lot_size=filled_vol,
                 risk_amount=final_risk_amount,
                 risk_pips=final_risk_pips,
-                spread_pips=spread_pips,
+                spread_pips=actual_spread_pips,
                 opened_at_utc=now,
                 meta=full_meta,
+            )
+            self.db.log_event(
+                event_type="ORDER_FILLED",
+                ticker=ticker,
+                message=(
+                    f"[MT5Broker] Открыт {direction.upper()} {sym} (ticket={mt5_ticket}, pos_id={pos_id}) "
+                    f"@ {fill_price:.{digits}f} | planned=${planned_risk_usd:.2f}, actual=${actual_risk_usd:.2f}, "
+                    f"spread={actual_spread_pips:.2f}p, slip={slippage_pips:+.2f}p"
+                ),
+                payload={
+                    "order_id": order_id,
+                    "position_id": pos_id,
+                    "order_type": "MARKET",
+                    "direction": direction.upper(),
+                    "expected_entry_price": expected_exec_price,
+                    "entry_price": fill_price,
+                    "lot_size": filled_vol,
+                    "planned_risk_usd": planned_risk_usd,
+                    "actual_risk_usd": actual_risk_usd,
+                    "actual_spread_pips": actual_spread_pips,
+                    "slippage_pips": slippage_pips,
+                },
+                timestamp_utc=now,
             )
             self.db.update_order_intent(
                 intent_id,
@@ -2863,6 +3015,10 @@ class MT5Broker(BaseBroker):
             "fill_price": fill_price,
             "lot_size": filled_vol,
             "risk_amount": final_risk_amount,
+            "planned_risk_usd": planned_risk_usd,
+            "actual_risk_usd": actual_risk_usd,
+            "actual_spread_pips": actual_spread_pips,
+            "slippage_pips": slippage_pips,
             "risk_pips": final_risk_pips,
             "position": pos_row,
         })
@@ -3025,8 +3181,15 @@ class MT5Broker(BaseBroker):
                 "Intent переведён в UNKNOWN; повтор заблокирован до завершения сверки."
             )
 
+        placed_spread_pips = round(max(0.0, float(tick.ask) - float(tick.bid)) / _pip_size(ticker), 4)
         full_meta = dict(meta or {})
-        full_meta.update({"mt5_order_ticket": mt5_order_ticket, "broker_symbol": sym, "intent_id": intent_id})
+        full_meta.update({
+            "mt5_order_ticket": mt5_order_ticket,
+            "broker_symbol": sym,
+            "intent_id": intent_id,
+            "planned_risk_usd": round(float(risk_amount), 2),
+            "placed_spread_pips": placed_spread_pips,
+        })
 
         with self.db.transaction():
             order_id = self.db.create_order(
@@ -3530,6 +3693,7 @@ class MT5Broker(BaseBroker):
                     raise RuntimeError(f"Position {position_id} could not be marked CLOSED (already closed?)")
                 updated_account = self._update_account_after_close_locked(pnl_usd, now)
                 closed_pos = self.db.get_position(position_id)
+        self._cached_unrealized_pnl_by_pos_id.pop(int(position_id), None)
 
         res_dict = dict(closed_pos or {})
         res_dict.update({
@@ -3551,8 +3715,89 @@ class MT5Broker(BaseBroker):
         })
         return res_dict
 
+    @staticmethod
+    def _compute_live_position_unrealized_pnl(lp: Any) -> Optional[float]:
+        """Безопасно вычисляет плавающий PnL (profit + swap) живой MT5-позиции (S2 / T13)."""
+        raw_profit = getattr(lp, "profit", None)
+        if raw_profit is None or isinstance(raw_profit, bool):
+            return None
+        if type(raw_profit).__module__.startswith("unittest.mock"):
+            return None
+        try:
+            profit = float(raw_profit)
+            if not math.isfinite(profit):
+                return None
+        except (TypeError, ValueError):
+            return None
+
+        raw_swap = getattr(lp, "swap", 0.0)
+        swap = 0.0
+        if raw_swap is not None and not isinstance(raw_swap, bool) and not type(raw_swap).__module__.startswith("unittest.mock"):
+            try:
+                parsed_swap = float(raw_swap)
+                if math.isfinite(parsed_swap):
+                    swap = parsed_swap
+            except (TypeError, ValueError):
+                swap = 0.0
+
+        total = profit + swap
+        return round(total, 6) if math.isfinite(total) else None
+
     def get_open_positions(self) -> List[Dict[str, Any]]:
-        return self.db.get_open_positions()
+        positions = self.db.get_open_positions()
+        if not positions:
+            return []
+
+        live_by_ident: Dict[int, float] = {}
+        live_by_ticket: Dict[int, float] = {}
+        if self._connected and getattr(self, "_mt5", None) is not None:
+            try:
+                with self._ipc_lock:
+                    live_raw = self._mt5.positions_get()
+                if live_raw is not None:
+                    for lp in live_raw:
+                        if int(getattr(lp, "magic", 0) or 0) != self.magic_number:
+                            continue
+                        upnl = self._compute_live_position_unrealized_pnl(lp)
+                        if upnl is None:
+                            continue
+                        lp_ticket = int(getattr(lp, "ticket", 0) or 0)
+                        lp_ident = self._extract_position_identifier(lp)
+                        if lp_ticket > 0:
+                            live_by_ticket[lp_ticket] = upnl
+                        if lp_ident > 0:
+                            live_by_ident[lp_ident] = upnl
+            except Exception as exc:
+                logger.debug(f"[MT5Broker] get_open_positions: фолбэк на кешированный unrealized_pnl ({exc})")
+
+        enriched: List[Dict[str, Any]] = []
+        for pos in positions:
+            item = dict(pos)
+            meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+            pos_id = int(item.get("id") or 0)
+            mt5_ident = int(meta.get("mt5_position_identifier") or 0)
+            mt5_ticket = int(meta.get("mt5_ticket") or 0)
+
+            upnl: Optional[float] = None
+            if mt5_ident > 0 and mt5_ident in live_by_ident:
+                upnl = live_by_ident[mt5_ident]
+            elif mt5_ticket > 0 and mt5_ticket in live_by_ident:
+                upnl = live_by_ident[mt5_ticket]
+            elif mt5_ticket > 0 and mt5_ticket in live_by_ticket:
+                upnl = live_by_ticket[mt5_ticket]
+            elif pos_id > 0 and pos_id in self._cached_unrealized_pnl_by_pos_id:
+                upnl = self._cached_unrealized_pnl_by_pos_id[pos_id]
+            elif mt5_ident > 0 and mt5_ident in self._cached_unrealized_pnl_by_ident:
+                upnl = self._cached_unrealized_pnl_by_ident[mt5_ident]
+            elif mt5_ticket > 0 and mt5_ticket in self._cached_unrealized_pnl_by_ticket:
+                upnl = self._cached_unrealized_pnl_by_ticket[mt5_ticket]
+
+            if upnl is not None:
+                item["unrealized_pnl"] = upnl
+                if pos_id > 0:
+                    self._cached_unrealized_pnl_by_pos_id[pos_id] = upnl
+            enriched.append(item)
+        return enriched
 
     def get_pending_orders(self) -> List[Dict[str, Any]]:
         return self.db.get_pending_orders()

@@ -11,7 +11,11 @@ tqdm>=4.66.0
 yfinance>=0.2.50
 requests>=2.32.0
 
-# Optional:
+# Optional (pinned transport versions for MT5 / RPyC parity):
 # modal>=1.0.0             # Serverless GPU deploy (Modal.com L4)
-# MetaTrader5>=5.0.45      # Native MT5 on Windows (Python 3.11/3.12)
-# mt5linux>=0.1.9          # Headless Linux MT5 RPyC bridge (Docker+Wine)
+# MetaTrader5==5.0.45      # Native MT5 on Windows (Python 3.11/3.12)
+# rpyc==5.3.1              # RPyC 5.x protocol compatible with mt5linux & Debian python3-rpyc
+#
+# Headless Linux MT5 RPyC bridge (Docker+Wine): # do NOT add to requirements.txt directly
+# (upstream requires_dist conflicts with rpyc/numpy/requests); install separately:
+# pip install --no-deps mt5linux==0.1.9

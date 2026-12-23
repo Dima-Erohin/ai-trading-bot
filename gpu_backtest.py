@@ -19,6 +19,7 @@ import hashlib
 import json
 import logging
 import math
+import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -307,6 +308,7 @@ def simulate_signal_on_future(
                 "holding_bars_15m": 0,
                 "risk_pips": round(planned_risk / pip, 2),
                 "spread_pips": round(entry_bar_spread / pip, 4),
+                "slippage_pips": round(max(0.0, float(slippage_pips)), 4),
                 "commission_r": 0.0,
                 "swap_r": 0.0,
                 "overnight_days": 0,
@@ -452,6 +454,7 @@ def simulate_signal_on_future(
         "holding_bars_15m": holding_bars,
         "risk_pips": round(initial_risk / pip, 2),
         "spread_pips": round(effective_entry_spread / pip, 4),
+        "slippage_pips": round(max(0.0, float(slippage_pips)), 4),
         "commission_r": round(comm_cost_r, 4),
         "swap_r": round(swap_cost_r, 4),
         "overnight_days": int(overnight_days),
@@ -518,10 +521,83 @@ class BacktestPortfolioEngine:
 
         self.active_sim_trades: List[Dict[str, Any]] = []
         self.closed_trades: List[Dict[str, Any]] = []
+        self.candidate_audit: List[Dict[str, Any]] = []
         self.daily_pnl_r: Dict[str, float] = {}
         self.consec_losses_by_day: Dict[str, int] = {}
         self.kill_switch_dates: set = set()
         self.daily_start_equity: Dict[str, float] = {}
+
+    @staticmethod
+    def _normalize_rejection_reason(raw_reason: str) -> str:
+        text = str(raw_reason or "").strip()
+        if not text:
+            return "REJECTED"
+        up = text.upper()
+        if up == "DAILY_KILL_SWITCH" or "KILL_SWITCH" in up:
+            return "EQUITY_KILL_SWITCH"
+        if up == "DUPLICATE_TICKER" or up == "DUPLICATE_SYMBOL":
+            return "DUPLICATE_SYMBOL"
+        if up.startswith("NEWS_BLOCKED"):
+            return "NEWS_BLOCKED"
+        if up == "SIMULATION_REJECTED":
+            return "INVALID_GEOMETRY"
+        if "ВАЛЮТ" in up or "КОРРЕЛЯЦ" in up or "CURRENCY_CORRELATION" in up or "CORRELAT" in up:
+            return "CURRENCY_CORRELATION"
+        if up in ("MAX_OPEN_POSITIONS", "MAX_TOTAL_OPEN_RISK", "DAILY_MAX_LOSS", "MAX_CONSECUTIVE_LOSSES", "INVALID_GEOMETRY"):
+            return up
+        return up
+
+    @staticmethod
+    def _infer_signal_direction(signal: Dict[str, Any]) -> str:
+        action = str(signal.get("action", "")).strip().upper()
+        if action in ("LONG", "SHORT"):
+            return action
+        tp_val = signal.get("take_profit")
+        ep_val = signal.get("entry_price")
+        if tp_val is not None and ep_val is not None:
+            try:
+                return "LONG" if float(tp_val) > float(ep_val) else "SHORT"
+            except (TypeError, ValueError):
+                pass
+        return ""
+
+    def record_candidate_audit(
+        self,
+        *,
+        signal: Dict[str, Any],
+        decision_time_utc: Any,
+        decision: str,
+        rejection_reason: str = "",
+        detail: str = "",
+    ) -> Dict[str, Any]:
+        """Записывает кандидата, дошедшего до портфельного фильтра, с итоговым решением и причиной (T31)."""
+        t_naive = _to_naive_ts(decision_time_utc)
+        t_iso = t_naive.to_pydatetime().replace(tzinfo=timezone.utc).isoformat()
+        action = str(signal.get("action", "")).strip().upper()
+        direction = self._infer_signal_direction(signal)
+        raw_rank = signal.get("screener_rank", signal.get("rank"))
+        rank_val = int(raw_rank) if raw_rank is not None else None
+        rrr_raw = (
+            signal.get("pullback_rrr")
+            if action == "WAIT_PULLBACK" and signal.get("pullback_rrr") is not None
+            else signal.get("risk_reward_ratio")
+        )
+        norm_reason = self._normalize_rejection_reason(rejection_reason) if decision == "REJECTED" else ""
+        rec = sanitize_for_json({
+            "decision_ts_utc": t_iso,
+            "ticker": str(signal.get("ticker", "")),
+            "symbol": str(signal.get("symbol") or signal.get("ticker", "")),
+            "screener_rank": rank_val,
+            "action": action,
+            "direction": direction,
+            "confidence_score": float(signal.get("confidence_score", 0.0) or 0.0),
+            "rrr": float(rrr_raw or 0.0),
+            "decision": str(decision).upper(),
+            "rejection_reason": norm_reason,
+            "rejection_detail": str(detail or rejection_reason or "") if decision == "REJECTED" else "",
+        })
+        self.candidate_audit.append(rec)
+        return rec
 
     def to_checkpoint_state(self) -> Dict[str, Any]:
         """Сериализует полное состояние портфеля (активные позиции, лимитки, дневное состояние)."""
@@ -732,6 +808,7 @@ class BacktestPortfolioEngine:
                         "closed_at_utc": str(t_naive),
                         "exit_price": round(exit_px, 5),
                         "exit_reason": "REVERSAL",
+                        "slippage_pips": round(max(0.0, float(slippage_pips)), 4),
                         "commission_r": round(comm_cost_r, 4),
                         "swap_r": round(swap_cost_r, 4),
                         "overnight_days": int(overnight_days),
@@ -819,7 +896,15 @@ class BacktestPortfolioEngine:
         sym = signal["ticker"]
         ok, reason = self.can_open_trade(sym, decision_time_utc)
         if not ok:
-            return {"accepted": False, "reason": reason, "trade": None}
+            norm_reason = self._normalize_rejection_reason(reason)
+            self.record_candidate_audit(
+                signal=signal,
+                decision_time_utc=decision_time_utc,
+                decision="REJECTED",
+                rejection_reason=norm_reason,
+                detail=reason,
+            )
+            return {"accepted": False, "reason": norm_reason, "trade": None}
 
         trade = simulate_signal_on_future(
             signal=signal,
@@ -837,13 +922,25 @@ class BacktestPortfolioEngine:
             return_unfilled=True,
         )
         if trade is None:
-            return {"accepted": False, "reason": "SIMULATION_REJECTED", "trade": None}
+            self.record_candidate_audit(
+                signal=signal,
+                decision_time_utc=decision_time_utc,
+                decision="REJECTED",
+                rejection_reason="INVALID_GEOMETRY",
+                detail="SIMULATION_REJECTED",
+            )
+            return {"accepted": False, "reason": "INVALID_GEOMETRY", "trade": None}
 
         if extra_fields:
             trade.update(extra_fields)
         trade["risk_pct"] = self.risk_per_trade_pct
 
         self.active_sim_trades.append(trade)
+        self.record_candidate_audit(
+            signal=signal,
+            decision_time_utc=decision_time_utc,
+            decision="ACCEPTED",
+        )
         return {"accepted": True, "reason": "OK", "trade": trade}
 
     def flush_remaining(self) -> List[Dict[str, Any]]:
@@ -947,6 +1044,191 @@ def compute_run_signature(
         "max_hold_hours": float(config.MAX_HOLD_HOURS),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def write_candidate_audit(records: Sequence[Dict[str, Any]], out_dir: Path) -> Path:
+    """Сохраняет полный журнал кандидатов и причин отклонений в candidates.jsonl и candidates.csv (T31)."""
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    jsonl_path = out_path / "candidates.jsonl"
+    with jsonl_path.open("w", encoding="utf-8") as fh:
+        for rec in records:
+            fh.write(json.dumps(sanitize_for_json(rec), ensure_ascii=False) + "\n")
+    if records:
+        pd.DataFrame([sanitize_for_json(r) for r in records]).to_csv(out_path / "candidates.csv", index=False)
+    return jsonl_path
+
+
+def get_git_commit(repo_dir: Optional[Path] = None) -> str:
+    """Безопасно возвращает SHA текущего git-коммита (фолбэк: 'unknown') (T33)."""
+    cwd = str(repo_dir or config.BASE_DIR)
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        commit = (proc.stdout or "").strip()
+        if proc.returncode == 0 and commit:
+            return commit
+    except Exception:
+        pass
+    return "unknown"
+
+
+def _hash_file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def describe_model_weights(model_ref: Optional[Any]) -> Dict[str, Any]:
+    """
+    Возвращает воспроизводимое описание весов модели (T33):
+    - для локального файла или директории: путь, размер и SHA-256 хэш весов;
+    - для строкового идентификатора (HuggingFace repo/name[@revision]): identifier + revision.
+    """
+    if model_ref is None or not str(model_ref).strip():
+        return {"identifier": "unknown", "path": "", "source": "unknown", "revision": None, "sha256": None}
+
+    raw = str(model_ref).strip()
+    p = Path(raw)
+    if p.is_file():
+        return {
+            "identifier": p.name,
+            "path": str(p),
+            "source": "local_file",
+            "revision": None,
+            "size_bytes": int(p.stat().st_size),
+            "sha256": _hash_file_sha256(p),
+        }
+    if p.is_dir():
+        weight_exts = {".safetensors", ".bin", ".pt", ".pth", ".onnx"}
+        candidates = sorted(
+            f for f in p.rglob("*") if f.is_file() and (f.suffix.lower() in weight_exts or f.name == "config.json")
+        )
+        if not candidates:
+            candidates = sorted(f for f in p.rglob("*") if f.is_file())
+        h = hashlib.sha256()
+        total_bytes = 0
+        rel_files: List[str] = []
+        for fpath in candidates:
+            rel = fpath.relative_to(p).as_posix()
+            rel_files.append(rel)
+            total_bytes += int(fpath.stat().st_size)
+            h.update(rel.encode("utf-8"))
+            h.update(b":")
+            h.update(_hash_file_sha256(fpath).encode("utf-8"))
+            h.update(b"\n")
+        return {
+            "identifier": p.name,
+            "path": str(p),
+            "source": "local_dir",
+            "revision": None,
+            "files": rel_files,
+            "size_bytes": total_bytes,
+            "sha256": h.hexdigest() if candidates else None,
+        }
+
+    revision: Optional[str] = None
+    if "@" in raw:
+        _, rev = raw.rsplit("@", 1)
+        revision = rev.strip() or None
+    return {
+        "identifier": raw,
+        "path": raw,
+        "source": "model_id",
+        "revision": revision,
+        "sha256": None,
+    }
+
+
+def build_run_metadata(
+    *,
+    dataset_hash: str,
+    run_sig: str,
+    small_model_path: Optional[Any] = None,
+    base_model_path: Optional[Any] = None,
+    tokenizer_path: Optional[Any] = None,
+    commission_r: float = 0.0,
+    swap_r_per_day: float = 0.0,
+    slippage_pips: float = 0.3,
+    breakeven_trigger_r: float = config.BREAKEVEN_TRIGGER_R,
+    disable_breakeven: bool = False,
+    unconstrained: bool = False,
+    top_pct: float = 0.25,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    server_utc_offset_hours: float = 0.0,
+    exclude_classes: Sequence[str] = (),
+    enable_open_risk: bool = True,
+    enable_equity_kill_switch: bool = True,
+    enable_reversal: bool = True,
+    enable_news_filter: bool = False,
+    risk_per_trade_pct: float = config.RISK_PER_TRADE_PCT,
+    max_total_open_risk_pct: float = config.MAX_TOTAL_OPEN_RISK_PCT,
+    daily_max_loss_pct: float = config.DAILY_MAX_LOSS_PCT,
+    max_open_positions: int = config.MAX_OPEN_POSITIONS,
+    max_consecutive_losses: int = config.MAX_CONSECUTIVE_LOSSES,
+    reversal_consensus_threshold: float = config.REVERSAL_CONSENSUS_THRESHOLD,
+    scan_hours_utc: Sequence[int] = config.AI_SCAN_HOURS_UTC,
+    started_at_utc: Optional[str] = None,
+    mock_model: bool = False,
+    device: str = "auto",
+    git_commit: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Собирает полный воспроизводимый блок метаданных прогона бэктеста (T33)."""
+    started_iso = started_at_utc or datetime.now(timezone.utc).isoformat()
+    commit = git_commit if git_commit is not None else get_git_commit()
+    resolved_small = config.SMALL_MODEL_PATH if small_model_path is None else small_model_path
+    resolved_base = config.BASE_MODEL_PATH if base_model_path is None else base_model_path
+    resolved_tok = config.TOKENIZER_PATH if tokenizer_path is None else tokenizer_path
+
+    params = {
+        "commission_r": float(commission_r),
+        "swap_r_per_day": float(swap_r_per_day),
+        "slippage_pips": float(slippage_pips),
+        "breakeven_trigger_r": float(breakeven_trigger_r),
+        "disable_breakeven": bool(disable_breakeven),
+        "unconstrained": bool(unconstrained),
+        "top_pct": float(top_pct),
+        "start_date": start_date,
+        "end_date": end_date,
+        "server_utc_offset_hours": float(server_utc_offset_hours),
+        "exclude_classes": sorted(str(c).upper() for c in exclude_classes),
+        "enable_open_risk": bool(enable_open_risk),
+        "enable_equity_kill_switch": bool(enable_equity_kill_switch),
+        "enable_reversal": bool(enable_reversal),
+        "enable_news_filter": bool(enable_news_filter),
+        "risk_per_trade_pct": float(risk_per_trade_pct),
+        "max_total_open_risk_pct": float(max_total_open_risk_pct),
+        "daily_max_loss_pct": float(daily_max_loss_pct),
+        "max_open_positions": int(max_open_positions),
+        "max_consecutive_losses": int(max_consecutive_losses),
+        "reversal_consensus_threshold": float(reversal_consensus_threshold),
+        "scan_hours_utc": sorted(int(h) for h in scan_hours_utc),
+        "started_at_utc": started_iso,
+        "mock_model": bool(mock_model),
+        "device": str(device),
+    }
+
+    return sanitize_for_json({
+        "git_commit": commit,
+        "dataset_hash": str(dataset_hash or ""),
+        "run_sig": str(run_sig or ""),
+        "started_at_utc": started_iso,
+        "model_weights": {
+            "kronos_small": describe_model_weights(resolved_small),
+            "kronos_base": describe_model_weights(resolved_base),
+            "tokenizer": describe_model_weights(resolved_tok),
+        },
+        "params": params,
+    })
 
 
 def save_backtest_checkpoint(
@@ -1216,9 +1498,11 @@ def run_gpu_backtest(
     enable_news_filter: Optional[bool] = None,
 ) -> Dict[str, Any]:
     t_start = time.time()
+    started_at_utc = datetime.now(timezone.utc).isoformat()
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_file = out_dir / "checkpoint_trades.jsonl"
     slots_file = out_dir / "checkpoint_slots.json"
+    unconstrained_candidate_audit: List[Dict[str, Any]] = []
 
     # Сохраняем исходные пути и фильтры config и гарантированно восстанавливаем их в finally
     saved_paths = (config.SMALL_MODEL_PATH, config.BASE_MODEL_PATH, config.TOKENIZER_PATH)
@@ -1441,9 +1725,15 @@ def run_gpu_backtest(
                     step_trades.extend(reversed_step)
                     all_trades.extend(reversed_step)
 
+            rank_by_ticker = {
+                str(c.get("ticker", "")): idx
+                for idx, c in enumerate(top_candidates, 1)
+            }
             for sig in signals:
                 if sig["action"] not in ("LONG", "SHORT", "WAIT_PULLBACK"):
                     continue
+                if sig.get("rank") is None and sig.get("screener_rank") is None:
+                    sig["rank"] = rank_by_ticker.get(str(sig.get("ticker", "")))
                 sym = sig["ticker"]
                 df15 = data_15m.get(sym)
                 if df15 is None:
@@ -1475,6 +1765,23 @@ def run_gpu_backtest(
                         trade.update(extra_fields)
                         step_trades.append(trade)
                         all_trades.append(trade)
+                        unconstrained_candidate_audit.append(
+                            portfolio_engine.record_candidate_audit(
+                                signal=sig,
+                                decision_time_utc=t_utc,
+                                decision="ACCEPTED",
+                            )
+                        )
+                    else:
+                        unconstrained_candidate_audit.append(
+                            portfolio_engine.record_candidate_audit(
+                                signal=sig,
+                                decision_time_utc=t_utc,
+                                decision="REJECTED",
+                                rejection_reason="INVALID_GEOMETRY",
+                                detail="SIMULATION_REJECTED",
+                            )
+                        )
                 else:
                     portfolio_engine.submit_signal(
                         signal=sig,
@@ -1520,7 +1827,47 @@ def run_gpu_backtest(
                     new_closed_trades=flushed,
                 )
 
-        # 4. Итоговые аналитические таблицы
+        # 4. Итоговые аналитические таблицы и артефакты аудита/метаданных (T31, T33)
+        audit_records = unconstrained_candidate_audit if unconstrained else portfolio_engine.candidate_audit
+        write_candidate_audit(audit_records, out_dir)
+
+        run_metadata = build_run_metadata(
+            dataset_hash=dataset_hash,
+            run_sig=run_sig,
+            small_model_path=config.SMALL_MODEL_PATH,
+            base_model_path=config.BASE_MODEL_PATH,
+            tokenizer_path=config.TOKENIZER_PATH,
+            commission_r=commission_r,
+            swap_r_per_day=swap_r_per_day,
+            slippage_pips=slippage_pips,
+            breakeven_trigger_r=effective_be_r,
+            disable_breakeven=disable_breakeven,
+            unconstrained=unconstrained,
+            top_pct=top_pct,
+            start_date=start_date,
+            end_date=end_date,
+            server_utc_offset_hours=server_utc_offset_hours,
+            exclude_classes=sorted(active_exclude),
+            enable_open_risk=enable_open_risk,
+            enable_equity_kill_switch=enable_equity_kill_switch,
+            enable_reversal=enable_reversal,
+            enable_news_filter=effective_news_filter,
+            risk_per_trade_pct=portfolio_engine.risk_per_trade_pct,
+            max_total_open_risk_pct=portfolio_engine.max_total_open_risk_pct,
+            daily_max_loss_pct=portfolio_engine.daily_max_loss_pct,
+            max_open_positions=portfolio_engine.max_open_positions,
+            max_consecutive_losses=portfolio_engine.max_consecutive_losses,
+            reversal_consensus_threshold=portfolio_engine.reversal_consensus_threshold,
+            scan_hours_utc=sorted(scan_hours_set),
+            started_at_utc=started_at_utc,
+            mock_model=mock_model,
+            device=resolved_device,
+        )
+        (out_dir / "run_metadata.json").write_text(
+            json.dumps(run_metadata, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
         overall = aggregate_group_stats(all_trades)
         df_trades = pd.DataFrame(all_trades)
         df_by_symbol = build_breakdown_df(all_trades, "symbol")
@@ -1550,6 +1897,7 @@ def run_gpu_backtest(
             "unconstrained": unconstrained,
             "server_utc_offset_hours": server_utc_offset_hours,
             "scans_executed": len(decision_times),
+            "run_metadata": run_metadata,
             "overall": overall,
             "by_month": df_by_month.to_dict(orient="records") if not df_by_month.empty else [],
             "top_symbols": df_by_symbol.head(20).to_dict(orient="records") if not df_by_symbol.empty else [],
