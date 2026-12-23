@@ -158,6 +158,7 @@ def simulate_signal_on_future(
     max_hold_hours: float = config.MAX_HOLD_HOURS,
     swap_r_per_day: float = 0.0,
     point: Optional[float] = None,
+    return_unfilled: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """
     Консервативная симуляция LONG / SHORT / WAIT_PULLBACK на будущих 15m Bid-свечах (>= t):
@@ -241,12 +242,16 @@ def simulate_signal_on_future(
     fill_idx = 0
     if is_limit:
         filled = False
+        unfilled_reason = "UNFILLED_END_OF_DATA"
+        unfilled_ts: Optional[pd.Timestamp] = None
         # Прогресс 50% к TP считается от рыночной цены момента сигнала ref_entry (как в TradeManager)
         target_dist = (tp - ref_entry) if is_long else (ref_entry - tp)
         for i, row in enumerate(future_15m.itertuples(index=False)):
             bar_ts = pd.Timestamp(row.timestamps)
             if compute_trading_hours_between(dec_naive.to_pydatetime(), bar_ts.to_pydatetime()) >= limit_ttl_hours:
-                return None  # EXPIRED_TTL
+                unfilled_reason = "EXPIRED_TTL"
+                unfilled_ts = bar_ts
+                break
 
             bar_open = float(row.open)
             bar_hi = float(row.high)
@@ -257,7 +262,9 @@ def simulate_signal_on_future(
             if target_dist > 1e-12:
                 open_prog = ((bar_open - ref_entry) / target_dist) if is_long else ((ref_entry - (bar_open + bar_sp)) / target_dist)
                 if open_prog >= limit_cancel_progress_pct:
-                    return None  # MISSED_MOVE_50PCT
+                    unfilled_reason = "MISSED_MOVE_50PCT"
+                    unfilled_ts = bar_ts
+                    break
 
             # BUY LIMIT исполняется по Ask_low = Bid_low + spread <= limit_px; SELL LIMIT — по Bid_high >= limit_px
             if is_long and (bar_lo + bar_sp) <= limit_px:
@@ -272,9 +279,45 @@ def simulate_signal_on_future(
             if target_dist > 1e-12:
                 prog = ((bar_hi - ref_entry) / target_dist) if is_long else ((ref_entry - (bar_lo + bar_sp)) / target_dist)
                 if prog >= limit_cancel_progress_pct:
-                    return None  # MISSED_MOVE_50PCT
+                    unfilled_reason = "MISSED_MOVE_50PCT"
+                    unfilled_ts = bar_ts + pd.Timedelta(minutes=15)
+                    break
         if not filled:
-            return None
+            if not return_unfilled:
+                return None
+            if unfilled_ts is None:
+                unfilled_ts = pd.Timestamp(future_15m["timestamps"].iloc[-1]) + pd.Timedelta(minutes=15)
+            return {
+                "is_filled": False,
+                "status": "PENDING",
+                "decision_time_utc": str(dec_naive),
+                "opened_at_utc": None,
+                "closed_at_utc": str(unfilled_ts),
+                "expires_at_utc": str(unfilled_ts),
+                "ticker": ticker,
+                "symbol": signal.get("symbol", ticker),
+                "order_mode": "LIMIT",
+                "direction": direction,
+                "entry_price": round(limit_px, 5),
+                "stop_loss": round(sl, 5),
+                "take_profit": round(tp, 5),
+                "exit_price": None,
+                "exit_reason": unfilled_reason,
+                "breakeven_moved": False,
+                "holding_bars_15m": 0,
+                "risk_pips": round(planned_risk / pip, 2),
+                "spread_pips": round(entry_bar_spread / pip, 4),
+                "commission_r": 0.0,
+                "swap_r": 0.0,
+                "overnight_days": 0,
+                "pnl_pips": 0.0,
+                "pnl_r": 0.0,
+                "confidence_score": signal.get("confidence_score", 0.0),
+                "directional_consensus": signal.get("directional_consensus", 0.0),
+                "macro_r2": signal.get("macro_r2", 0.0),
+                "mae_atr_ratio": signal.get("mae_atr_ratio", 0.0),
+                "risk_reward_ratio": signal.get("risk_reward_ratio", 0.0),
+            }
         # Лимитный ордер исполняется по цене не хуже limit_px (Ask для LONG, Bid для SHORT)
         entry_exec = limit_px
         opened_at = pd.Timestamp(future_15m["timestamps"].iloc[fill_idx])
@@ -302,12 +345,13 @@ def simulate_signal_on_future(
     last_bar_sp = _get_bar_spread_price(len(future_15m) - 1)
     exit_price = float(last_row["close"]) if is_long else (float(last_row["close"]) + last_bar_sp)
     exit_reason = "END_OF_DATA"
-    closed_at = pd.Timestamp(last_row["timestamps"])
+    closed_at = pd.Timestamp(last_row["timestamps"]) + pd.Timedelta(minutes=15)
     holding_bars = len(future_15m) - fill_idx
 
     for j in range(fill_idx, len(future_15m)):
         row = future_15m.iloc[j]
         bar_ts = pd.Timestamp(row["timestamps"])
+        bar_end_ts = bar_ts + pd.Timedelta(minutes=15)
         holding_bars = j - fill_idx + 1
         op = float(row["open"])
         hi = float(row["high"])
@@ -316,7 +360,9 @@ def simulate_signal_on_future(
         bar_sp = _get_bar_spread_price(j)
         is_limit_fill_bar = is_limit and (j == fill_idx)
 
-        # Консервативно: SL проверяется РАНЬШЕ TP (с учётом Ask для SHORT и гэпа через SL!)
+        # Консервативно: SL проверяется РАНЬШЕ TP (с учётом Ask для SHORT и гэпа через SL!).
+        # Внутрибарное закрытие на M15-свече становится известно портфелю строго в bar_ts + 15m;
+        # исключение — только пробой уровня уже на Open самой свечи (bar_ts).
         if is_long:
             if not is_limit_fill_bar and op <= current_sl:
                 exit_price = op - slip_price
@@ -326,12 +372,17 @@ def simulate_signal_on_future(
             if lo <= current_sl:
                 exit_price = current_sl - slip_price
                 exit_reason = "BREAKEVEN" if be_moved else "SL"
+                closed_at = bar_end_ts
+                break
+            if not is_limit_fill_bar and op >= tp:
+                exit_price = tp
+                exit_reason = "TP"
                 closed_at = bar_ts
                 break
             if not is_limit_fill_bar and hi >= tp:
                 exit_price = tp
                 exit_reason = "TP"
-                closed_at = bar_ts
+                closed_at = bar_end_ts
                 break
         else:
             # SHORT закрывается по Ask = Bid + spread
@@ -346,19 +397,24 @@ def simulate_signal_on_future(
             if ask_hi >= current_sl:
                 exit_price = current_sl + slip_price
                 exit_reason = "BREAKEVEN" if be_moved else "SL"
+                closed_at = bar_end_ts
+                break
+            if not is_limit_fill_bar and ask_op <= tp:
+                exit_price = tp
+                exit_reason = "TP"
                 closed_at = bar_ts
                 break
             if not is_limit_fill_bar and ask_lo <= tp:
                 exit_price = tp
                 exit_reason = "TP"
-                closed_at = bar_ts
+                closed_at = bar_end_ts
                 break
 
-        # Time-Exit по истечении max_hold_hours ТОРГОВЫХ часов
+        # Time-Exit по истечении max_hold_hours ТОРГОВЫХ часов (исполняется по close бара -> bar_end_ts)
         if compute_trading_hours_between(opened_at.to_pydatetime(), bar_ts.to_pydatetime()) >= max_hold_hours:
             exit_price = (cl - slip_price) if is_long else (cl + bar_sp + slip_price)
             exit_reason = "TIME_EXIT"
-            closed_at = bar_ts
+            closed_at = bar_end_ts
             break
 
         # Перевод в безубыток при достижении +1.0R (строго ПОСЛЕ бара заполнения лимитки — без внутрибарного lookahead!)
@@ -379,6 +435,7 @@ def simulate_signal_on_future(
     pnl_r = round((pnl_price / initial_risk) - comm_cost_r - swap_cost_r, 4)
 
     return {
+        "is_filled": True,
         "decision_time_utc": str(dec_naive),
         "opened_at_utc": str(opened_at),
         "closed_at_utc": str(closed_at),
@@ -409,8 +466,577 @@ def simulate_signal_on_future(
 
 
 # ---------------------------------------------------------------------------
+# Каузальный портфельный движок бэктеста (паритет с Live / TradeManager)
+# ---------------------------------------------------------------------------
+
+def _to_naive_ts(dt: Any) -> pd.Timestamp:
+    ts = pd.Timestamp(dt)
+    if ts.tzinfo is not None:
+        return ts.tz_convert("UTC").tz_localize(None)
+    return ts
+
+
+class BacktestPortfolioEngine:
+    """
+    Каузальный портфельный движок риск-менеджмента для walk-forward бэктеста.
+    - Учитывает открытые позиции И ожидающие LIMIT-ордера (включая неисполненные до TTL/отмены).
+    - Завершает позиции строго в момент, когда закрытие становится известно портфелю (closed_at_utc <= t_dec).
+    """
+
+    def __init__(
+        self,
+        max_open_positions: int = config.MAX_OPEN_POSITIONS,
+        risk_per_trade_pct: float = config.RISK_PER_TRADE_PCT,
+        max_total_open_risk_pct: float = config.MAX_TOTAL_OPEN_RISK_PCT,
+        daily_max_loss_pct: float = config.DAILY_MAX_LOSS_PCT,
+        max_consecutive_losses: int = config.MAX_CONSECUTIVE_LOSSES,
+        risk_mgr: Optional[RiskManager] = None,
+        enable_open_risk: bool = True,
+        enable_equity_kill_switch: bool = True,
+        enable_reversal: bool = True,
+        reversal_consensus_threshold: float = config.REVERSAL_CONSENSUS_THRESHOLD,
+        news_filter: Optional[Any] = None,
+        enable_news_filter: Optional[bool] = None,
+        news_block_before_hours: float = config.NEWS_BLOCK_BEFORE_HOURS,
+        news_block_after_hours: float = config.NEWS_BLOCK_AFTER_HOURS,
+    ):
+        self.max_open_positions = int(max_open_positions)
+        self.risk_per_trade_pct = float(risk_per_trade_pct)
+        self.max_total_open_risk_pct = float(max_total_open_risk_pct)
+        self.daily_max_loss_pct = float(daily_max_loss_pct)
+        self.max_consecutive_losses = int(max_consecutive_losses)
+        self.risk_mgr = risk_mgr if risk_mgr is not None else RiskManager()
+
+        self.enable_open_risk = bool(enable_open_risk)
+        self.enable_equity_kill_switch = bool(enable_equity_kill_switch)
+        self.enable_reversal = bool(enable_reversal)
+        self.reversal_consensus_threshold = float(reversal_consensus_threshold)
+        self.news_filter = news_filter
+        self.enable_news_filter = (news_filter is not None) if enable_news_filter is None else bool(enable_news_filter)
+        self.news_block_before_hours = float(news_block_before_hours)
+        self.news_block_after_hours = float(news_block_after_hours)
+
+        self.active_sim_trades: List[Dict[str, Any]] = []
+        self.closed_trades: List[Dict[str, Any]] = []
+        self.daily_pnl_r: Dict[str, float] = {}
+        self.consec_losses_by_day: Dict[str, int] = {}
+        self.kill_switch_dates: set = set()
+        self.daily_start_equity: Dict[str, float] = {}
+
+    def to_checkpoint_state(self) -> Dict[str, Any]:
+        """Сериализует полное состояние портфеля (активные позиции, лимитки, дневное состояние)."""
+        return sanitize_for_json({
+            "active_sim_trades": list(self.active_sim_trades),
+            "daily_pnl_r": dict(self.daily_pnl_r),
+            "consec_losses_by_day": dict(self.consec_losses_by_day),
+            "kill_switch_dates": sorted(self.kill_switch_dates),
+            "daily_start_equity": dict(self.daily_start_equity),
+        })
+
+    def load_checkpoint_state(self, state: Optional[Dict[str, Any]]) -> None:
+        """Восстанавливает полное состояние портфеля из чекпоинта без обнуления активных позиций/лимиток."""
+        if not isinstance(state, dict):
+            return
+        self.active_sim_trades = [dict(tr) for tr in state.get("active_sim_trades", []) if isinstance(tr, dict)]
+        self.daily_pnl_r = {str(k): float(v) for k, v in (state.get("daily_pnl_r") or {}).items()}
+        self.consec_losses_by_day = {str(k): int(v) for k, v in (state.get("consec_losses_by_day") or {}).items()}
+        self.kill_switch_dates = {str(d) for d in (state.get("kill_switch_dates") or [])}
+        self.daily_start_equity = {str(k): float(v) for k, v in (state.get("daily_start_equity") or {}).items()}
+
+    def _record_closed_trade(self, tr: Dict[str, Any]) -> None:
+        self.closed_trades.append(tr)
+        c_day = _to_naive_ts(tr["closed_at_utc"]).strftime("%Y-%m-%d")
+        r_val = float(tr["pnl_r"])
+        self.daily_pnl_r[c_day] = self.daily_pnl_r.get(c_day, 0.0) + r_val
+        if r_val < -0.05:
+            self.consec_losses_by_day[c_day] = self.consec_losses_by_day.get(c_day, 0) + 1
+        elif r_val > 0.05:
+            self.consec_losses_by_day[c_day] = 0
+
+    @staticmethod
+    def _lookup_mark_price(
+        ticker: str,
+        mark_prices: Optional[Dict[str, Any]],
+    ) -> Optional[Tuple[float, float]]:
+        """Возвращает (bid, spread_price) для инструмента из словаря mark_prices."""
+        if not mark_prices:
+            return None
+        candidates = (ticker, strip_broker_suffix(ticker))
+        for key in candidates:
+            if key in mark_prices and mark_prices[key] is not None:
+                val = mark_prices[key]
+                if isinstance(val, (tuple, list)) and len(val) >= 2:
+                    return float(val[0]), max(0.0, float(val[1]))
+                if isinstance(val, dict):
+                    return float(val["bid"]), max(0.0, float(val.get("spread_price", 0.0)))
+                return float(val), 0.0
+        return None
+
+    def _compute_floating_pnl_pct(
+        self,
+        t_naive: pd.Timestamp,
+        mark_prices: Optional[Dict[str, Any]],
+    ) -> float:
+        """Вычисляет суммарный плавающий PnL (%) всех открытых на момент t_naive позиций."""
+        if not mark_prices:
+            return 0.0
+        open_pos, _ = self._split_active_at(t_naive)
+        total_floating_pct = 0.0
+        for tr in open_pos:
+            mp = self._lookup_mark_price(tr["ticker"], mark_prices)
+            if mp is None:
+                continue
+            bid, sp_price = mp
+            entry_px = float(tr["entry_price"])
+            sl_px = float(tr["stop_loss"])
+            pip = DataProvider.get_pip_size(tr["ticker"])
+            risk_pips = float(tr.get("risk_pips", 0.0) or 0.0)
+            init_risk = (risk_pips * pip) if risk_pips > 1e-9 else abs(entry_px - sl_px)
+            if init_risk <= 1e-12:
+                continue
+            is_long = tr.get("direction") == "LONG"
+            curr_exit = bid if is_long else (bid + sp_price)
+            pnl_price = (curr_exit - entry_px) if is_long else (entry_px - curr_exit)
+            unrealized_r = pnl_price / init_risk
+            tr_risk_pct = float(tr.get("risk_pct", self.risk_per_trade_pct))
+            total_floating_pct += unrealized_r * tr_risk_pct
+        return total_floating_pct
+
+    def advance_to(
+        self,
+        t_dec: Any,
+        mark_prices: Optional[Dict[str, Any]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Продвигает портфельные часы до t_dec (UTC):
+        - Закрывает все позиции и снимает истекшие/отменённые лимитки с closed_at_utc <= t_dec.
+        - Отменяет ожидающие LIMIT-ордера, попавшие в новостное окно (NewsFilter).
+        - Оценивает mark-to-market Equity Kill-Switch (плавающий + реализованный дневной PnL)
+          и при срабатывании блокирует день и отменяет ожидающие лимитки.
+        - Возвращает список вновь закрывшихся исполненных сделок на этом шаге.
+        """
+        t_naive = _to_naive_ts(t_dec)
+        t_utc = t_naive.to_pydatetime().replace(tzinfo=timezone.utc)
+        day_key = t_naive.strftime("%Y-%m-%d")
+
+        newly_closed: List[Dict[str, Any]] = []
+        still_active: List[Dict[str, Any]] = []
+        for tr in self.active_sim_trades:
+            closed_ts = _to_naive_ts(tr["closed_at_utc"])
+            if closed_ts <= t_naive:
+                if tr.get("is_filled", True):
+                    self._record_closed_trade(tr)
+                    newly_closed.append(tr)
+            else:
+                still_active.append(tr)
+        self.active_sim_trades = still_active
+
+        # NewsFilter: отменяем ожидающие (ещё не исполненные) LIMIT-ордера в новостном окне
+        if self.enable_news_filter and self.news_filter is not None and self.active_sim_trades:
+            open_pos, pending_ord = self._split_active_at(t_naive)
+            kept_pending: List[Dict[str, Any]] = []
+            for pend in pending_ord:
+                blocked, _ = self.news_filter.is_currency_blocked_by_news(
+                    pend["ticker"],
+                    now_utc=t_utc,
+                    before_hours=self.news_block_before_hours,
+                    after_hours=self.news_block_after_hours,
+                )
+                if not blocked:
+                    kept_pending.append(pend)
+            self.active_sim_trades = open_pos + kept_pending
+
+        # Equity Kill-Switch: mark-to-market оценка дневной просадки по открытым позициям
+        if self.enable_equity_kill_switch:
+            realized_pct = self.daily_pnl_r.get(day_key, 0.0) * self.risk_per_trade_pct
+            floating_pct = self._compute_floating_pnl_pct(t_naive, mark_prices)
+            if (realized_pct + floating_pct) <= -self.daily_max_loss_pct + 1e-9:
+                self.kill_switch_dates.add(day_key)
+                # При срабатывании Kill-Switch отменяем все ожидающие лимитки
+                open_pos, _ = self._split_active_at(t_naive)
+                self.active_sim_trades = open_pos
+
+        return newly_closed
+
+    def process_reversal_signals(
+        self,
+        signals: Sequence[Dict[str, Any]],
+        decision_time_utc: Any,
+        mark_prices: Optional[Dict[str, Any]] = None,
+        slippage_pips: float = 0.3,
+        commission_r: float = 0.0,
+        swap_r_per_day: float = 0.0,
+    ) -> List[Dict[str, Any]]:
+        """
+        Закрывает открытые позиции по встречному сигналу с консенсусом >= reversal_consensus_threshold
+        на текущем скане с причиной REVERSAL и пересчётом PnL (с учётом spread/slippage/commission/swap).
+        """
+        if not self.enable_reversal or not signals or not self.active_sim_trades:
+            return []
+
+        t_naive = _to_naive_ts(decision_time_utc)
+        reversed_trades: List[Dict[str, Any]] = []
+
+        for sig in signals:
+            action = sig.get("action")
+            if action not in ("LONG", "SHORT", "WAIT_PULLBACK"):
+                continue
+            consensus = float(sig.get("directional_consensus", 0.0) or 0.0)
+            if consensus < self.reversal_consensus_threshold:
+                continue
+            if action == "WAIT_PULLBACK":
+                tp_val = sig.get("take_profit")
+                ep_val = sig.get("entry_price")
+                if tp_val is None or ep_val is None:
+                    continue
+                sig_dir = "LONG" if float(tp_val) > float(ep_val) else "SHORT"
+            else:
+                sig_dir = action
+
+            sig_sym = strip_broker_suffix(sig["ticker"])
+            remaining: List[Dict[str, Any]] = []
+            for tr in self.active_sim_trades:
+                opened_raw = tr.get("opened_at_utc")
+                is_open_now = (
+                    bool(tr.get("is_filled", True))
+                    and opened_raw is not None
+                    and _to_naive_ts(opened_raw) <= t_naive
+                )
+                if is_open_now and strip_broker_suffix(tr["ticker"]) == sig_sym and tr.get("direction") != sig_dir:
+                    pip = DataProvider.get_pip_size(tr["ticker"])
+                    slip_price = max(0.0, float(slippage_pips)) * pip
+                    mp = self._lookup_mark_price(tr["ticker"], mark_prices)
+                    if mp is not None:
+                        bid, sp_price = mp
+                    else:
+                        bid = float(sig.get("entry_price", tr["entry_price"]))
+                        sp_price = float(tr.get("spread_pips", 0.0) or 0.0) * pip
+
+                    is_long = tr.get("direction") == "LONG"
+                    exit_px = (bid - slip_price) if is_long else (bid + sp_price + slip_price)
+                    entry_px = float(tr["entry_price"])
+                    sl_px = float(tr["stop_loss"])
+                    risk_pips = float(tr.get("risk_pips", 0.0) or 0.0)
+                    init_risk = (risk_pips * pip) if risk_pips > 1e-9 else abs(entry_px - sl_px)
+
+                    opened_ts = _to_naive_ts(opened_raw)
+                    overnight_days = max(0, (t_naive.date() - opened_ts.date()).days)
+                    comm_cost_r = float(commission_r)
+                    swap_cost_r = float(swap_r_per_day) * overnight_days
+                    pnl_price = (exit_px - entry_px) if is_long else (entry_px - exit_px)
+                    pnl_pips = round(pnl_price / pip, 2)
+                    pnl_r = round((pnl_price / max(init_risk, 1e-12)) - comm_cost_r - swap_cost_r, 4)
+
+                    closed_tr = dict(tr)
+                    closed_tr.update({
+                        "closed_at_utc": str(t_naive),
+                        "exit_price": round(exit_px, 5),
+                        "exit_reason": "REVERSAL",
+                        "commission_r": round(comm_cost_r, 4),
+                        "swap_r": round(swap_cost_r, 4),
+                        "overnight_days": int(overnight_days),
+                        "pnl_pips": pnl_pips,
+                        "pnl_r": pnl_r,
+                    })
+                    self._record_closed_trade(closed_tr)
+                    reversed_trades.append(closed_tr)
+                else:
+                    remaining.append(tr)
+            self.active_sim_trades = remaining
+
+        return reversed_trades
+
+    def _split_active_at(self, t_naive: pd.Timestamp) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+        """Разделяет active_sim_trades на открытые позиции и ожидающие лимитки на момент t_naive."""
+        open_positions: List[Dict[str, Any]] = []
+        pending_orders: List[Dict[str, Any]] = []
+        for tr in self.active_sim_trades:
+            opened_raw = tr.get("opened_at_utc")
+            is_filled = bool(tr.get("is_filled", True))
+            if is_filled and opened_raw is not None and _to_naive_ts(opened_raw) <= t_naive:
+                open_positions.append(tr)
+            else:
+                pending_orders.append(tr)
+        return open_positions, pending_orders
+
+    def can_open_trade(self, sym: str, decision_time_utc: Any) -> Tuple[bool, str]:
+        t_naive = _to_naive_ts(decision_time_utc)
+        t_utc = t_naive.to_pydatetime().replace(tzinfo=timezone.utc)
+        day_key = t_naive.strftime("%Y-%m-%d")
+
+        if day_key in self.kill_switch_dates:
+            return False, "DAILY_KILL_SWITCH"
+        max_loss_r = self.daily_max_loss_pct / max(self.risk_per_trade_pct, 0.1)
+        if self.daily_pnl_r.get(day_key, 0.0) <= -max_loss_r + 1e-9:
+            self.kill_switch_dates.add(day_key)
+            return False, "DAILY_MAX_LOSS"
+        if self.consec_losses_by_day.get(day_key, 0) >= self.max_consecutive_losses:
+            return False, "MAX_CONSECUTIVE_LOSSES"
+        if len(self.active_sim_trades) >= self.max_open_positions:
+            return False, "MAX_OPEN_POSITIONS"
+        if self.enable_open_risk:
+            current_open_risk = sum(
+                float(tr.get("risk_pct", self.risk_per_trade_pct))
+                for tr in self.active_sim_trades
+            )
+            if current_open_risk + self.risk_per_trade_pct > self.max_total_open_risk_pct + 1e-9:
+                return False, "MAX_TOTAL_OPEN_RISK"
+        if any(strip_broker_suffix(tr["ticker"]) == strip_broker_suffix(sym) for tr in self.active_sim_trades):
+            return False, "DUPLICATE_TICKER"
+        open_pos, pending_ord = self._split_active_at(t_naive)
+        open_refs = [{"ticker": tr["ticker"], "status": "OPEN"} for tr in open_pos]
+        pending_refs = [{"ticker": tr["ticker"], "status": "PENDING"} for tr in pending_ord]
+        corr_ok, corr_reason = self.risk_mgr.check_currency_correlation(sym, open_refs, pending_refs)
+        if not corr_ok:
+            return False, corr_reason or "CURRENCY_CORRELATION"
+        if self.enable_news_filter and self.news_filter is not None:
+            blocked, news_reason = self.news_filter.is_currency_blocked_by_news(
+                sym,
+                now_utc=t_utc,
+                before_hours=self.news_block_before_hours,
+                after_hours=self.news_block_after_hours,
+            )
+            if blocked:
+                return False, f"NEWS_BLOCKED: {news_reason}"
+        return True, "OK"
+
+    def submit_signal(
+        self,
+        signal: Dict[str, Any],
+        future_15m: pd.DataFrame,
+        decision_time_utc: datetime,
+        spread_pips: float,
+        slippage_pips: float = 0.3,
+        commission_r: float = 0.0,
+        limit_ttl_hours: float = config.LIMIT_ORDER_TTL_HOURS,
+        limit_cancel_progress_pct: float = config.LIMIT_CANCEL_PROGRESS_PCT,
+        breakeven_trigger_r: float = config.BREAKEVEN_TRIGGER_R,
+        max_hold_hours: float = config.MAX_HOLD_HOURS,
+        swap_r_per_day: float = 0.0,
+        point: Optional[float] = None,
+        extra_fields: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        sym = signal["ticker"]
+        ok, reason = self.can_open_trade(sym, decision_time_utc)
+        if not ok:
+            return {"accepted": False, "reason": reason, "trade": None}
+
+        trade = simulate_signal_on_future(
+            signal=signal,
+            future_15m=future_15m,
+            decision_time_utc=decision_time_utc,
+            spread_pips=spread_pips,
+            slippage_pips=slippage_pips,
+            commission_r=commission_r,
+            limit_ttl_hours=limit_ttl_hours,
+            limit_cancel_progress_pct=limit_cancel_progress_pct,
+            breakeven_trigger_r=breakeven_trigger_r,
+            max_hold_hours=max_hold_hours,
+            swap_r_per_day=swap_r_per_day,
+            point=point,
+            return_unfilled=True,
+        )
+        if trade is None:
+            return {"accepted": False, "reason": "SIMULATION_REJECTED", "trade": None}
+
+        if extra_fields:
+            trade.update(extra_fields)
+        trade["risk_pct"] = self.risk_per_trade_pct
+
+        self.active_sim_trades.append(trade)
+        return {"accepted": True, "reason": "OK", "trade": trade}
+
+    def flush_remaining(self) -> List[Dict[str, Any]]:
+        """Финализирует оставшиеся открытые позиции в конце бэктеста (неисполненные лимитки отбрасываются)."""
+        flushed: List[Dict[str, Any]] = []
+        for tr in self.active_sim_trades:
+            if tr.get("is_filled", True):
+                self._record_closed_trade(tr)
+                flushed.append(tr)
+        self.active_sim_trades = []
+        return flushed
+
+
+# ---------------------------------------------------------------------------
+# Сигнатура прогона, хэш датасета и сериализация чекпоинтов (T28 / Y-3)
+# ---------------------------------------------------------------------------
+
+def compute_dataset_hash(data_dir: Path) -> str:
+    """
+    Вычисляет детерминированный SHA-256 хэш версии исторических данных:
+    содержимое universe_manifest.json (если есть) + список CSV-файлов 1h/15m с их размерами и mtime.
+    """
+    h = hashlib.sha256()
+    d = Path(data_dir)
+    manifest_path = d / "universe_manifest.json"
+    if manifest_path.is_file():
+        h.update(b"manifest:")
+        h.update(manifest_path.read_bytes())
+
+    for sub in ("1h", "15m"):
+        sub_dir = d / sub
+        if not sub_dir.is_dir():
+            continue
+        for csv_path in sorted(sub_dir.glob("*.csv")):
+            st = csv_path.stat()
+            rec = f"{sub}/{csv_path.name}:{st.st_size}:{st.st_mtime_ns}\n"
+            h.update(rec.encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def compute_run_signature(
+    *,
+    top_pct: float,
+    scan_hours: Sequence[int],
+    start_date: Optional[str],
+    end_date: Optional[str],
+    weights_dir: Optional[Any],
+    disable_breakeven: bool,
+    unconstrained: bool,
+    server_utc_offset_hours: float,
+    exclude_classes: Sequence[str],
+    slippage_pips: float = 0.3,
+    commission_r: float = 0.0,
+    swap_r_per_day: float = 0.0,
+    breakeven_trigger_r: float = config.BREAKEVEN_TRIGGER_R,
+    dataset_hash: str = "",
+    enable_open_risk: bool = True,
+    enable_equity_kill_switch: bool = True,
+    enable_reversal: bool = True,
+    enable_news_filter: bool = False,
+    max_open_positions: int = config.MAX_OPEN_POSITIONS,
+    risk_per_trade_pct: float = config.RISK_PER_TRADE_PCT,
+    max_total_open_risk_pct: float = config.MAX_TOTAL_OPEN_RISK_PCT,
+    daily_max_loss_pct: float = config.DAILY_MAX_LOSS_PCT,
+    max_consecutive_losses: int = config.MAX_CONSECUTIVE_LOSSES,
+    reversal_consensus_threshold: float = config.REVERSAL_CONSENSUS_THRESHOLD,
+) -> str:
+    """Полная сигнатура прогона бэктеста: изменение любого влияющего параметра инвалидирует чекпоинт."""
+    payload = {
+        "top_pct": float(top_pct),
+        "scan_hours": sorted(int(h) for h in scan_hours),
+        "start_date": start_date,
+        "end_date": end_date,
+        "weights_dir": str(weights_dir or ""),
+        "disable_breakeven": bool(disable_breakeven),
+        "breakeven_trigger_r": float(breakeven_trigger_r),
+        "unconstrained": bool(unconstrained),
+        "offset": float(server_utc_offset_hours),
+        "exclude_classes": sorted(str(c).upper() for c in exclude_classes),
+        "slippage_pips": float(slippage_pips),
+        "commission_r": float(commission_r),
+        "swap_r_per_day": float(swap_r_per_day),
+        "dataset_hash": str(dataset_hash or ""),
+        "parity": {
+            "open_risk": bool(enable_open_risk),
+            "equity_kill_switch": bool(enable_equity_kill_switch),
+            "reversal": bool(enable_reversal),
+            "news_filter": bool(enable_news_filter),
+        },
+        "risk": {
+            "max_open_positions": int(max_open_positions),
+            "risk_per_trade_pct": float(risk_per_trade_pct),
+            "max_total_open_risk_pct": float(max_total_open_risk_pct),
+            "daily_max_loss_pct": float(daily_max_loss_pct),
+            "max_consecutive_losses": int(max_consecutive_losses),
+            "reversal_consensus_threshold": float(reversal_consensus_threshold),
+        },
+        "min_r2": float(config.MIN_MACRO_R2),
+        "min_vol_pct": float(getattr(config, "MIN_VOLATILITY_PERCENTILE", 0.0)),
+        "limit_ttl_hours": float(config.LIMIT_ORDER_TTL_HOURS),
+        "max_hold_hours": float(config.MAX_HOLD_HOURS),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+
+
+def save_backtest_checkpoint(
+    slots_file: Path,
+    ckpt_file: Path,
+    run_sig: str,
+    done_slots: set,
+    portfolio_engine: Optional[BacktestPortfolioEngine] = None,
+    new_closed_trades: Optional[List[Dict[str, Any]]] = None,
+    reset_trades_file: bool = False,
+) -> None:
+    """Атомарно сохраняет завершённые слоты, состояние портфеля и дописывает закрытые сделки."""
+    if reset_trades_file and ckpt_file.is_file():
+        ckpt_file.unlink()
+    if new_closed_trades:
+        with open(ckpt_file, "a", encoding="utf-8") as cf:
+            for tr in new_closed_trades:
+                cf.write(json.dumps(sanitize_for_json(tr), ensure_ascii=False) + "\n")
+    payload: Dict[str, Any] = {
+        "run_sig": run_sig,
+        "done_slots": sorted(done_slots),
+        "portfolio_state": portfolio_engine.to_checkpoint_state() if portfolio_engine is not None else None,
+    }
+    slots_file.write_text(json.dumps(sanitize_for_json(payload), ensure_ascii=False), encoding="utf-8")
+
+
+def load_backtest_checkpoint(
+    slots_file: Path,
+    ckpt_file: Path,
+    run_sig: str,
+    portfolio_engine: Optional[BacktestPortfolioEngine] = None,
+) -> Tuple[List[Dict[str, Any]], set, bool]:
+    """
+    Загружает чекпоинт, ТОЛЬКО если run_sig совпадает.
+    Восстанавливает завершённые сделки, done_slots и полное состояние portfolio_engine.
+    """
+    if not slots_file.is_file():
+        return [], set(), False
+    try:
+        slot_meta = json.loads(slots_file.read_text(encoding="utf-8"))
+        if slot_meta.get("run_sig") != run_sig:
+            logger.warning(
+                "Конфигурация запуска или датасет отличаются от старого чекпоинта "
+                f"(expected={run_sig}, found={slot_meta.get('run_sig')}) — стартуем с чистого листа."
+            )
+            return [], set(), False
+        done_slots = set(slot_meta.get("done_slots", []))
+        restored_trades: List[Dict[str, Any]] = []
+        if ckpt_file.is_file():
+            for line in ckpt_file.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    rec = json.loads(line)
+                    if rec.get("decision_time_utc") in done_slots:
+                        restored_trades.append(rec)
+        if portfolio_engine is not None:
+            portfolio_engine.load_checkpoint_state(slot_meta.get("portfolio_state"))
+            portfolio_engine.closed_trades = list(restored_trades)
+        logger.info(
+            f"Восстановлено {len(restored_trades)} сделок из чекпоинта "
+            f"({len(done_slots)} слотов, активных={len(portfolio_engine.active_sim_trades) if portfolio_engine else 0})."
+        )
+        return restored_trades, done_slots, True
+    except Exception as exc:
+        logger.warning(f"Не удалось загрузить чекпоинт ({exc}) — стартуем с чистого листа.")
+        return [], set(), False
+
+
+# ---------------------------------------------------------------------------
 # Агрегация статистики по парам, месяцам и рыночным циклам
 # ---------------------------------------------------------------------------
+
+def build_daily_returns_series(trades: List[Dict[str, Any]]) -> pd.Series:
+    """
+    Строит дневной ряд доходностей (в R) для расчёта Sharpe (T29 / Y-4):
+    объединяет календарь рабочих дней pd.bdate_range() с фактическими датами закрытия сделок
+    (включая воскресенье/субботу), чтобы ни одна сделка не выпадала из расчёта Sharpe
+    и всегда выполнялось sum(daily_returns) == sum(trades.pnl_r).
+    """
+    if not trades:
+        return pd.Series(dtype=np.float64)
+    ordered = sorted(trades, key=lambda t: str(t.get("closed_at_utc") or t.get("decision_time_utc") or ""))
+    rs = [float(t["pnl_r"]) for t in ordered]
+    close_dates = [pd.Timestamp(t["closed_at_utc"]).normalize() for t in ordered if t.get("closed_at_utc")]
+    if len(close_dates) != len(ordered) or not close_dates:
+        return pd.Series(dtype=np.float64)
+    s = pd.Series(rs, index=close_dates, dtype=np.float64).groupby(level=0).sum()
+    bcal = pd.bdate_range(start=min(close_dates), end=max(close_dates))
+    full_idx = bcal.union(s.index).sort_values()
+    return s.reindex(full_idx, fill_value=0.0)
+
 
 def aggregate_group_stats(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
     if not trades:
@@ -439,16 +1065,13 @@ def aggregate_group_stats(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
         peak = max(peak, cum)
         max_dd = max(max_dd, peak - cum)
 
-    # Дневной Sharpe по полному календарю рабочих дней (включая дни без сделок = 0.0R)
+    # Дневной Sharpe по календарю рабочих дней + фактическим датам закрытия (включая выходные)
     sharpe_daily = 0.0
     try:
-        close_dates = [pd.Timestamp(t["closed_at_utc"]).normalize() for t in ordered if t.get("closed_at_utc")]
-        if len(close_dates) == len(ordered) and len(close_dates) >= 2:
-            s = pd.Series(rs, index=close_dates).groupby(level=0).sum()
-            bcal = pd.bdate_range(start=min(close_dates), end=max(close_dates))
-            daily = s.reindex(bcal, fill_value=0.0)
+        daily = build_daily_returns_series(ordered)
+        if len(daily) >= 2:
             std_d = float(daily.std(ddof=1))
-            if len(daily) >= 2 and std_d > 1e-12:
+            if std_d > 1e-12:
                 sharpe_daily = round(float(daily.mean() / std_d * math.sqrt(252.0)), 2)
     except Exception:
         sharpe_daily = 0.0
@@ -586,6 +1209,11 @@ def run_gpu_backtest(
     unconstrained: bool = False,
     server_utc_offset_hours: float = 0.0,
     exclude_classes: Optional[Sequence[str]] = None,
+    enable_open_risk: bool = True,
+    enable_equity_kill_switch: bool = True,
+    enable_reversal: bool = True,
+    news_filter: Optional[Any] = None,
+    enable_news_filter: Optional[bool] = None,
 ) -> Dict[str, Any]:
     t_start = time.time()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -672,45 +1300,50 @@ def run_gpu_backtest(
             amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16)
             logger.info("Включен GPU autocast (torch.bfloat16).")
 
-        # Изоляция чекпоинтов по хэшу конфигурации, чтобы не склеивать разные запуски
-        run_sig = hashlib.sha256(json.dumps({
-            "top_pct": top_pct,
-            "scan_hours": sorted(scan_hours_set),
-            "start_date": start_date,
-            "end_date": end_date,
-            "weights_dir": str(weights_dir or ""),
-            "disable_breakeven": disable_breakeven,
-            "unconstrained": unconstrained,
-            "offset": server_utc_offset_hours,
-            "exclude_classes": sorted(active_exclude),
-            "min_r2": config.MIN_MACRO_R2,
-            "min_vol_pct": getattr(config, "MIN_VOLATILITY_PERCENTILE", 0.0),
-        }, sort_keys=True).encode("utf-8")).hexdigest()[:12]
-
-        all_trades: List[Dict[str, Any]] = []
-        done_slots: set = set()
-        if slots_file.is_file():
-            try:
-                slot_meta = json.loads(slots_file.read_text(encoding="utf-8"))
-                if slot_meta.get("run_sig") == run_sig:
-                    done_slots = set(slot_meta.get("done_slots", []))
-                    if ckpt_file.is_file():
-                        for line in ckpt_file.read_text(encoding="utf-8").splitlines():
-                            if line.strip():
-                                rec = json.loads(line)
-                                if rec.get("decision_time_utc") in done_slots:
-                                    all_trades.append(rec)
-                    logger.info(f"Восстановлено {len(all_trades)} сделок из чекпоинта ({len(done_slots)} слотов).")
-                else:
-                    logger.warning("Конфигурация запуска отличается от старого чекпоинта — стартуем с чистого листа.")
-            except Exception:
-                done_slots = set()
+        # Изоляция чекпоинтов по полной сигнатуре конфигурации и хэшу датасета (T28 / Y-3)
+        effective_be_r = 9999.0 if disable_breakeven else float(config.BREAKEVEN_TRIGGER_R)
+        effective_news_filter = (news_filter is not None) if enable_news_filter is None else bool(enable_news_filter)
+        dataset_hash = compute_dataset_hash(data_dir)
+        run_sig = compute_run_signature(
+            top_pct=top_pct,
+            scan_hours=sorted(scan_hours_set),
+            start_date=start_date,
+            end_date=end_date,
+            weights_dir=weights_dir,
+            disable_breakeven=disable_breakeven,
+            unconstrained=unconstrained,
+            server_utc_offset_hours=server_utc_offset_hours,
+            exclude_classes=sorted(active_exclude),
+            slippage_pips=slippage_pips,
+            commission_r=commission_r,
+            swap_r_per_day=swap_r_per_day,
+            breakeven_trigger_r=effective_be_r,
+            dataset_hash=dataset_hash,
+            enable_open_risk=enable_open_risk,
+            enable_equity_kill_switch=enable_equity_kill_switch,
+            enable_reversal=enable_reversal,
+            enable_news_filter=effective_news_filter,
+        )
 
         # Портфельный движок риск-менеджмента (паритет с продакшеном)
-        risk_mgr = RiskManager()
-        active_sim_trades: List[Dict[str, Any]] = []
-        daily_pnl_r: Dict[str, float] = {}
-        consec_losses_by_day: Dict[str, int] = {}
+        portfolio_engine = BacktestPortfolioEngine(
+            risk_mgr=RiskManager(),
+            enable_open_risk=enable_open_risk,
+            enable_equity_kill_switch=enable_equity_kill_switch,
+            enable_reversal=enable_reversal,
+            news_filter=news_filter,
+            enable_news_filter=effective_news_filter,
+        )
+
+        all_trades, done_slots, restored_ok = load_backtest_checkpoint(
+            slots_file=slots_file,
+            ckpt_file=ckpt_file,
+            run_sig=run_sig,
+            portfolio_engine=None if unconstrained else portfolio_engine,
+        )
+        if not restored_ok and ckpt_file.is_file():
+            # Не смешиваем старые сделки от несовместимого прогона с новым
+            ckpt_file.unlink()
 
         for step_idx, t_dec in enumerate(decision_times, 1):
             t_str = str(t_dec)
@@ -718,23 +1351,33 @@ def run_gpu_backtest(
                 continue
             t_np = np.datetime64(t_dec)
             t_utc = t_dec.to_pydatetime().replace(tzinfo=timezone.utc)
-            day_key = t_utc.strftime("%Y-%m-%d")
+
+            # Строим каузальные mark-to-market цены (< t_dec) для открытых позиций
+            mark_prices_t: Dict[str, Tuple[float, float]] = {}
+            if not unconstrained:
+                for tr_act in portfolio_engine.active_sim_trades:
+                    act_sym = tr_act["ticker"]
+                    df15_act = data_15m.get(act_sym)
+                    if df15_act is None:
+                        continue
+                    pos_act = int(np.searchsorted(ts_arr_15m[act_sym], t_np, side="left"))
+                    if pos_act > 0:
+                        last_row_act = df15_act.iloc[pos_act - 1]
+                        bid_now = float(last_row_act["close"])
+                        sym_meta_act = meta_by_sym.get(act_sym, {})
+                        pt_act = float(sym_meta_act.get("point") or 0.0)
+                        if pt_act > 0.0 and "spread" in df15_act.columns and math.isfinite(float(last_row_act["spread"])) and float(last_row_act["spread"]) > 0.0:
+                            sp_px_now = float(last_row_act["spread"]) * pt_act
+                        else:
+                            sp_px_now = resolve_instrument_spread_pips(act_sym, sym_meta_act) * DataProvider.get_pip_size(act_sym)
+                        mark_prices_t[act_sym] = (bid_now, sp_px_now)
 
             # Обновляем закрывшиеся к моменту t_dec активные сделки (для портфельного режима)
+            newly_closed_step: List[Dict[str, Any]] = []
             if not unconstrained:
-                still_active = []
-                for tr in active_sim_trades:
-                    if pd.Timestamp(tr["closed_at_utc"]) <= t_dec:
-                        c_day = pd.Timestamp(tr["closed_at_utc"]).strftime("%Y-%m-%d")
-                        r_val = float(tr["pnl_r"])
-                        daily_pnl_r[c_day] = daily_pnl_r.get(c_day, 0.0) + r_val
-                        if r_val < -0.05:
-                            consec_losses_by_day[c_day] = consec_losses_by_day.get(c_day, 0) + 1
-                        elif r_val > 0.05:
-                            consec_losses_by_day[c_day] = 0
-                    else:
-                        still_active.append(tr)
-                active_sim_trades = still_active
+                newly_closed_step = portfolio_engine.advance_to(t_dec, mark_prices=mark_prices_t)
+                if newly_closed_step:
+                    all_trades.extend(newly_closed_step)
 
             # 1. СТРОГИЙ КАУЗАЛЬНЫЙ СРЕЗ 1h (< t_dec) + КОНТРОЛЬ СВЕЖЕСТИ (исключает мёртвые графики вроде UK100!)
             slice_1h: Dict[str, pd.DataFrame] = {}
@@ -782,7 +1425,21 @@ def run_gpu_backtest(
 
             # 3. Симуляция сделок на СТРОГО будущих 15m свечах (>= t_dec)
             hold_bars = int((config.MAX_HOLD_HOURS + config.LIMIT_ORDER_TTL_HOURS + 6) * 4)
-            step_trades: List[Dict[str, Any]] = []
+            step_trades: List[Dict[str, Any]] = list(newly_closed_step)
+
+            # REVERSAL-защита (T30): закрываем открытые позиции при встречном сигнале >= REVERSAL_CONSENSUS_THRESHOLD
+            if not unconstrained and signals:
+                reversed_step = portfolio_engine.process_reversal_signals(
+                    signals=signals,
+                    decision_time_utc=t_utc,
+                    mark_prices=mark_prices_t,
+                    slippage_pips=slippage_pips,
+                    commission_r=commission_r,
+                    swap_r_per_day=swap_r_per_day,
+                )
+                if reversed_step:
+                    step_trades.extend(reversed_step)
+                    all_trades.extend(reversed_step)
 
             for sig in signals:
                 if sig["action"] not in ("LONG", "SHORT", "WAIT_PULLBACK"):
@@ -792,24 +1449,6 @@ def run_gpu_backtest(
                 if df15 is None:
                     continue
 
-                # Проверка портфельных ограничений продакшена (если не --unconstrained)
-                if not unconstrained:
-                    # Дневной Kill-Switch (-DAILY_MAX_LOSS_PCT в R при 1% риске или MAX_CONSECUTIVE_LOSSES)
-                    max_loss_r = float(config.DAILY_MAX_LOSS_PCT) / max(float(config.RISK_PER_TRADE_PCT), 0.1)
-                    if daily_pnl_r.get(day_key, 0.0) <= -max_loss_r + 1e-9:
-                        continue
-                    if consec_losses_by_day.get(day_key, 0) >= int(config.MAX_CONSECUTIVE_LOSSES):
-                        continue
-                    if len(active_sim_trades) >= int(config.MAX_OPEN_POSITIONS):
-                        continue
-                    # Дубликат тикера
-                    if any(strip_broker_suffix(tr["ticker"]) == strip_broker_suffix(sym) for tr in active_sim_trades):
-                        continue
-                    # Анти-корреляция валют/активов
-                    corr_ok, _ = risk_mgr.check_currency_correlation(sym, active_sim_trades, [])
-                    if not corr_ok:
-                        continue
-
                 fut_pos = int(np.searchsorted(ts_arr_15m[sym], t_np, side="left"))
                 fut_15m = df15.iloc[fut_pos : fut_pos + hold_bars].reset_index(drop=True)
                 if fut_15m.empty:
@@ -817,35 +1456,47 @@ def run_gpu_backtest(
 
                 sym_meta = meta_by_sym.get(sym, {})
                 sp_pips = resolve_instrument_spread_pips(sym, sym_meta)
+                regime = classify_market_regime(slice_1h[sym], t_utc)
+                extra_fields = {**regime, "asset_class": sym_meta.get("asset_class", "UNKNOWN")}
 
-                trade = simulate_signal_on_future(
-                    signal=sig,
-                    future_15m=fut_15m,
-                    decision_time_utc=t_utc,
-                    spread_pips=sp_pips,
-                    slippage_pips=slippage_pips,
-                    commission_r=commission_r,
-                    breakeven_trigger_r=(9999.0 if disable_breakeven else config.BREAKEVEN_TRIGGER_R),
-                    swap_r_per_day=swap_r_per_day,
-                    point=sym_meta.get("point"),
-                )
-                if trade is not None:
-                    regime = classify_market_regime(slice_1h[sym], t_utc)
-                    trade.update(regime)
-                    trade["asset_class"] = sym_meta.get("asset_class", "UNKNOWN")
-                    step_trades.append(trade)
-                    all_trades.append(trade)
-                    if not unconstrained:
-                        active_sim_trades.append(trade)
+                if unconstrained:
+                    trade = simulate_signal_on_future(
+                        signal=sig,
+                        future_15m=fut_15m,
+                        decision_time_utc=t_utc,
+                        spread_pips=sp_pips,
+                        slippage_pips=slippage_pips,
+                        commission_r=commission_r,
+                        breakeven_trigger_r=(9999.0 if disable_breakeven else config.BREAKEVEN_TRIGGER_R),
+                        swap_r_per_day=swap_r_per_day,
+                        point=sym_meta.get("point"),
+                    )
+                    if trade is not None:
+                        trade.update(extra_fields)
+                        step_trades.append(trade)
+                        all_trades.append(trade)
+                else:
+                    portfolio_engine.submit_signal(
+                        signal=sig,
+                        future_15m=fut_15m,
+                        decision_time_utc=t_utc,
+                        spread_pips=sp_pips,
+                        slippage_pips=slippage_pips,
+                        commission_r=commission_r,
+                        breakeven_trigger_r=(9999.0 if disable_breakeven else config.BREAKEVEN_TRIGGER_R),
+                        swap_r_per_day=swap_r_per_day,
+                        point=sym_meta.get("point"),
+                        extra_fields=extra_fields,
+                    )
 
-            if step_trades:
-                with open(ckpt_file, "a", encoding="utf-8") as cf:
-                    for tr in step_trades:
-                        cf.write(json.dumps(sanitize_for_json(tr), ensure_ascii=False) + "\n")
             done_slots.add(t_str)
-            slots_file.write_text(
-                json.dumps({"run_sig": run_sig, "done_slots": sorted(done_slots)}, ensure_ascii=False),
-                encoding="utf-8",
+            save_backtest_checkpoint(
+                slots_file=slots_file,
+                ckpt_file=ckpt_file,
+                run_sig=run_sig,
+                done_slots=done_slots,
+                portfolio_engine=None if unconstrained else portfolio_engine,
+                new_closed_trades=step_trades,
             )
 
             if step_idx % 10 == 0 or step_idx == len(decision_times):
@@ -854,6 +1505,19 @@ def run_gpu_backtest(
                     f"Прогресс [{step_idx}/{len(decision_times)}] ({t_str}) | "
                     f"Сделок: {st_now['trades']} | WinRate: {st_now['win_rate_pct']}% | "
                     f"PF: {st_now['profit_factor']} | Sharpe: {st_now['sharpe_daily']:.2f} | Total R: {st_now['total_r']:+.2f}R"
+                )
+
+        if not unconstrained:
+            flushed = portfolio_engine.flush_remaining()
+            if flushed:
+                all_trades.extend(flushed)
+                save_backtest_checkpoint(
+                    slots_file=slots_file,
+                    ckpt_file=ckpt_file,
+                    run_sig=run_sig,
+                    done_slots=done_slots,
+                    portfolio_engine=portfolio_engine,
+                    new_closed_trades=flushed,
                 )
 
         # 4. Итоговые аналитические таблицы
@@ -954,12 +1618,22 @@ def main():
         default=None,
         help="Классы активов для исключения через запятую (по умолчанию config.EXCLUDE_ASSET_CLASSES; '' = все классы)",
     )
+    parser.add_argument("--no-open-risk", action="store_true", help="Отключить проверку MAX_TOTAL_OPEN_RISK_PCT")
+    parser.add_argument("--no-equity-kill-switch", action="store_true", help="Отключить Equity Kill-Switch по плавающей просадке")
+    parser.add_argument("--no-reversal", action="store_true", help="Отключить закрытие позиций по встречному сигналу REVERSAL")
+    parser.add_argument("--news-events-json", type=str, default=None, help="Путь к JSON-файлу с историческими событиями календаря для NewsFilter")
     args = parser.parse_args()
 
     ts_tag = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     out_dir = Path(args.out_dir) if args.out_dir else (config.REPORTS_DIR / f"gpu_backtest_{ts_tag}")
     hours = [int(h.strip()) for h in args.scan_hours.split(",") if h.strip()]
     excl = None if args.exclude_classes is None else [c.strip() for c in args.exclude_classes.split(",") if c.strip()]
+
+    nf_instance = None
+    if args.news_events_json:
+        from news_filter import NewsFilter
+        raw_events = json.loads(Path(args.news_events_json).read_text(encoding="utf-8"))
+        nf_instance = NewsFilter(events=raw_events if isinstance(raw_events, list) else [])
 
     run_gpu_backtest(
         data_dir=Path(args.data_dir),
@@ -980,6 +1654,11 @@ def main():
         unconstrained=args.unconstrained,
         server_utc_offset_hours=args.server_utc_offset,
         exclude_classes=excl,
+        enable_open_risk=not args.no_open_risk,
+        enable_equity_kill_switch=not args.no_equity_kill_switch,
+        enable_reversal=not args.no_reversal,
+        news_filter=nf_instance,
+        enable_news_filter=(nf_instance is not None),
     )
 
 
