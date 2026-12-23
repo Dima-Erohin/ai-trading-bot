@@ -10,6 +10,7 @@ import argparse
 import json
 import logging
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
@@ -167,18 +168,46 @@ def export_history(
                 logger.warning(f"  [SKIP] {key}: отсутствует у брокера MT5")
                 continue
 
+            info = mt5.symbol_info(broker_sym)
+            was_visible = bool(getattr(info, "visible", True)) if info is not None else False
             mt5.symbol_select(broker_sym, True)
             info = mt5.symbol_info(broker_sym)
 
-            rates_1h = mt5.copy_rates_range(broker_sym, mt5.TIMEFRAME_H1, start_srv, end_srv)
-            rates_15m = mt5.copy_rates_range(broker_sym, mt5.TIMEFRAME_M15, start_srv, end_srv)
+            min_1h_bars = config.MACRO_LOOKBACK + 48
+            min_15m_bars = config.MICRO_LOOKBACK + 64
+            df_1h = pd.DataFrame()
+            df_15m = pd.DataFrame()
+            align_ok = False
+            align_reason = "нет данных"
+            max_export_retries = 3
+            for attempt in range(max_export_retries):
+                if attempt > 0 or not was_visible:
+                    time.sleep(0.5)
+                    mt5.symbol_select(broker_sym, True)
+                rates_1h = mt5.copy_rates_range(broker_sym, mt5.TIMEFRAME_H1, start_srv, end_srv)
+                rates_15m = mt5.copy_rates_range(broker_sym, mt5.TIMEFRAME_M15, start_srv, end_srv)
 
-            df_1h = _clean_rates(rates_1h, pd.Timedelta(hours=1), now_naive_utc, offset_sec=offset_sec, drop_last_live=True)
-            df_15m = _clean_rates(rates_15m, pd.Timedelta(minutes=15), now_naive_utc, offset_sec=offset_sec, drop_last_live=True)
+                df_1h = _clean_rates(rates_1h, pd.Timedelta(hours=1), now_naive_utc, offset_sec=offset_sec, drop_last_live=True)
+                df_15m = _clean_rates(rates_15m, pd.Timedelta(minutes=15), now_naive_utc, offset_sec=offset_sec, drop_last_live=True)
 
-            if len(df_1h) < config.MACRO_LOOKBACK + 48 or len(df_15m) < config.MICRO_LOOKBACK + 64:
+                align_ok, align_reason = DataProvider.validate_h1_m15_alignment(
+                    df_1h,
+                    df_15m,
+                    min_bars_1h=min_1h_bars,
+                    min_bars_15m=min_15m_bars,
+                    max_trading_lag_hours=6.0,
+                )
+                if align_ok:
+                    break
+                if attempt + 1 < max_export_retries:
+                    logger.info(
+                        f"  [RETRY {attempt + 1}/{max_export_retries}] {broker_sym}: {align_reason}"
+                    )
+
+            if not align_ok:
                 logger.warning(
-                    f"  [SKIP] {broker_sym}: мало истории (1h={len(df_1h)}, 15m={len(df_15m)})"
+                    f"  [SKIP] {broker_sym}: неполная/рассинхронизированная история ({align_reason}; "
+                    f"1h={len(df_1h)}, 15m={len(df_15m)})"
                 )
                 continue
 

@@ -392,6 +392,7 @@ class MT5Broker(BaseBroker):
 
             self._connected = True
             self._build_symbol_cache()
+            self._presubscribe_active_universe()
             self._server_utc_offset_hours = self._data_helper.detect_mt5_server_utc_offset_hours(self._mt5)
 
             # Сначала актуализируем реальный баланс из MT5, затем выполняем daily reset (чтобы daily_start_balance был точным!)
@@ -445,15 +446,52 @@ class MT5Broker(BaseBroker):
         self._all_broker_symbols = [s.name for s in symbols]
         self._symbol_map = {}
 
-    def resolve_symbol(self, ticker: str) -> Optional[str]:
-        """Сопоставляет тикер ('EURUSD=X' / 'EUR/USD' / 'XAUUSD' / 'US500') с торгуемым символом MT5."""
+    def _presubscribe_active_universe(self) -> int:
+        """
+        Предварительно подписывает в Market Watch инструменты активной вселенной,
+        присутствующие у брокера (безопасно, без падения при ошибке отдельного символа).
+        """
+        if not self._all_broker_symbols:
+            return 0
+        try:
+            universe = list(config.get_active_trading_universe(include_metals_and_indices=True))
+        except Exception as exc:
+            logger.warning(f"[MT5Broker] Не удалось получить активную вселенную для Market Watch: {exc}")
+            return 0
+
+        subscribed = 0
+        for ticker in universe:
+            try:
+                sym = self.resolve_symbol(ticker)
+                if sym:
+                    subscribed += 1
+            except Exception as exc:
+                logger.warning(f"[MT5Broker] Пропуск предподписки {ticker} в Market Watch: {exc}")
+
+        if subscribed > 0:
+            logger.info(
+                f"[MT5Broker] Предподписано в Market Watch: {subscribed}/{len(universe)} инструментов активной вселенной."
+            )
+        return subscribed
+
+    def resolve_symbol_with_status(self, ticker: str) -> Tuple[Optional[str], bool]:
+        """
+        Сопоставляет тикер ('EURUSD=X' / 'EUR/USD' / 'XAUUSD' / 'US500') с торгуемым символом MT5
+        и возвращает (broker_symbol, newly_selected), фиксируя visible ДО вызова symbol_select().
+        """
         base = _normalize_ticker_base(ticker)
         if not base:
-            return None
+            return None, False
 
         with self._ipc_lock:
             if base in self._symbol_map:
-                return self._symbol_map[base]
+                sym_name = self._symbol_map[base]
+                info = self._mt5.symbol_info(sym_name)
+                was_visible = bool(getattr(info, "visible", True)) if info is not None else True
+                if not was_visible:
+                    if self._mt5.symbol_select(sym_name, True):
+                        return sym_name, True
+                return sym_name, False
 
             if not self._all_broker_symbols:
                 self._build_symbol_cache()
@@ -461,24 +499,26 @@ class MT5Broker(BaseBroker):
             trade_mode_full = getattr(self._mt5, "SYMBOL_TRADE_MODE_FULL", 4)
             trade_mode_disabled = getattr(self._mt5, "SYMBOL_TRADE_MODE_DISABLED", 0)
 
-            def _trade_priority(sym_name: str) -> int:
+            def _trade_priority(sym_name: str) -> Tuple[int, bool]:
                 info = self._mt5.symbol_info(sym_name)
                 if info is None:
-                    return -1
+                    return -1, True
                 mode = int(getattr(info, "trade_mode", trade_mode_full))
                 if mode == trade_mode_disabled:
-                    return -1
-                return 2 if mode == trade_mode_full else 1
+                    return -1, True
+                was_visible = bool(getattr(info, "visible", True))
+                return (2 if mode == trade_mode_full else 1), was_visible
 
             # 1. Точное совпадение
             for name in self._all_broker_symbols:
                 if name.upper() == base:
-                    if _trade_priority(name) > 0 and self._mt5.symbol_select(name, True):
+                    prio, was_visible = _trade_priority(name)
+                    if prio > 0 and self._mt5.symbol_select(name, True):
                         self._symbol_map[base] = name
-                        return name
+                        return name, (not was_visible)
 
             # 2. Совпадение с суффиксом брокера (исключая коллизию цифр вроде US30 -> US300)
-            scored: List[Tuple[int, int, str]] = []
+            scored: List[Tuple[int, int, str, bool]] = []
             for name in self._all_broker_symbols:
                 nu = name.upper()
                 if not nu.startswith(base) or len(nu) > len(base) + 6:
@@ -486,17 +526,22 @@ class MT5Broker(BaseBroker):
                 tail = nu[len(base):]
                 if tail and base[-1].isdigit() and tail[0].isdigit():
                     continue
-                prio = _trade_priority(name)
+                prio, was_visible = _trade_priority(name)
                 if prio > 0:
-                    scored.append((-prio, len(name), name))
+                    scored.append((-prio, len(name), name, was_visible))
 
             if scored:
                 scored.sort()
-                for _, _, chosen in scored:
+                for _, _, chosen, was_visible in scored:
                     if self._mt5.symbol_select(chosen, True):
                         self._symbol_map[base] = chosen
-                        return chosen
-        return None
+                        return chosen, (not was_visible)
+        return None, False
+
+    def resolve_symbol(self, ticker: str) -> Optional[str]:
+        """Сопоставляет тикер ('EURUSD=X' / 'EUR/USD' / 'XAUUSD' / 'US500') с торгуемым символом MT5."""
+        sym, _ = self.resolve_symbol_with_status(ticker)
+        return sym
 
     def get_symbol_risk_specs(self, ticker: str) -> Optional[Dict[str, Any]]:
         """Возвращает живые параметры MT5 symbol_info для точного расчёта лота в RiskManager."""
@@ -1387,8 +1432,7 @@ class MT5Broker(BaseBroker):
         return (None, True)
 
     def _get_server_offset_sec(self) -> int:
-        if self._server_utc_offset_hours is None:
-            self._server_utc_offset_hours = self._data_helper.detect_mt5_server_utc_offset_hours(self._mt5)
+        self._server_utc_offset_hours = self._data_helper.detect_mt5_server_utc_offset_hours(self._mt5)
         return int(round(float(self._server_utc_offset_hours or 0.0) * 3600))
 
     def get_account_info(self) -> Dict[str, Any]:
@@ -3091,6 +3135,16 @@ class MT5Broker(BaseBroker):
         pos = self.db.get_position(position_id)
         if not pos or pos.get("status") != "OPEN":
             return False
+        direction = str(pos.get("direction", "")).strip().upper()
+        if direction not in ("LONG", "SHORT"):
+            return False
+        try:
+            req_sl = float(new_sl)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(req_sl) or req_sl <= 0.0:
+            return False
+
         meta = pos.get("meta") or {}
         sym = meta.get("broker_symbol") or self.resolve_symbol(pos["ticker"])
         if not sym:
@@ -3107,10 +3161,72 @@ class MT5Broker(BaseBroker):
             if mt5_ticket <= 0:
                 return False
             sym_info = self._mt5.symbol_info(sym)
-            if sym_info is None:
+            tick = self._mt5.symbol_info_tick(sym)
+            if sym_info is None or tick is None:
+                logger.warning(f"[MT5Broker] modify_position_sl(#{position_id}) отклонён: нет symbol_info/tick для {sym}")
                 return False
-            sl_val = _round_to_tick(float(new_sl), sym_info)
-            tp_val = _round_to_tick(float(pos["take_profit"]), sym_info)
+
+            bid = float(getattr(tick, "bid", 0.0) or 0.0)
+            ask = float(getattr(tick, "ask", 0.0) or 0.0)
+            if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0.0 and ask > 0.0 and ask >= bid):
+                logger.warning(
+                    f"[MT5Broker] modify_position_sl(#{position_id}) отклонён: невалидные Bid/Ask ({bid}/{ask}) для {sym}"
+                )
+                return False
+
+            sl_val = _round_to_tick(req_sl, sym_info)
+            raw_tp = pos.get("take_profit")
+            if (raw_tp is None or float(raw_tp) <= 0.0) and live_lp is not None:
+                live_tp = float(getattr(live_lp, "tp", 0.0) or 0.0)
+                raw_tp = live_tp if live_tp > 0.0 else 0.0
+            tp_val = _round_to_tick(float(raw_tp), sym_info) if (raw_tp is not None and float(raw_tp) > 0.0) else 0.0
+
+            point = float(getattr(sym_info, "point", 0.0) or 0.0)
+            stops_lvl = int(getattr(sym_info, "trade_stops_level", 0) or 0)
+            freeze_lvl = int(getattr(sym_info, "trade_freeze_level", 0) or 0)
+            min_dist = max(stops_lvl, freeze_lvl) * point
+
+            is_long = direction == "LONG"
+            if is_long:
+                if sl_val >= bid:
+                    logger.warning(
+                        f"[MT5Broker] modify_position_sl(#{position_id}, LONG {sym}) отклонён до order_send: "
+                        f"SL={sl_val} >= Bid={bid}"
+                    )
+                    return False
+                if min_dist > 0.0 and (bid - sl_val) < min_dist - 1e-12:
+                    logger.warning(
+                        f"[MT5Broker] modify_position_sl(#{position_id}, LONG {sym}) отклонён до order_send: "
+                        f"Bid-SL={bid - sl_val:.6f} < min_dist={min_dist:.6f} "
+                        f"(stops={stops_lvl}, freeze={freeze_lvl})"
+                    )
+                    return False
+                if tp_val > 0.0 and sl_val >= tp_val:
+                    logger.warning(
+                        f"[MT5Broker] modify_position_sl(#{position_id}, LONG {sym}) отклонён до order_send: "
+                        f"SL={sl_val} >= TP={tp_val}"
+                    )
+                    return False
+            else:
+                if sl_val <= ask:
+                    logger.warning(
+                        f"[MT5Broker] modify_position_sl(#{position_id}, SHORT {sym}) отклонён до order_send: "
+                        f"SL={sl_val} <= Ask={ask}"
+                    )
+                    return False
+                if min_dist > 0.0 and (sl_val - ask) < min_dist - 1e-12:
+                    logger.warning(
+                        f"[MT5Broker] modify_position_sl(#{position_id}, SHORT {sym}) отклонён до order_send: "
+                        f"SL-Ask={sl_val - ask:.6f} < min_dist={min_dist:.6f} "
+                        f"(stops={stops_lvl}, freeze={freeze_lvl})"
+                    )
+                    return False
+                if tp_val > 0.0 and sl_val <= tp_val:
+                    logger.warning(
+                        f"[MT5Broker] modify_position_sl(#{position_id}, SHORT {sym}) отклонён до order_send: "
+                        f"SL={sl_val} <= TP={tp_val}"
+                    )
+                    return False
 
             req = {
                 "action": self._mt5.TRADE_ACTION_SLTP,

@@ -34,6 +34,7 @@ class DataProvider:
         mt5_broker: Optional[Any] = None,
         mt5_bridge_host: Optional[str] = None,
         mt5_bridge_port: Optional[int] = None,
+        utc_offset_ttl_sec: Optional[float] = None,
     ):
         self.pairs = pairs or config.FOREX_PAIRS
         self.source = (source or getattr(config, "DATA_SOURCE", "yfinance")).strip().lower()
@@ -42,6 +43,15 @@ class DataProvider:
         self.mt5_bridge_port = mt5_bridge_port
         self._mt5_symbol_cache: Optional[List[str]] = None
         self._mt5_utc_offset_hours: Optional[float] = None
+        self._mt5_utc_offset_cached_at: Optional[float] = None
+        self._mt5_utc_offset_ttl_sec: float = (
+            float(utc_offset_ttl_sec)
+            if utc_offset_ttl_sec is not None
+            else float(getattr(config, "MT5_UTC_OFFSET_TTL_SEC", 900.0))
+        )
+        self._last_newly_selected_symbols: List[str] = []
+        self._last_newly_selected_count: int = 0
+        self._last_incomplete_symbols: Dict[str, str] = {}
 
     @staticmethod
     def get_display_symbol(ticker: str) -> str:
@@ -114,18 +124,82 @@ class DataProvider:
                     raise RuntimeError(f"Не удалось инициализировать MT5 для загрузки свечей: {mt5.last_error()}")
         return mt5
 
+    def _sync_broker_utc_offset(self, offset: float, cached_at: Optional[float] = None) -> None:
+        """Синхронизирует актуальное UTC-смещение со связанным MT5Broker и его helper-экземпляром."""
+        if self.mt5_broker is None:
+            return
+        try:
+            self.mt5_broker._server_utc_offset_hours = offset
+            helper = getattr(self.mt5_broker, "_data_helper", None)
+            if helper is not None and helper is not self:
+                helper._mt5_utc_offset_hours = offset
+                if cached_at is not None:
+                    helper._mt5_utc_offset_cached_at = cached_at
+        except Exception:
+            pass
+
     def detect_mt5_server_utc_offset_hours(self, mt5: Any, probe_symbol: Optional[str] = None) -> float:
         """
-        Определяет смещение серверного времени MT5 относительно UTC (в часах, обычно +2 зимой / +3 летом).
+        Определяет смещение серверного времени MT5 относительно UTC (в часах, обычно +2 зимой / +3 летом)
+        с TTL кэша (по умолчанию 15 минут / 900 сек) и детекцией сезонного сдвига без принудительного US DST.
         Можно переопределить через env MT5_SERVER_UTC_OFFSET_HOURS.
         """
-        env_override = getattr(config, "MT5_SERVER_UTC_OFFSET_HOURS", None)
-        if env_override is not None:
-            return float(env_override)
-        if self._mt5_utc_offset_hours is not None:
+        raw_env = os.getenv("MT5_SERVER_UTC_OFFSET_HOURS", "").strip()
+        if raw_env:
+            override = float(raw_env)
+            self._sync_broker_utc_offset(override)
+            return override
+
+        cfg_override = getattr(config, "MT5_SERVER_UTC_OFFSET_HOURS", None)
+        if cfg_override is not None:
+            override = float(cfg_override)
+            self._sync_broker_utc_offset(override)
+            return override
+
+        now_epoch = time.time()
+        if (
+            self._mt5_utc_offset_hours is not None
+            and self._mt5_utc_offset_cached_at is not None
+            and 0.0 <= (now_epoch - self._mt5_utc_offset_cached_at) < self._mt5_utc_offset_ttl_sec
+        ):
+            self._sync_broker_utc_offset(self._mt5_utc_offset_hours, cached_at=self._mt5_utc_offset_cached_at)
             return self._mt5_utc_offset_hours
 
-        candidates = []
+        prev_offset = self._mt5_utc_offset_hours
+        now_dt = datetime.fromtimestamp(now_epoch, tz=timezone.utc)
+
+        def _try_tick_offset(sym: str) -> Optional[float]:
+            tick = mt5.symbol_info_tick(sym)
+            if tick is not None and getattr(tick, "time", 0) > 0:
+                diff_sec = float(tick.time) - now_epoch
+                # В будни тик свежий (< 15ч от текущего UTC) — прямое измерение смещения
+                if abs(diff_sec) <= 15 * 3600:
+                    offset = float(round(diff_sec / 3600.0))
+                    if -12.0 <= offset <= 14.0:
+                        return offset
+            return None
+
+        def _commit_offset(offset: float, source_desc: str) -> float:
+            self._mt5_utc_offset_hours = offset
+            self._mt5_utc_offset_cached_at = now_epoch
+            self._sync_broker_utc_offset(offset, cached_at=now_epoch)
+            if prev_offset is not None and abs(offset - prev_offset) > 1e-9:
+                logger.warning(
+                    f"WARNING: MT5 server UTC offset changed from {prev_offset:+.0f} to {offset:+.0f} ({source_desc})"
+                )
+            elif prev_offset is None:
+                logger.info(f"[MT5] Автоопределено смещение сервера MT5: UTC{offset:+.0f}h ({source_desc})")
+            return offset
+
+        # 1. Сначала пробуем probe_symbol (быстрый путь без лишних резолвов)
+        if probe_symbol:
+            with config.MT5_IPC_LOCK:
+                measured = _try_tick_offset(probe_symbol)
+            if measured is not None:
+                return _commit_offset(measured, f"по тику {probe_symbol}")
+
+        # 2. Пробуем резервные ликвидные символы
+        candidates: List[str] = []
         if probe_symbol:
             candidates.append(probe_symbol)
         for fallback in ("EURUSD", "GBPUSD", "USDJPY", "XAUUSD"):
@@ -133,23 +207,25 @@ class DataProvider:
             if resolved and resolved not in candidates:
                 candidates.append(resolved)
 
-        now_epoch = time.time()
-        now_dt = datetime.now(timezone.utc)
-
         with config.MT5_IPC_LOCK:
             for sym in candidates:
-                tick = mt5.symbol_info_tick(sym)
-                if tick is not None and getattr(tick, "time", 0) > 0:
-                    diff_sec = float(tick.time) - now_epoch
-                    # В будни тик свежий (< 15ч от текущего UTC) — прямое измерение смещения
-                    if abs(diff_sec) <= 15 * 3600:
-                        offset = float(round(diff_sec / 3600.0))
-                        if -12.0 <= offset <= 14.0:
-                            self._mt5_utc_offset_hours = offset
-                            logger.info(f"[MT5] Автоопределено смещение сервера MT5: UTC{offset:+.0f}h (по тику {sym})")
-                            return offset
+                if sym == probe_symbol:
+                    continue
+                measured = _try_tick_offset(sym)
+                if measured is not None:
+                    return _commit_offset(measured, f"по тику {sym}")
 
-            # Фолбэк (например, в выходные, когда последний тик был в пятницу):
+            # Если ранее уже было валидное значение, а при обновлении TTL тик временно недоступен —
+            # безопасно сохраняем последнее валидное значение и повторим попытку на следующем обращении.
+            if prev_offset is not None:
+                self._sync_broker_utc_offset(prev_offset)
+                logger.warning(
+                    f"[MT5] Не удалось обновить UTC-смещение по тику после истечения TTL; "
+                    f"сохранено последнее валидное значение UTC{prev_offset:+.0f}h (повтор на следующем вызове)."
+                )
+                return prev_offset
+
+            # Фолбэк при холодном старте (например, в выходные, когда последний тик был в пятницу):
             # сравниваем час последнего пятничного H1-бара с часом закрытия NY в UTC
             for sym in candidates:
                 rates = mt5.copy_rates_from_pos(sym, mt5.TIMEFRAME_H1, 0, 48)
@@ -163,16 +239,33 @@ class DataProvider:
                         inferred -= 24.0
                     elif inferred < -12.0:
                         inferred += 24.0
-                    self._mt5_utc_offset_hours = inferred
-                    logger.info(f"[MT5] Определено смещение сервера MT5 по последнему H1 бару ({sym}): UTC{inferred:+.0f}h")
-                    return inferred
+                    return _commit_offset(inferred, f"по последнему H1 бару {sym}")
 
         logger.warning("[MT5] Не удалось автоопределить смещение сервера MT5; используется UTC+0h (задайте MT5_SERVER_UTC_OFFSET_HOURS).")
         return 0.0
 
-    def _resolve_mt5_symbol(self, mt5: Any, ticker: str) -> Optional[str]:
-        if self.mt5_broker is not None and hasattr(self.mt5_broker, "resolve_symbol"):
-            return self.mt5_broker.resolve_symbol(ticker)
+    def _resolve_mt5_symbol_with_status(self, mt5: Any, ticker: str) -> Tuple[Optional[str], bool]:
+        """
+        Резолвит символ MT5 и возвращает (broker_symbol, newly_selected),
+        проверяя visible ДО вызова symbol_select().
+        """
+        if self.mt5_broker is not None:
+            if hasattr(self.mt5_broker, "resolve_symbol_with_status"):
+                return self.mt5_broker.resolve_symbol_with_status(ticker)
+            if hasattr(self.mt5_broker, "resolve_symbol"):
+                base = strip_broker_suffix(ticker)
+                pre_visible: Optional[bool] = None
+                try:
+                    with config.MT5_IPC_LOCK:
+                        pre_info = mt5.symbol_info(base)
+                        if pre_info is not None:
+                            pre_visible = bool(getattr(pre_info, "visible", True))
+                except Exception:
+                    pre_visible = None
+                sym = self.mt5_broker.resolve_symbol(ticker)
+                if not sym:
+                    return None, False
+                return sym, (pre_visible is False)
 
         with config.MT5_IPC_LOCK:
             if not self._mt5_symbol_cache:
@@ -180,29 +273,30 @@ class DataProvider:
                 if syms:
                     self._mt5_symbol_cache = [s.name for s in syms]
                 else:
-                    return None
+                    return None, False
 
             base = strip_broker_suffix(ticker)
             trade_mode_disabled = getattr(mt5, "SYMBOL_TRADE_MODE_DISABLED", 0)
             trade_mode_full = getattr(mt5, "SYMBOL_TRADE_MODE_FULL", 4)
 
-            def _is_usable(sym_name: str) -> Tuple[bool, int]:
+            def _is_usable(sym_name: str) -> Tuple[bool, int, bool]:
                 info = mt5.symbol_info(sym_name)
                 if info is None:
-                    return False, 0
+                    return False, 0, True
                 mode = int(getattr(info, "trade_mode", trade_mode_full))
                 if mode == trade_mode_disabled:
-                    return False, 0
-                return True, (2 if mode == trade_mode_full else 1)
+                    return False, 0, True
+                was_visible = bool(getattr(info, "visible", True))
+                return True, (2 if mode == trade_mode_full else 1), was_visible
 
             for name in self._mt5_symbol_cache:
                 if name.upper() == base:
-                    ok_mode, _ = _is_usable(name)
+                    ok_mode, _, was_visible = _is_usable(name)
                     if ok_mode and mt5.symbol_select(name, True):
-                        return name
+                        return name, (not was_visible)
 
             # Только допустимые брокерские суффиксы (разделитель или короткий буквенный суффикс, исключая US30 -> US300)
-            scored: List[Tuple[int, int, str]] = []
+            scored: List[Tuple[int, int, str, bool]] = []
             for n in self._mt5_symbol_cache:
                 nu = n.upper()
                 if not nu.startswith(base) or len(nu) > len(base) + 6:
@@ -210,16 +304,20 @@ class DataProvider:
                 tail = nu[len(base):]
                 if tail and base[-1].isdigit() and tail[0].isdigit():
                     continue
-                ok_mode, prio = _is_usable(n)
+                ok_mode, prio, was_visible = _is_usable(n)
                 if ok_mode:
-                    scored.append((-prio, len(n), n))
+                    scored.append((-prio, len(n), n, was_visible))
 
             if scored:
                 scored.sort()
-                for _, _, cand in scored:
+                for _, _, cand, was_visible in scored:
                     if mt5.symbol_select(cand, True):
-                        return cand
-        return None
+                        return cand, (not was_visible)
+        return None, False
+
+    def _resolve_mt5_symbol(self, mt5: Any, ticker: str) -> Optional[str]:
+        sym, _ = self._resolve_mt5_symbol_with_status(mt5, ticker)
+        return sym
 
     def get_forex_pairs_list(self, limit: Optional[int] = None) -> List[str]:
         """
@@ -341,6 +439,112 @@ class DataProvider:
         df.drop_duplicates(subset=["timestamps"], keep="last", inplace=True)
         return df
 
+    @classmethod
+    def validate_h1_m15_alignment(
+        cls,
+        df_1h: Optional[pd.DataFrame],
+        df_15m: Optional[pd.DataFrame],
+        *,
+        min_bars_1h: int = 1,
+        min_bars_15m: int = 1,
+        max_trading_lag_hours: float = 4.0,
+    ) -> Tuple[bool, str]:
+        """
+        Проверяет полноту и согласованность последних временных меток H1 и M15
+        (с учётом выходного закрытия Forex через compute_trading_hours_between).
+        """
+        if df_1h is None or df_1h.empty or len(df_1h) < int(min_bars_1h):
+            got_h1 = 0 if df_1h is None else len(df_1h)
+            return False, f"недостаточно H1 баров ({got_h1} < {min_bars_1h})"
+        if df_15m is None or df_15m.empty or len(df_15m) < int(min_bars_15m):
+            got_m15 = 0 if df_15m is None else len(df_15m)
+            return False, f"недостаточно M15 баров ({got_m15} < {min_bars_15m})"
+
+        last_1h = pd.Timestamp(df_1h["timestamps"].iloc[-1])
+        last_15m = pd.Timestamp(df_15m["timestamps"].iloc[-1])
+        if last_15m > last_1h:
+            lag_h = compute_trading_hours_between(last_1h.to_pydatetime(), last_15m.to_pydatetime())
+            if lag_h > float(max_trading_lag_hours):
+                return (
+                    False,
+                    f"обрыв H1: последняя свеча H1 ({last_1h} UTC) отстаёт от M15 ({last_15m} UTC) "
+                    f"на {lag_h:.2f} торг.ч (> {max_trading_lag_hours:.2f}ч)",
+                )
+        elif last_1h > last_15m:
+            lag_h = compute_trading_hours_between(last_15m.to_pydatetime(), last_1h.to_pydatetime())
+            if lag_h > float(max_trading_lag_hours):
+                return (
+                    False,
+                    f"обрыв M15: последняя свеча M15 ({last_15m} UTC) отстаёт от H1 ({last_1h} UTC) "
+                    f"на {lag_h:.2f} торг.ч (> {max_trading_lag_hours:.2f}ч)",
+                )
+        return True, "OK"
+
+    def _poll_newly_selected_mt5_symbols(
+        self,
+        mt5: Any,
+        newly_selected_syms: List[str],
+        mt5_tf: Any,
+        min_bars: int,
+        *,
+        max_polls: int = 3,
+        poll_interval_sec: float = 0.25,
+    ) -> None:
+        """
+        Короткий цикл опроса подкачки истории для вновь добавленных в Market Watch символов
+        с проверкой фактического покрытия данных (вместо слепого sleep).
+        """
+        pending = list(dict.fromkeys(newly_selected_syms))
+        if not pending:
+            return
+        logger.info(
+            f"[MT5] Прогрев Market Watch для {len(pending)} новых символов "
+            f"(опрос покрытия истории, до {max_polls} попыток)..."
+        )
+        for poll_idx in range(max(1, int(max_polls))):
+            still_waiting: List[str] = []
+            for sym in pending:
+                with config.MT5_IPC_LOCK:
+                    info = mt5.symbol_info(sym)
+                    is_vis = bool(getattr(info, "visible", False)) if info is not None else False
+                    rates = mt5.copy_rates_from_pos(sym, mt5_tf, 0, min_bars) if is_vis else None
+                if not is_vis or rates is None or len(rates) < min_bars:
+                    still_waiting.append(sym)
+            if not still_waiting:
+                break
+            pending = still_waiting
+            if poll_idx + 1 < max_polls and poll_interval_sec > 0.0:
+                time.sleep(poll_interval_sec)
+
+    def _get_m15_latest_closed_ts_mt5(
+        self,
+        mt5: Any,
+        broker_sym: str,
+        offset_sec: int,
+        now_naive_utc: datetime,
+        drop_incomplete_bar: bool,
+    ) -> Optional[pd.Timestamp]:
+        """Возвращает UTC-метку последнего закрытого M15-бара для сверки обрыва H1."""
+        m15_tf = getattr(mt5, "TIMEFRAME_M15", None)
+        if m15_tf is None:
+            return None
+        with config.MT5_IPC_LOCK:
+            m15_rates = mt5.copy_rates_from_pos(broker_sym, m15_tf, 0, 8)
+        if m15_rates is None or len(m15_rates) == 0:
+            return None
+        m15_df = pd.DataFrame(m15_rates)
+        if "time" not in m15_df.columns:
+            return None
+        m15_ts = pd.to_datetime(m15_df["time"].astype(np.int64) - offset_sec, unit="s", utc=True).dt.tz_localize(None)
+        m15_ts = m15_ts.sort_values().drop_duplicates()
+        m15_delta = pd.Timedelta(minutes=15)
+        if drop_incomplete_bar:
+            while not m15_ts.empty and (pd.Timestamp(m15_ts.iloc[-1]) + m15_delta > now_naive_utc):
+                m15_ts = m15_ts.iloc[:-1]
+        if m15_ts.empty:
+            return None
+        return pd.Timestamp(m15_ts.iloc[-1])
+
     def _fetch_ohlcv_mt5(
         self,
         symbols: List[str],
@@ -348,6 +552,9 @@ class DataProvider:
         lookback: int = 496,
         drop_incomplete_bar: bool = True,
         enforce_freshness: bool = False,
+        max_retries: int = 3,
+        retry_delay_sec: float = 0.5,
+        max_h1_m15_lag_hours: Optional[float] = 4.0,
     ) -> Dict[str, pd.DataFrame]:
         """Прямая загрузка исторических свечей OHLC из терминала MetaTrader 5 с переводом в истинный UTC."""
         mt5 = self._ensure_mt5_ready()
@@ -366,31 +573,46 @@ class DataProvider:
         mt5_tf = tf_map.get(tf_clean, mt5.TIMEFRAME_H1)
         bar_delta = self._get_timeframe_delta(timeframe)
         fetch_count = lookback + 12  # запас на отбрасывание live-бара и дефектных строк
+        attempts = max(1, int(max_retries))
 
         logger.info(
             f"[MT5] Загрузка котировок для {len(symbols)} пар на таймфрейме {timeframe} "
             f"(глубина {lookback} свечей, drop_incomplete_bar={drop_incomplete_bar})..."
         )
 
-        # Предварительный прогрев Market Watch: подписываем все символы разом до чтения баров,
-        # чтобы терминал успел синхронизировать свежие свечи с сервером брокера.
+        # Предварительный прогрев Market Watch: фиксируем visible ДО symbol_select,
+        # чтобы newly_selected корректно учитывал холодные символы.
         resolved_map: Dict[str, str] = {}
-        newly_selected = 0
+        newly_selected_syms: List[str] = []
         for ticker in symbols:
-            broker_sym = self._resolve_mt5_symbol(mt5, ticker)
+            broker_sym, was_newly_selected = self._resolve_mt5_symbol_with_status(mt5, ticker)
             if broker_sym:
                 resolved_map[ticker] = broker_sym
-                with config.MT5_IPC_LOCK:
-                    info = mt5.symbol_info(broker_sym)
-                    if info is not None and not getattr(info, "visible", True):
-                        mt5.symbol_select(broker_sym, True)
-                        newly_selected += 1
-        if newly_selected > 0:
-            logger.info(f"[MT5] Прогрев Market Watch для {newly_selected} новых символов (ожидание 0.8с)...")
-            time.sleep(0.8)
+                if was_newly_selected:
+                    newly_selected_syms.append(broker_sym)
+                else:
+                    with config.MT5_IPC_LOCK:
+                        info = mt5.symbol_info(broker_sym)
+                        if info is not None and not getattr(info, "visible", True):
+                            mt5.symbol_select(broker_sym, True)
+                            newly_selected_syms.append(broker_sym)
+
+        self._last_newly_selected_symbols = list(dict.fromkeys(newly_selected_syms))
+        self._last_newly_selected_count = len(self._last_newly_selected_symbols)
+        self._last_incomplete_symbols = {}
+
+        if self._last_newly_selected_symbols:
+            self._poll_newly_selected_mt5_symbols(
+                mt5,
+                self._last_newly_selected_symbols,
+                mt5_tf,
+                min_bars=lookback,
+                max_polls=min(3, attempts),
+                poll_interval_sec=min(0.25, max(0.0, float(retry_delay_sec))),
+            )
 
         results: Dict[str, pd.DataFrame] = {}
-        now_naive_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+        now_naive_utc = datetime.fromtimestamp(time.time(), tz=timezone.utc).replace(tzinfo=None)
 
         for ticker in symbols:
             try:
@@ -403,17 +625,22 @@ class DataProvider:
                 offset_sec = int(round(offset_hours * 3600))
 
                 df = None
-                for read_attempt in range(2):
+                for read_attempt in range(attempts):
                     with config.MT5_IPC_LOCK:
                         # Берём с pos=0 и отрезаем ТОЛЬКО действительно незакрытый бар по истинному UTC
                         rates = mt5.copy_rates_from_pos(broker_sym, mt5_tf, 0, fetch_count)
 
                     if rates is None or len(rates) < lookback:
-                        if read_attempt == 0:
-                            time.sleep(0.5)
-                            continue
                         got = 0 if rates is None else len(rates)
-                        logger.warning(f"[MT5] Недостаточно баров для {broker_sym} ({timeframe}): {got} из {lookback}")
+                        if read_attempt + 1 < attempts:
+                            with config.MT5_IPC_LOCK:
+                                mt5.symbol_select(broker_sym, True)
+                            if retry_delay_sec > 0.0:
+                                time.sleep(retry_delay_sec)
+                            continue
+                        reason = f"недостаточно баров ({timeframe}): {got} из {lookback}"
+                        self._last_incomplete_symbols[ticker] = reason
+                        logger.warning(f"[MT5] Неполная история {broker_sym}: {reason}")
                         df = None
                         break
 
@@ -430,23 +657,61 @@ class DataProvider:
                             logger.debug(f"[MT5] {broker_sym} ({timeframe}): отброшена незакрытая свеча {dropped_ts} UTC")
 
                     if len(cand_df) < lookback:
-                        if read_attempt == 0:
-                            time.sleep(0.5)
+                        if read_attempt + 1 < attempts:
+                            if retry_delay_sec > 0.0:
+                                time.sleep(retry_delay_sec)
                             continue
-                        logger.warning(f"[MT5] После очистки для {broker_sym} ({timeframe}) осталось {len(cand_df)} из {lookback}")
+                        reason = f"после очистки ({timeframe}) осталось {len(cand_df)} из {lookback}"
+                        self._last_incomplete_symbols[ticker] = reason
+                        logger.warning(f"[MT5] Неполная история {broker_sym}: {reason}")
                         df = None
                         break
 
                     cand_df = cand_df.iloc[-lookback:].reset_index(drop=True)
+
+                    # Проверка согласованности H1 vs M15 (защита от обрыва H1 на холодном терминале)
+                    if tf_clean in ("1h", "60m") and max_h1_m15_lag_hours is not None:
+                        m15_last = self._get_m15_latest_closed_ts_mt5(
+                            mt5, broker_sym, offset_sec, now_naive_utc, drop_incomplete_bar
+                        )
+                        if m15_last is not None:
+                            h1_last = pd.Timestamp(cand_df["timestamps"].iloc[-1])
+                            if m15_last > h1_last:
+                                lag_h = compute_trading_hours_between(
+                                    h1_last.to_pydatetime(), m15_last.to_pydatetime()
+                                )
+                                if lag_h > float(max_h1_m15_lag_hours):
+                                    if read_attempt + 1 < attempts:
+                                        logger.info(
+                                            f"[MT5] {broker_sym}: H1 ({h1_last} UTC) отстаёт от M15 ({m15_last} UTC) "
+                                            f"на {lag_h:.2f} торг.ч — повторный запрос ({read_attempt + 1}/{attempts})..."
+                                        )
+                                        with config.MT5_IPC_LOCK:
+                                            mt5.symbol_select(broker_sym, True)
+                                        if retry_delay_sec > 0.0:
+                                            time.sleep(retry_delay_sec)
+                                        continue
+                                    reason = (
+                                        f"обрыв H1 ({h1_last} UTC) относительно M15 ({m15_last} UTC): "
+                                        f"отставание {lag_h:.2f} торг.ч > {max_h1_m15_lag_hours:.2f}ч"
+                                    )
+                                    self._last_incomplete_symbols[ticker] = reason
+                                    logger.warning(f"[MT5] Пропуск неполного инструмента {broker_sym}: {reason}")
+                                    df = None
+                                    break
+
                     if enforce_freshness:
                         is_fresh, _ = self.check_data_freshness(cand_df, timeframe)
                         if not is_fresh:
-                            if read_attempt == 0:
-                                # Даём терминалу 0.7с на синхронизацию кэша и пробуем прочитать ещё раз
+                            if read_attempt + 1 < attempts:
+                                # Даём терминалу время на синхронизацию кэша и пробуем прочитать ещё раз
                                 with config.MT5_IPC_LOCK:
                                     mt5.symbol_select(broker_sym, True)
-                                time.sleep(0.7)
+                                if retry_delay_sec > 0.0:
+                                    time.sleep(max(retry_delay_sec, 0.7))
                                 continue
+                            reason = f"котировки ({timeframe}) устарели"
+                            self._last_incomplete_symbols[ticker] = reason
                             logger.warning(f"[MT5] Пропуск {broker_sym} ({timeframe}): котировки устарели.")
                             df = None
                             break
@@ -467,6 +732,114 @@ class DataProvider:
 
         logger.info(f"[MT5] Успешно обработано {len(results)}/{len(symbols)} пар на таймфрейме {timeframe}.")
         return results
+
+    def fetch_aligned_ohlcv(
+        self,
+        symbols: List[str],
+        *,
+        macro_timeframe: str = config.MACRO_TIMEFRAME,
+        micro_timeframe: str = config.MICRO_TIMEFRAME,
+        macro_lookback: int = config.MACRO_LOOKBACK,
+        micro_lookback: int = config.MICRO_LOOKBACK,
+        drop_incomplete_bar: bool = True,
+        enforce_freshness: bool = False,
+        max_trading_lag_hours: float = 4.0,
+        max_retries: int = 3,
+        retry_delay_sec: float = 0.5,
+    ) -> Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame]]:
+        """
+        Загружает и валидирует согласованную пару таймфреймов (H1 + M15):
+        - сохраняет учёт newly_selected при холодном Market Watch;
+        - при обрыве H1 относительно M15 или нехватке баров выполняет ограниченные ретраи;
+        - при сохраняющейся неполноте логирует WARNING и отклоняет инструмент из обоих словарей.
+        """
+        if not symbols:
+            self._last_newly_selected_symbols = []
+            self._last_newly_selected_count = 0
+            self._last_incomplete_symbols = {}
+            return {}, {}
+
+        newly_accum: List[str] = []
+        incomplete_accum: Dict[str, str] = {}
+
+        def _fetch_one(target_syms: List[str], tf: str, lb: int) -> Dict[str, pd.DataFrame]:
+            if self.source == "mt5":
+                res = self._fetch_ohlcv_mt5(
+                    symbols=target_syms,
+                    timeframe=tf,
+                    lookback=lb,
+                    drop_incomplete_bar=drop_incomplete_bar,
+                    enforce_freshness=enforce_freshness,
+                    max_retries=max_retries,
+                    retry_delay_sec=retry_delay_sec,
+                    max_h1_m15_lag_hours=max_trading_lag_hours,
+                )
+            else:
+                res = self.fetch_ohlcv(
+                    symbols=target_syms,
+                    timeframe=tf,
+                    lookback=lb,
+                    drop_incomplete_bar=drop_incomplete_bar,
+                    enforce_freshness=enforce_freshness,
+                )
+            for s in self._last_newly_selected_symbols:
+                if s not in newly_accum:
+                    newly_accum.append(s)
+            incomplete_accum.update(self._last_incomplete_symbols)
+            return res
+
+        raw_macro = _fetch_one(symbols, macro_timeframe, macro_lookback)
+        raw_micro = _fetch_one(symbols, micro_timeframe, micro_lookback)
+
+        aligned_macro: Dict[str, pd.DataFrame] = {}
+        aligned_micro: Dict[str, pd.DataFrame] = {}
+        attempts = max(1, int(max_retries))
+
+        for ticker in symbols:
+            df_h1 = raw_macro.get(ticker)
+            df_m15 = raw_micro.get(ticker)
+            ok, reason = self.validate_h1_m15_alignment(
+                df_h1,
+                df_m15,
+                min_bars_1h=macro_lookback,
+                min_bars_15m=micro_lookback,
+                max_trading_lag_hours=max_trading_lag_hours,
+            )
+            if not ok and ticker not in incomplete_accum:
+                for retry_idx in range(1, attempts):
+                    if retry_delay_sec > 0.0:
+                        time.sleep(retry_delay_sec)
+                    retry_h1 = _fetch_one([ticker], macro_timeframe, macro_lookback)
+                    retry_m15 = _fetch_one([ticker], micro_timeframe, micro_lookback)
+                    df_h1 = retry_h1.get(ticker, df_h1)
+                    df_m15 = retry_m15.get(ticker, df_m15)
+                    ok, reason = self.validate_h1_m15_alignment(
+                        df_h1,
+                        df_m15,
+                        min_bars_1h=macro_lookback,
+                        min_bars_15m=micro_lookback,
+                        max_trading_lag_hours=max_trading_lag_hours,
+                    )
+                    if ok:
+                        incomplete_accum.pop(ticker, None)
+                        break
+
+            if ok and df_h1 is not None and df_m15 is not None:
+                incomplete_accum.pop(ticker, None)
+                aligned_macro[ticker] = df_h1
+                aligned_micro[ticker] = df_m15
+            else:
+                final_reason = incomplete_accum.get(ticker) or reason
+                incomplete_accum[ticker] = final_reason
+                logger.warning(
+                    f"[DataProvider] Инструмент {ticker} отклонён из-за неполной/рассинхронизированной истории "
+                    f"H1/M15: {final_reason}"
+                )
+
+        self._last_newly_selected_symbols = newly_accum
+        self._last_newly_selected_count = len(newly_accum)
+        self._last_incomplete_symbols = incomplete_accum
+        return aligned_macro, aligned_micro
 
     def fetch_ohlcv(
         self,

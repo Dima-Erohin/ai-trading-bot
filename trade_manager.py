@@ -1617,8 +1617,8 @@ class TradeManager:
                             )
                             continue
 
-                # 3. Перевод в безубыток (+1.0 R -> entry ± spread)
-                if not breakeven_moved and initial_sl > 0.0:
+                # 3. Перевод в безубыток (+1.0 R -> entry_price; заблокирован в окне ролловера)
+                if allow_client_triggers and not breakeven_moved and initial_sl > 0.0:
                     initial_risk = (
                         (entry_price - initial_sl) if direction == "LONG" else (initial_sl - entry_price)
                     )
@@ -1630,18 +1630,7 @@ class TradeManager:
                         )
                         r_multiple = favorable_move / initial_risk
                         if r_multiple + 1e-9 >= self.breakeven_trigger_r:
-                            pip_size = _get_pip_size(ticker)
-                            spread_pips = (
-                                float(pos["spread_pips"])
-                                if pos.get("spread_pips") is not None
-                                else float(get_spread_pips(ticker))
-                            )
-                            spread_price = max(0.0, spread_pips) * pip_size
-                            raw_be_sl = (
-                                (entry_price + spread_price)
-                                if direction == "LONG"
-                                else (entry_price - spread_price)
-                            )
+                            raw_be_sl = entry_price
                             be_sl = round(raw_be_sl, decimals + 1)
 
                             improves_sl = (
@@ -1654,7 +1643,7 @@ class TradeManager:
                                 if updated:
                                     msg = (
                                         f"[BREAKEVEN] Позиция {direction} {symbol} (#{pos_id}) достигла "
-                                        f"+{r_multiple:.2f}R -> SL перенесен в {be_sl:.{decimals}f} (entry ± spread)"
+                                        f"+{r_multiple:.2f}R -> SL перенесен в {be_sl:.{decimals}f} (entry)"
                                     )
                                     logger.info(msg)
                                     events.append(
@@ -1672,8 +1661,7 @@ class TradeManager:
                                                 "new_sl": be_sl,
                                                 "stop_loss": be_sl,
                                                 "r_multiple": round(r_multiple, 3),
-                                                "spread_pips": spread_pips,
-                                                "reason": f"+{r_multiple:.2f}R -> entry ± spread",
+                                                "reason": f"+{r_multiple:.2f}R -> entry",
                                             },
                                         )
                                     )

@@ -191,6 +191,7 @@ MT5_BRIDGE_TIMEOUT_SEC = float(os.getenv("MT5_BRIDGE_TIMEOUT_SEC", "20").strip()
 MT5_MAGIC_NUMBER = int(os.getenv("MT5_MAGIC_NUMBER", "20261209"))
 _ENV_MT5_UTC_OFFSET = os.getenv("MT5_SERVER_UTC_OFFSET_HOURS", "").strip()
 MT5_SERVER_UTC_OFFSET_HOURS = float(_ENV_MT5_UTC_OFFSET) if _ENV_MT5_UTC_OFFSET else None
+MT5_UTC_OFFSET_TTL_SEC = float(os.getenv("MT5_UTC_OFFSET_TTL_SEC", "900").strip() or "900")
 
 # Modal.com Serverless GPU (NVIDIA L4) — строгие таймауты против сжигания квоты
 MODAL_ENDPOINT_URL = os.getenv("MODAL_ENDPOINT_URL", "").strip().rstrip("/")
