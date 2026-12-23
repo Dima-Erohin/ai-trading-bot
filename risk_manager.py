@@ -214,8 +214,18 @@ class RiskManager:
 
         # 1. Приоритет — точная спецификация брокера (MT5 symbol_info: уже в валюте депозита!)
         if symbol_specs:
-            tick_val = symbol_specs.get("tick_value")
+            tick_val_loss = symbol_specs.get("tick_value_loss")
+            tick_val = tick_val_loss if _is_pos_finite(tick_val_loss) else symbol_specs.get("tick_value")
             tick_sz = symbol_specs.get("tick_size")
+            if bool(symbol_specs.get("require_exact_specs", False)):
+                acc_ccy = str(symbol_specs.get("account_currency") or "").strip()
+                if _is_pos_finite(tick_val) and _is_pos_finite(tick_sz) and acc_ccy:
+                    return float(tick_val) * (pip_size / float(tick_sz))
+                raise ValueError(
+                    f"Невалидные серверные спецификации MT5 для {ticker}: "
+                    f"tick_value={tick_val!r}, tick_size={tick_sz!r}, account_currency={acc_ccy!r} "
+                    "(откат на _APPROX_USD_RATES в MT5-режиме запрещён)"
+                )
             if _is_pos_finite(tick_val) and _is_pos_finite(tick_sz):
                 return float(tick_val) * (pip_size / float(tick_sz))
 
@@ -260,11 +270,15 @@ class RiskManager:
         risk_pct: Optional[float] = None,
         usd_rates: Optional[Dict[str, float]] = None,
         symbol_specs: Optional[Dict[str, Any]] = None,
+        direction: Optional[str] = None,
+        sl_price: Optional[float] = None,
+        broker: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
         Рассчитывает объем позиции в лотах под фиксированный процент риска от баланса.
-        Округляет строго ВНИЗ (floor) к volume_step и отклоняет сделку, если volume_min
-        превышает целевой риск более чем в max_lot_risk_overshoot раз.
+        В MT5-режиме использует точный расчёт через broker.calc_exact_loss_per_lot / order_calc_profit
+        (с повторной проверкой фактического убытка для итогового лота) и запрещает откат на _APPROX_USD_RATES.
+        Округляет строго ВНИЗ (floor) к volume_step.
         """
         eff_risk_pct = self.risk_per_trade_pct if risk_pct is None else float(risk_pct)
         if not _is_pos_finite(balance):
@@ -282,6 +296,84 @@ class RiskManager:
 
         base, quote = self.extract_currencies(ticker)
         risk_amount = float(balance) * (eff_risk_pct / 100.0)
+        specs = symbol_specs or {}
+        vol_min = float(specs.get("volume_min") or self.MIN_LOT_SIZE)
+        vol_max = min(float(specs.get("volume_max") or self.MAX_LOT_SIZE), self.MAX_LOT_SIZE)
+        vol_step = float(specs.get("volume_step") or 0.01)
+        safe_step = vol_step if (math.isfinite(vol_step) and vol_step > 0.0) else 0.01
+        decimals = max(0, len(f"{safe_step:.8f}".rstrip("0").split(".")[-1]))
+
+        calc_per_lot_fn = getattr(broker, "calc_exact_loss_per_lot", None) if broker is not None else None
+        calc_exact_loss_fn = getattr(broker, "calc_exact_loss", None) if broker is not None else None
+        strict_mt5_mode = bool(specs.get("require_exact_specs", False)) or callable(calc_per_lot_fn)
+
+        # Ветка T12: точный денежный сайзинг через MT5 order_calc_profit / calc_exact_loss_per_lot
+        if callable(calc_per_lot_fn) and direction is not None and _is_pos_finite(sl_price):
+            loss_per_lot = calc_per_lot_fn(ticker, str(direction).upper(), float(entry_price), float(sl_price))
+            if not _is_pos_finite(loss_per_lot):
+                raise ValueError(
+                    f"Не удалось достоверно рассчитать денежный риск для {ticker} через MT5 "
+                    f"(order_calc_profit / серверные tick_value недоступны или невалидны)"
+                )
+            loss_per_lot_f = float(loss_per_lot)
+
+            def _verify_lot_loss(candidate_lot: float) -> float:
+                if callable(calc_exact_loss_fn):
+                    verified = calc_exact_loss_fn(
+                        ticker,
+                        str(direction).upper(),
+                        float(entry_price),
+                        float(sl_price),
+                        candidate_lot,
+                    )
+                    if not _is_pos_finite(verified):
+                        raise ValueError(
+                            f"Повторная проверка order_calc_profit для {ticker} ({candidate_lot} lot) вернула невалидное значение"
+                        )
+                    return float(verified)
+                return candidate_lot * loss_per_lot_f
+
+            raw_lots = risk_amount / loss_per_lot_f
+            if raw_lots < vol_min:
+                actual_min_risk = _verify_lot_loss(vol_min)
+                if actual_min_risk > risk_amount + 1e-9:
+                    raise ValueError(
+                        f"Минимальный лот {vol_min} превышает целевой бюджет риска "
+                        f"({actual_min_risk:.2f} > {risk_amount:.2f})"
+                    )
+                lot_size = vol_min
+                effective_risk_amount = actual_min_risk
+            else:
+                clamped = min(raw_lots, vol_max)
+                steps = math.floor(((clamped - vol_min) + 1e-12) / safe_step)
+                lot_size = round(max(vol_min, min(vol_min + max(0, steps) * safe_step, vol_max)), decimals)
+                effective_risk_amount = _verify_lot_loss(lot_size)
+                # Если повторная проверка order_calc_profit дала риск > бюджета — уменьшаем вниз по volume_step
+                while effective_risk_amount > risk_amount + 1e-9:
+                    next_lot = round(lot_size - safe_step, decimals)
+                    if next_lot < vol_min - 1e-12:
+                        raise ValueError(
+                            f"Фактический риск по order_calc_profit ({effective_risk_amount:.2f}) превышает бюджет "
+                            f"({risk_amount:.2f}) даже при минимальном лоте {vol_min}"
+                        )
+                    lot_size = next_lot
+                    effective_risk_amount = _verify_lot_loss(lot_size)
+
+            sl_dist_pips = abs(float(entry_price) - float(sl_price)) / self._get_pip_size(ticker)
+            pip_value_per_lot = (loss_per_lot_f / sl_dist_pips) if sl_dist_pips > 1e-12 else 0.0
+            return {
+                "lot_size": lot_size,
+                "risk_amount": round(effective_risk_amount, 2),
+                "pip_value_per_lot": round(pip_value_per_lot, 4),
+                "loss_per_lot": round(loss_per_lot_f, 4),
+            }
+
+        if strict_mt5_mode and not symbol_specs:
+            raise ValueError(
+                f"Отсутствуют достоверные серверные спецификации MT5 для {ticker} "
+                "(откат на _APPROX_USD_RATES в MT5-режиме запрещён)"
+            )
+
         pip_value_per_lot = self._estimate_pip_value_per_lot(
             base=base,
             quote=quote,
@@ -293,24 +385,20 @@ class RiskManager:
         if not _is_pos_finite(pip_value_per_lot):
             raise ValueError(f"Некорректная стоимость пипса для {ticker}: {pip_value_per_lot}")
 
-        specs = symbol_specs or {}
-        vol_min = float(specs.get("volume_min") or self.MIN_LOT_SIZE)
-        vol_max = min(float(specs.get("volume_max") or self.MAX_LOT_SIZE), self.MAX_LOT_SIZE)
-        vol_step = float(specs.get("volume_step") or 0.01)
-
         raw_lots = risk_amount / (float(sl_pips) * pip_value_per_lot)
         if raw_lots < vol_min:
             actual_min_risk = vol_min * float(sl_pips) * pip_value_per_lot
-            if actual_min_risk > risk_amount * self.max_lot_risk_overshoot:
+            limit = risk_amount + 1e-9 if strict_mt5_mode else risk_amount * self.max_lot_risk_overshoot
+            if actual_min_risk > limit:
                 raise ValueError(
                     f"Минимальный лот {vol_min} превышает лимит риска "
-                    f"(${actual_min_risk:.2f} > ${risk_amount:.2f} * {self.max_lot_risk_overshoot:.2f})"
+                    f"(${actual_min_risk:.2f} > ${limit:.2f})"
                 )
             lot_size = vol_min
             effective_risk_amount = actual_min_risk
         else:
             clamped = min(raw_lots, vol_max)
-            lot_size = max(vol_min, _floor_lot(clamped, vol_step))
+            lot_size = max(vol_min, _floor_lot(clamped, safe_step))
             effective_risk_amount = lot_size * float(sl_pips) * pip_value_per_lot
 
         return {
@@ -444,6 +532,9 @@ class RiskManager:
         usd_rates: Optional[Dict[str, float]] = None,
         symbol_specs: Optional[Dict[str, Any]] = None,
         active_intents: Optional[List[Dict[str, Any]]] = None,
+        direction: Optional[str] = None,
+        sl_price: Optional[float] = None,
+        broker: Optional[Any] = None,
     ) -> Dict[str, Any]:
         """
         Комплексная проверка допуска новой сделки:
@@ -563,6 +654,9 @@ class RiskManager:
                 risk_pct=risk_pct,
                 usd_rates=usd_rates,
                 symbol_specs=symbol_specs,
+                direction=direction,
+                sl_price=sl_price,
+                broker=broker,
             )
         except ValueError as exc:
             return _reject(str(exc))

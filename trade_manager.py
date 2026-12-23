@@ -799,6 +799,12 @@ class TradeManager:
                         eval_kwargs["symbol_specs"] = sym_specs
                     if "active_intents" in eval_params:
                         eval_kwargs["active_intents"] = active_intents
+                    if "direction" in eval_params:
+                        eval_kwargs["direction"] = direction
+                    if "sl_price" in eval_params:
+                        eval_kwargs["sl_price"] = stop_loss
+                    if "broker" in eval_params:
+                        eval_kwargs["broker"] = self.broker
                 except (TypeError, ValueError):
                     pass
 
@@ -879,11 +885,17 @@ class TradeManager:
                         actual_lot = (
                             _to_optional_float(order_res.get("lot_size")) or lot_size
                         ) if isinstance(order_res, dict) else lot_size
+                        actual_risk = (
+                            _to_optional_float(order_res.get("risk_amount")) or risk_amount
+                        ) if isinstance(order_res, dict) else risk_amount
+                        actual_risk_pips = (
+                            _to_optional_float(order_res.get("risk_pips")) or sl_pips
+                        ) if isinstance(order_res, dict) else sl_pips
 
                         msg = (
                             f"[MARKET] Открыт {direction} {symbol} @ {actual_entry:.{decimals}f} | "
                             f"SL: {stop_loss:.{decimals}f} | TP: {take_profit:.{decimals}f} | "
-                            f"Лот: {actual_lot:.2f} | Риск: ${risk_amount:.2f} ({sl_pips:.1f}p)"
+                            f"Лот: {actual_lot:.2f} | Риск: ${actual_risk:.2f} ({actual_risk_pips:.1f}p)"
                         )
                         logger.info(msg)
                         events.append(
@@ -901,8 +913,8 @@ class TradeManager:
                                     "take_profit": take_profit,
                                     "lots": actual_lot,
                                     "lot_size": actual_lot,
-                                    "risk_amount": risk_amount,
-                                    "risk_pips": sl_pips,
+                                    "risk_amount": actual_risk,
+                                    "risk_pips": actual_risk_pips,
                                     "spread_pips": spread_pips,
                                     "reason": sig.get("reason") or "Market entry",
                                     "order": order_res,

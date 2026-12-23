@@ -31,6 +31,10 @@ _AMBIGUOUS_RETCODES = frozenset({
 })
 
 
+class _OrderPrecheckRejected(RuntimeError):
+    """Локальный отказ ревалидации ДО вызова order_send (intent переводится в FAILED, не UNKNOWN)."""
+
+
 def is_live_trading_env_enabled() -> bool:
     """Второй ключ для Live-торговли: активен ТОЛЬКО при ALLOW_LIVE_TRADING=1."""
     return os.getenv("ALLOW_LIVE_TRADING", "0").strip() == "1"
@@ -505,20 +509,143 @@ class MT5Broker(BaseBroker):
                 acc = self._mt5.account_info()
             if info is None:
                 return None
+            acc_currency = str(getattr(acc, "currency", "") or "").strip() if acc is not None else ""
             return {
                 "broker_symbol": sym,
                 "tick_value": float(getattr(info, "trade_tick_value", 0.0) or 0.0),
+                "tick_value_loss": float(getattr(info, "trade_tick_value_loss", 0.0) or 0.0),
                 "tick_size": float(getattr(info, "trade_tick_size", 0.0) or 0.0),
                 "contract_size": float(getattr(info, "trade_contract_size", 0.0) or 0.0),
                 "volume_min": float(getattr(info, "volume_min", 0.01) or 0.01),
                 "volume_max": float(getattr(info, "volume_max", 50.0) or 50.0),
                 "volume_step": float(getattr(info, "volume_step", 0.01) or 0.01),
                 "digits": int(getattr(info, "digits", 5) or 5),
-                "account_currency": str(getattr(acc, "currency", "USD")) if acc is not None else "USD",
+                "account_currency": acc_currency,
+                "require_exact_specs": True,
             }
         except Exception as exc:
             logger.warning(f"[MT5Broker] Не удалось получить risk specs для {ticker}: {exc}")
             return None
+
+    def _calc_exact_loss_locked(
+        self,
+        sym: str,
+        sym_info: Any,
+        direction: str,
+        entry_price: float,
+        sl_price: float,
+        lot_size: float = 1.0,
+    ) -> Optional[float]:
+        """
+        Рассчитывает точный денежный убыток в валюте депозита (внутри MT5_IPC_LOCK):
+        1. Основной источник: нативный MT5 order_calc_profit(order_type, sym, lot_size, entry_price, sl_price).
+           Принимается только конечное отрицательное значение (возвращается abs(profit)).
+        2. Допустимый фолбэк: ТОЛЬКО достоверный серверный trade_tick_value_loss / trade_tick_value > 0
+           при известной валюте счёта и валидной геометрии SL/Entry.
+        3. При битой геометрии или отсутствии достоверных серверных спецификаций возвращает None.
+        """
+        norm_dir = str(direction or "").strip().upper()
+        if norm_dir not in ("LONG", "SHORT"):
+            return None
+        try:
+            entry = float(entry_price)
+            sl = float(sl_price)
+            vol = float(lot_size)
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(entry) and math.isfinite(sl) and math.isfinite(vol)):
+            return None
+        if entry <= 0.0 or sl <= 0.0 or vol <= 0.0:
+            return None
+
+        is_long = norm_dir == "LONG"
+        # Битая геометрия: без фолбэка, сразу отказ
+        if is_long and sl >= entry:
+            return None
+        if (not is_long) and sl <= entry:
+            return None
+
+        order_type = self._mt5.ORDER_TYPE_BUY if is_long else self._mt5.ORDER_TYPE_SELL
+
+        calc_profit_fn = getattr(self._mt5, "order_calc_profit", None)
+        if callable(calc_profit_fn):
+            try:
+                profit = calc_profit_fn(order_type, sym, vol, entry, sl)
+            except Exception as exc:
+                logger.warning(f"[MT5Broker] Ошибка order_calc_profit для {sym}: {exc}")
+                profit = None
+            if profit is not None and not isinstance(profit, bool):
+                try:
+                    pf = float(profit)
+                except (TypeError, ValueError):
+                    pf = float("nan")
+                if math.isfinite(pf) and pf < 0.0:
+                    return abs(pf)
+
+        # Фолбэк ТОЛЬКО на достоверный серверный trade_tick_value_loss / trade_tick_value > 0 при известной валюте счёта
+        if sym_info is None:
+            sym_info = self._mt5.symbol_info(sym)
+        if sym_info is None:
+            return None
+        acc = self._mt5.account_info()
+        acc_currency = str(getattr(acc, "currency", "") or "").strip() if acc is not None else ""
+        if not acc_currency:
+            return None
+
+        tick_size = float(getattr(sym_info, "trade_tick_size", 0.0) or 0.0)
+        tick_val_loss = float(getattr(sym_info, "trade_tick_value_loss", 0.0) or 0.0)
+        tick_val_raw = float(getattr(sym_info, "trade_tick_value", 0.0) or 0.0)
+        tick_val = tick_val_loss if (math.isfinite(tick_val_loss) and tick_val_loss > 0.0) else tick_val_raw
+
+        if math.isfinite(tick_size) and tick_size > 0.0 and math.isfinite(tick_val) and tick_val > 0.0:
+            loss = (abs(entry - sl) / tick_size) * tick_val * vol
+            if math.isfinite(loss) and loss > 0.0:
+                return loss
+        return None
+
+    def calc_exact_loss(
+        self,
+        ticker: str,
+        direction: str,
+        entry_price: float,
+        sl_price: float,
+        lot_size: float = 1.0,
+    ) -> Optional[float]:
+        """Возвращает точный денежный убыток в валюте депозита для заданного объёма или None."""
+        try:
+            self._ensure_connected()
+            sym = self.resolve_symbol(ticker)
+            if not sym:
+                return None
+            with config.MT5_IPC_LOCK:
+                sym_info = self._mt5.symbol_info(sym)
+                return self._calc_exact_loss_locked(
+                    sym=sym,
+                    sym_info=sym_info,
+                    direction=direction,
+                    entry_price=entry_price,
+                    sl_price=sl_price,
+                    lot_size=lot_size,
+                )
+        except Exception as exc:
+            logger.warning(f"[MT5Broker] Не удалось рассчитать точный убыток для {ticker}: {exc}")
+            return None
+
+    def calc_exact_loss_per_lot(
+        self,
+        ticker: str,
+        direction: str,
+        entry_price: float,
+        sl_price: float,
+    ) -> Optional[float]:
+        """Возвращает точный денежный убыток на 1.00 лот в валюте депозита через MT5 order_calc_profit или None."""
+        return self.calc_exact_loss(
+            ticker=ticker,
+            direction=direction,
+            entry_price=entry_price,
+            sl_price=sl_price,
+            lot_size=1.0,
+        )
 
     def _candidate_filling_modes(self, sym_info: Any, is_pending: bool = False) -> List[int]:
         """Возвращает приоритетный список режимов исполнения (с fallback при 10030 INVALID_FILL)."""
@@ -566,18 +693,72 @@ class MT5Broker(BaseBroker):
         decimals = max(0, len(f"{vstep:.8f}".rstrip("0").split(".")[-1]))
         return round(max(vmin, min(vol, vmax)), decimals)
 
-    def _validate_stops_and_margin(
+    def _validate_stops_geometry(
         self,
         sym: str,
         sym_info: Any,
-        order_type: int,
         is_long: bool,
         exec_price: float,
         sl_price: float,
         tp_price: float,
-        vol: float,
+        bid: Optional[float] = None,
+        ask: Optional[float] = None,
+        is_pending: bool = False,
     ) -> None:
-        """Проверяет геометрию SL/TP, минимальную дистанцию stops_level/freeze_level и свободную маржу."""
+        """
+        Проверяет геометрию SL/TP и минимальные дистанции trade_stops_level / trade_freeze_level
+        строго по спецификации MQL5:
+        - Рыночный LONG (вход по Ask): SL и TP проверяются относительно живого Bid (Bid - SL >= min_dist, TP - Bid >= min_dist).
+        - Рыночный SHORT (вход по Bid): SL и TP проверяются относительно живого Ask (SL - Ask >= min_dist и Ask < SL, Ask - TP >= min_dist).
+        - Отложенный LIMIT: SL и TP проверяются относительно цены ордера exec_price.
+        """
+        point = float(getattr(sym_info, "point", 0.0) or 0.0)
+        stops_lvl = int(getattr(sym_info, "trade_stops_level", 0) or 0)
+        freeze_lvl = int(getattr(sym_info, "trade_freeze_level", 0) or 0)
+        min_dist = max(stops_lvl, freeze_lvl) * point
+
+        if not is_pending and bid is not None and ask is not None:
+            b = float(bid)
+            a = float(ask)
+            if not (math.isfinite(b) and math.isfinite(a) and b > 0.0 and a > 0.0 and a >= b):
+                raise ValueError(f"Невалидные живые котировки Bid/Ask для {sym}: bid={bid}, ask={ask}")
+
+            if is_long:
+                if not (sl_price < b < tp_price) or not (sl_price < exec_price):
+                    raise ValueError(
+                        f"Нарушена MQL5-геометрия рыночного LONG для {sym}: "
+                        f"SL={sl_price}, Bid={b}, Ask={a}, Entry={exec_price}, TP={tp_price}"
+                    )
+                if min_dist > 0.0:
+                    if (b - sl_price) < min_dist - 1e-12:
+                        raise ValueError(
+                            f"SL слишком близко к Bid для LONG {sym}: "
+                            f"Bid-SL={b - sl_price:.6f} < min={min_dist:.6f}"
+                        )
+                    if (tp_price - b) < min_dist - 1e-12:
+                        raise ValueError(
+                            f"TP слишком близко к Bid для LONG {sym}: "
+                            f"TP-Bid={tp_price - b:.6f} < min={min_dist:.6f}"
+                        )
+            else:
+                if not (tp_price < a < sl_price) or not (exec_price < sl_price):
+                    raise ValueError(
+                        f"Нарушена MQL5-геометрия рыночного SHORT для {sym}: "
+                        f"TP={tp_price}, Bid={b}, Ask={a}, Entry={exec_price}, SL={sl_price}"
+                    )
+                if min_dist > 0.0:
+                    if (sl_price - a) < min_dist - 1e-12:
+                        raise ValueError(
+                            f"SL слишком близко к Ask для SHORT {sym}: "
+                            f"SL-Ask={sl_price - a:.6f} < min={min_dist:.6f}"
+                        )
+                    if (a - tp_price) < min_dist - 1e-12:
+                        raise ValueError(
+                            f"TP слишком близко к Ask для SHORT {sym}: "
+                            f"Ask-TP={a - tp_price:.6f} < min={min_dist:.6f}"
+                        )
+            return
+
         if is_long:
             if not (sl_price < exec_price < tp_price):
                 raise ValueError(
@@ -589,15 +770,38 @@ class MT5Broker(BaseBroker):
                     f"Нарушена геометрия SHORT для {sym}: TP={tp_price}, Entry={exec_price}, SL={sl_price}"
                 )
 
-        point = float(getattr(sym_info, "point", 0.0) or 0.0)
-        stops_lvl = int(getattr(sym_info, "trade_stops_level", 0) or 0)
-        freeze_lvl = int(getattr(sym_info, "trade_freeze_level", 0) or 0)
-        min_dist = max(stops_lvl, freeze_lvl) * point
         if min_dist > 0.0:
             if abs(exec_price - sl_price) < min_dist - 1e-12:
                 raise ValueError(f"SL слишком близко к цене для {sym}: dist={abs(exec_price - sl_price):.6f} < min={min_dist:.6f}")
             if abs(tp_price - exec_price) < min_dist - 1e-12:
                 raise ValueError(f"TP слишком близко к цене для {sym}: dist={abs(tp_price - exec_price):.6f} < min={min_dist:.6f}")
+
+    def _validate_stops_and_margin(
+        self,
+        sym: str,
+        sym_info: Any,
+        order_type: int,
+        is_long: bool,
+        exec_price: float,
+        sl_price: float,
+        tp_price: float,
+        vol: float,
+        bid: Optional[float] = None,
+        ask: Optional[float] = None,
+        is_pending: bool = False,
+    ) -> None:
+        """Проверяет геометрию SL/TP (по живым Bid/Ask для рыночных ордеров), stops/freeze level и свободную маржу."""
+        self._validate_stops_geometry(
+            sym=sym,
+            sym_info=sym_info,
+            is_long=is_long,
+            exec_price=exec_price,
+            sl_price=sl_price,
+            tp_price=tp_price,
+            bid=bid,
+            ask=ask,
+            is_pending=is_pending,
+        )
 
         # Проверка свободной маржи
         acc = self._mt5.account_info()
@@ -609,16 +813,187 @@ class MT5Broker(BaseBroker):
                     f"требуется {margin_req:.2f}, свободно {float(acc.margin_free):.2f}"
                 )
 
+    def _revalidate_market_attempt_locked(
+        self,
+        sym: str,
+        sym_info: Any,
+        order_type: int,
+        direction: str,
+        sl_price: float,
+        tp_price: float,
+        max_vol: float,
+        risk_budget: float,
+    ) -> Tuple[float, float, float, float, float]:
+        """
+        Выполняет полную ревалидацию живой котировки, геометрии SL/TP по Bid/Ask,
+        фактического денежного риска (order_calc_profit / серверные tick_value) и маржи
+        непосредственно перед отправкой рыночного ордера (и на каждом ретрае).
+        Возвращает (exec_price, validated_vol, actual_risk_amount, bid, ask).
+        При невозможности уложиться в бюджет риска или нарушении геометрии бросает _OrderPrecheckRejected.
+        """
+        is_long = str(direction).upper() == "LONG"
+        tick = self._mt5.symbol_info_tick(sym)
+        if tick is None:
+            raise _OrderPrecheckRejected(f"Нет живой котировки MT5 для {sym}")
+
+        if hasattr(tick, "time") and tick.time is not None:
+            try:
+                tick_ts = int(tick.time)
+            except (TypeError, ValueError):
+                tick_ts = 0
+            if tick_ts <= 0:
+                raise _OrderPrecheckRejected(f"Несвежая котировка MT5 (time={tick.time}) для {sym}")
+
+        try:
+            bid = float(getattr(tick, "bid", 0.0) or 0.0)
+            ask = float(getattr(tick, "ask", 0.0) or 0.0)
+        except (TypeError, ValueError) as exc:
+            raise _OrderPrecheckRejected(f"Некорректная котировка MT5 для {sym}: {exc}") from exc
+
+        if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0.0 and ask > 0.0 and ask >= bid):
+            raise _OrderPrecheckRejected(f"Невалидные Bid/Ask MT5 для {sym}: bid={bid}, ask={ask}")
+
+        exec_price = _round_to_tick(ask if is_long else bid, sym_info)
+
+        # 1. Проверка геометрии SL/TP по живым Bid/Ask (MQL5) и stops/freeze level
+        try:
+            self._validate_stops_geometry(
+                sym=sym,
+                sym_info=sym_info,
+                is_long=is_long,
+                exec_price=exec_price,
+                sl_price=sl_price,
+                tp_price=tp_price,
+                bid=bid,
+                ask=ask,
+                is_pending=False,
+            )
+        except ValueError as geo_exc:
+            raise _OrderPrecheckRejected(str(geo_exc)) from geo_exc
+
+        # 2. Точный расчёт фактического денежного риска по новой живой цене открытия
+        candidate_vol = float(max_vol)
+        actual_loss = self._calc_exact_loss_locked(
+            sym=sym,
+            sym_info=sym_info,
+            direction=direction,
+            entry_price=exec_price,
+            sl_price=sl_price,
+            lot_size=candidate_vol,
+        )
+        if actual_loss is None or not math.isfinite(actual_loss) or actual_loss <= 0.0:
+            raise _OrderPrecheckRejected(
+                f"Не удалось достоверно рассчитать фактический денежный риск для {sym} по цене {exec_price}"
+            )
+
+        budget = float(risk_budget)
+        if math.isfinite(budget) and budget > 0.0 and actual_loss > budget + 1e-6:
+            # Безопасно уменьшаем объём вниз по volume_step до укладывания в бюджет риска
+            loss_per_lot = self._calc_exact_loss_locked(
+                sym=sym,
+                sym_info=sym_info,
+                direction=direction,
+                entry_price=exec_price,
+                sl_price=sl_price,
+                lot_size=1.0,
+            )
+            if loss_per_lot is None or not math.isfinite(loss_per_lot) or loss_per_lot <= 0.0:
+                raise _OrderPrecheckRejected(
+                    f"Не удалось рассчитать loss_per_lot для пересчёта лота {sym} по цене {exec_price}"
+                )
+
+            vmin = float(getattr(sym_info, "volume_min", 0.01) or 0.01)
+            vmax = float(getattr(sym_info, "volume_max", 100.0) or 100.0)
+            vstep = float(getattr(sym_info, "volume_step", 0.01) or 0.01)
+            safe_step = vstep if (math.isfinite(vstep) and vstep > 0.0) else 0.01
+            decimals = max(0, len(f"{safe_step:.8f}".rstrip("0").split(".")[-1]))
+
+            raw_lot = budget / loss_per_lot
+            if raw_lot < vmin - 1e-12:
+                vmin_loss = self._calc_exact_loss_locked(
+                    sym=sym,
+                    sym_info=sym_info,
+                    direction=direction,
+                    entry_price=exec_price,
+                    sl_price=sl_price,
+                    lot_size=vmin,
+                )
+                if vmin_loss is None or not math.isfinite(vmin_loss) or vmin_loss > budget + 1e-6:
+                    raise _OrderPrecheckRejected(
+                        f"Фактический риск {sym} при живой цене {exec_price} превышает бюджет {budget:.2f} "
+                        f"даже при минимальном лоте {vmin} (риск={vmin_loss})"
+                    )
+                candidate_vol = vmin
+                actual_loss = vmin_loss
+            else:
+                clamped = min(raw_lot, candidate_vol, vmax)
+                steps = math.floor(((clamped - vmin) + 1e-12) / safe_step)
+                candidate_vol = round(max(vmin, min(vmin + max(0, steps) * safe_step, candidate_vol, vmax)), decimals)
+                actual_loss = self._calc_exact_loss_locked(
+                    sym=sym,
+                    sym_info=sym_info,
+                    direction=direction,
+                    entry_price=exec_price,
+                    sl_price=sl_price,
+                    lot_size=candidate_vol,
+                )
+                if actual_loss is None or not math.isfinite(actual_loss) or actual_loss <= 0.0:
+                    raise _OrderPrecheckRejected(
+                        f"Повторная проверка убытка для {sym} ({candidate_vol} lot) вернула невалидное значение"
+                    )
+                while actual_loss > budget + 1e-6:
+                    next_vol = round(candidate_vol - safe_step, decimals)
+                    if next_vol < vmin - 1e-12:
+                        raise _OrderPrecheckRejected(
+                            f"Фактический риск {sym} ({actual_loss:.2f}) превышает бюджет ({budget:.2f}) "
+                            f"даже при минимальном лоте {vmin}"
+                        )
+                    candidate_vol = next_vol
+                    actual_loss = self._calc_exact_loss_locked(
+                        sym=sym,
+                        sym_info=sym_info,
+                        direction=direction,
+                        entry_price=exec_price,
+                        sl_price=sl_price,
+                        lot_size=candidate_vol,
+                    )
+                    if actual_loss is None or not math.isfinite(actual_loss) or actual_loss <= 0.0:
+                        raise _OrderPrecheckRejected(
+                            f"Повторная проверка убытка для {sym} ({candidate_vol} lot) вернула невалидное значение"
+                        )
+
+        # 3. Финальная проверка геометрии и свободной маржи для итогового объёма candidate_vol
+        try:
+            self._validate_stops_and_margin(
+                sym=sym,
+                sym_info=sym_info,
+                order_type=order_type,
+                is_long=is_long,
+                exec_price=exec_price,
+                sl_price=sl_price,
+                tp_price=tp_price,
+                vol=candidate_vol,
+                bid=bid,
+                ask=ask,
+                is_pending=False,
+            )
+        except ValueError as val_exc:
+            raise _OrderPrecheckRejected(str(val_exc)) from val_exc
+
+        return exec_price, candidate_vol, round(actual_loss, 2), bid, ask
+
     def _send_with_retries(
         self,
         request: Dict[str, Any],
         sym_info: Any,
         is_pending: bool = False,
         refresh_price_fn: Optional[Any] = None,
+        refresh_request_fn: Optional[Any] = None,
     ) -> Any:
         """
         Отправляет order_send с fallback по filling_mode (10030) и ретраями ТОЛЬКО
         гарантированно неисполненных транзиентных ошибок (_TRANSIENT_RETCODES).
+        На каждой повторной попытке обновляет котировку и ревалидирует параметры через refresh_request_fn.
         Неопределённые ответы (10012 TIMEOUT, 10031 CONNECTION, None) НИКОГДА не повторяются вслепую!
         """
         invalid_fill = getattr(self._mt5, "TRADE_RETCODE_INVALID_FILL", 10030)
@@ -633,13 +1008,18 @@ class MT5Broker(BaseBroker):
 
         last_res = None
         for attempt in range(self.max_order_retries):
-            for fmode in filling_modes:
-                req = dict(request)
-                req["type_filling"] = fmode
-                if refresh_price_fn is not None and attempt > 0:
+            attempt_req = dict(request)
+            if attempt > 0:
+                if refresh_request_fn is not None:
+                    attempt_req = refresh_request_fn(attempt_req)
+                elif refresh_price_fn is not None:
                     fresh_px = refresh_price_fn()
                     if fresh_px is not None:
-                        req["price"] = fresh_px
+                        attempt_req["price"] = fresh_px
+
+            for fmode in filling_modes:
+                req = dict(attempt_req)
+                req["type_filling"] = fmode
 
                 self._assert_account_identity()
                 res = self._mt5.order_send(req)
@@ -686,20 +1066,27 @@ class MT5Broker(BaseBroker):
         stop_loss: float,
         volume: float,
     ) -> float:
-        """Оценивает денежный риск (USD) по серверным спецификациям символа; возвращает 0.0, если оценить нельзя."""
+        """Оценивает денежный риск в валюте счёта через order_calc_profit / серверные спецификации; 0.0 если оценить нельзя."""
         if entry_price <= 0.0 or stop_loss <= 0.0 or volume <= 0.0:
             return 0.0
         if not (math.isfinite(entry_price) and math.isfinite(stop_loss) and math.isfinite(volume)):
             return 0.0
+        if abs(float(entry_price) - float(stop_loss)) <= 1e-12:
+            return 0.0
         sym_info = self._mt5.symbol_info(broker_symbol)
         if sym_info is None:
             return 0.0
-        tick_size = float(getattr(sym_info, "trade_tick_size", 0.0) or 0.0)
-        tick_val = float(getattr(sym_info, "trade_tick_value", 0.0) or 0.0)
-        if tick_size > 0.0 and tick_val > 0.0 and math.isfinite(tick_size) and math.isfinite(tick_val):
-            ticks = abs(float(entry_price) - float(stop_loss)) / tick_size
-            risk_usd = round(ticks * tick_val * float(volume), 2)
-            return risk_usd if risk_usd > 0.0 and math.isfinite(risk_usd) else 0.0
+        direction = "LONG" if float(stop_loss) < float(entry_price) else "SHORT"
+        loss = self._calc_exact_loss_locked(
+            sym=broker_symbol,
+            sym_info=sym_info,
+            direction=direction,
+            entry_price=float(entry_price),
+            sl_price=float(stop_loss),
+            lot_size=float(volume),
+        )
+        if loss is not None and math.isfinite(loss) and loss > 0.0:
+            return round(loss, 2)
         return 0.0
 
     def _get_deals_for_order(
@@ -2167,26 +2554,25 @@ class MT5Broker(BaseBroker):
         with config.MT5_IPC_LOCK:
             self._assert_account_identity()
             sym_info = self._mt5.symbol_info(sym)
-            tick = self._mt5.symbol_info_tick(sym)
-            if sym_info is None or tick is None or tick.bid <= 0 or tick.ask <= 0:
-                raise RuntimeError(f"Нет котировки MT5 для {sym}")
+            if sym_info is None:
+                raise RuntimeError(f"Нет symbol_info MT5 для {sym}")
 
             digits = int(sym_info.digits)
-            vol = self._normalize_volume(sym_info, lot_size)
-            exec_price = _round_to_tick(float(tick.ask if is_long else tick.bid), sym_info)
+            initial_vol = self._normalize_volume(sym_info, lot_size)
             sl_price = _round_to_tick(float(stop_loss), sym_info)
             tp_price = _round_to_tick(float(take_profit), sym_info)
+            risk_budget = float(risk_amount)
 
-            # Проверка проскальзывания/лага AI-сигнала: если реальная дистанция до SL раздулась > 1.35x, отклоняем!
-            planned_sl_dist = abs(float(entry_price) - float(stop_loss))
-            actual_sl_dist = abs(exec_price - sl_price)
-            if planned_sl_dist > 1e-12 and actual_sl_dist > planned_sl_dist * float(getattr(config, "MAX_LOT_RISK_OVERSHOOT", 1.35)):
-                raise RuntimeError(
-                    f"Цена {sym} ушла с момента AI-сигнала (planned SL dist={planned_sl_dist:.{digits}f}, "
-                    f"actual={actual_sl_dist:.{digits}f} > 1.35x) — рыночный вход отменён"
-                )
-
-            self._validate_stops_and_margin(sym, sym_info, order_type, is_long, exec_price, sl_price, tp_price, vol)
+            exec_price, vol, actual_risk_amount, _bid, _ask = self._revalidate_market_attempt_locked(
+                sym=sym,
+                sym_info=sym_info,
+                order_type=order_type,
+                direction=direction.upper(),
+                sl_price=sl_price,
+                tp_price=tp_price,
+                max_vol=initial_vol,
+                risk_budget=risk_budget,
+            )
             self._assert_account_identity()
 
             intent_id, intent_comment = self._make_intent_id_and_comment("MARKET")
@@ -2198,6 +2584,7 @@ class MT5Broker(BaseBroker):
                 "stop_loss": sl_price,
                 "take_profit": tp_price,
                 "lot_size": vol,
+                "risk_amount": actual_risk_amount,
                 "risk_pips": float(risk_pips),
                 "spread_pips": float(spread_pips),
                 "caller_meta": dict(meta or {}),
@@ -2208,7 +2595,7 @@ class MT5Broker(BaseBroker):
                 direction=direction.upper(),
                 order_kind="MARKET",
                 status="PREPARED",
-                reserved_risk=float(risk_amount),
+                reserved_risk=float(actual_risk_amount),
                 comment=intent_comment,
                 created_at=now,
                 meta=intent_meta,
@@ -2228,18 +2615,55 @@ class MT5Broker(BaseBroker):
                 "type_time": self._mt5.ORDER_TIME_GTC,
             }
 
-            def _refresh_px() -> Optional[float]:
-                t = self._mt5.symbol_info_tick(sym)
-                if t is None or t.bid <= 0 or t.ask <= 0:
-                    return None
-                return _round_to_tick(float(t.ask if is_long else t.bid), sym_info)
+            latest_state: Dict[str, float] = {
+                "exec_price": exec_price,
+                "vol": vol,
+                "actual_risk": actual_risk_amount,
+            }
+
+            def _refresh_request(req_to_update: Dict[str, Any]) -> Dict[str, Any]:
+                new_px, new_vol, new_risk, _new_bid, _new_ask = self._revalidate_market_attempt_locked(
+                    sym=sym,
+                    sym_info=sym_info,
+                    order_type=order_type,
+                    direction=direction.upper(),
+                    sl_price=sl_price,
+                    tp_price=tp_price,
+                    max_vol=initial_vol,
+                    risk_budget=risk_budget,
+                )
+                latest_state["exec_price"] = new_px
+                latest_state["vol"] = new_vol
+                latest_state["actual_risk"] = new_risk
+                intent_meta["entry_price"] = new_px
+                intent_meta["lot_size"] = new_vol
+                intent_meta["risk_amount"] = new_risk
+                self.db.update_order_intent(
+                    intent_id,
+                    reserved_risk=float(new_risk),
+                    updated_at=now,
+                    meta=intent_meta,
+                )
+                updated = dict(req_to_update)
+                updated["price"] = new_px
+                updated["volume"] = new_vol
+                return updated
 
             self.db.update_order_intent(intent_id, status="SUBMITTED", updated_at=now)
             done_codes = (self._mt5.TRADE_RETCODE_DONE, getattr(self._mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010))
             ambiguous_reason: Optional[str] = None
             result = None
             try:
-                result = self._send_with_retries(request, sym_info, is_pending=False, refresh_price_fn=_refresh_px)
+                result = self._send_with_retries(
+                    request,
+                    sym_info,
+                    is_pending=False,
+                    refresh_request_fn=_refresh_request,
+                )
+            except _OrderPrecheckRejected as pre_exc:
+                intent_meta["error"] = str(pre_exc)
+                self.db.update_order_intent(intent_id, status="FAILED", updated_at=now, meta=intent_meta)
+                raise RuntimeError(f"MT5 market order отклонён при ревалидации {sym}: {pre_exc}") from pre_exc
             except Exception as send_exc:
                 ambiguous_reason = f"исключение при отправке ({type(send_exc).__name__}: {send_exc})"
                 intent_meta["error"] = str(send_exc)
@@ -2260,8 +2684,22 @@ class MT5Broker(BaseBroker):
                     self.db.update_order_intent(intent_id, status="FAILED", updated_at=now, meta=intent_meta)
                     raise RuntimeError(f"MT5 market order отклонен для {sym}: retcode={code}, comment={comment}")
                 else:
-                    fill_price = float(result.price) if getattr(result, "price", 0.0) > 0 else exec_price
-                    filled_vol = float(getattr(result, "volume", vol) or vol)
+                    fill_price = float(result.price) if getattr(result, "price", 0.0) > 0 else latest_state["exec_price"]
+                    filled_vol = float(getattr(result, "volume", latest_state["vol"]) or latest_state["vol"])
+                    recalc_loss = self._calc_exact_loss_locked(
+                        sym=sym,
+                        sym_info=sym_info,
+                        direction=direction.upper(),
+                        entry_price=fill_price,
+                        sl_price=sl_price,
+                        lot_size=filled_vol,
+                    )
+                    final_risk_amount = (
+                        round(recalc_loss, 2)
+                        if (recalc_loss is not None and math.isfinite(recalc_loss) and recalc_loss > 0.0)
+                        else latest_state["actual_risk"]
+                    )
+                    final_risk_pips = max(round(abs(fill_price - sl_price) / _pip_size(ticker), 2), 0.1)
                     mt5_ticket, mt5_pos_ident = self._resolve_position_identity_from_result(result, broker_symbol=sym, now=now)
 
         if ambiguous_reason is not None:
@@ -2301,6 +2739,9 @@ class MT5Broker(BaseBroker):
             "intent_id": intent_id,
             "partial_fill": bool(result.retcode == getattr(self._mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010)),
         })
+        intent_meta["entry_price"] = fill_price
+        intent_meta["lot_size"] = filled_vol
+        intent_meta["risk_amount"] = final_risk_amount
 
         with self.db.transaction():
             order_id = self.db.create_order(
@@ -2313,8 +2754,8 @@ class MT5Broker(BaseBroker):
                 stop_loss=sl_price,
                 take_profit=tp_price,
                 lot_size=filled_vol,
-                risk_amount=risk_amount,
-                risk_pips=risk_pips,
+                risk_amount=final_risk_amount,
+                risk_pips=final_risk_pips,
                 spread_pips=spread_pips,
                 created_at_utc=now,
                 filled_at_utc=now,
@@ -2330,8 +2771,8 @@ class MT5Broker(BaseBroker):
                 current_sl=sl_price,
                 take_profit=tp_price,
                 lot_size=filled_vol,
-                risk_amount=risk_amount,
-                risk_pips=risk_pips,
+                risk_amount=final_risk_amount,
+                risk_pips=final_risk_pips,
                 spread_pips=spread_pips,
                 opened_at_utc=now,
                 meta=full_meta,
@@ -2339,21 +2780,27 @@ class MT5Broker(BaseBroker):
             self.db.update_order_intent(
                 intent_id,
                 status="CONFIRMED",
+                reserved_risk=float(final_risk_amount),
                 mt5_order_ticket=int(getattr(result, "order", 0) or 0) or mt5_ticket,
                 mt5_position_identifier=mt5_pos_ident,
                 updated_at=now,
+                meta=intent_meta,
             )
             pos_row = self.db.get_position(pos_id)
 
         logger.info(
             f"[MT5Broker] Открыт {direction} {sym} (ticket={mt5_ticket}, pos_id={pos_id}) "
-            f"@ {fill_price:.{digits}f} | SL={sl_price:.{digits}f} | TP={tp_price:.{digits}f} | vol={filled_vol}"
+            f"@ {fill_price:.{digits}f} | SL={sl_price:.{digits}f} | TP={tp_price:.{digits}f} | "
+            f"vol={filled_vol} | risk={final_risk_amount:.2f}"
         )
         res_dict = dict(pos_row or {})
         res_dict.update({
             "order_id": order_id,
             "position_id": pos_id,
             "fill_price": fill_price,
+            "lot_size": filled_vol,
+            "risk_amount": final_risk_amount,
+            "risk_pips": final_risk_pips,
             "position": pos_row,
         })
         return res_dict
@@ -2403,7 +2850,19 @@ class MT5Broker(BaseBroker):
             if (not is_long) and lim_price <= float(tick.bid):
                 raise RuntimeError(f"SELL LIMIT {sym} ({lim_price}) <= текущего Bid ({tick.bid})")
 
-            self._validate_stops_and_margin(sym, sym_info, order_type, is_long, lim_price, sl_price, tp_price, vol)
+            self._validate_stops_and_margin(
+                sym,
+                sym_info,
+                order_type,
+                is_long,
+                lim_price,
+                sl_price,
+                tp_price,
+                vol,
+                bid=float(tick.bid),
+                ask=float(tick.ask),
+                is_pending=True,
+            )
             self._assert_account_identity()
 
             intent_id, intent_comment = self._make_intent_id_and_comment("LIMIT")
