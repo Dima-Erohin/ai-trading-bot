@@ -59,7 +59,14 @@ _INDEX_HOME_CURRENCY: Dict[str, str] = {
     "SWI20": "CHF",
 }
 
-_CLOSED_STATUSES = frozenset({"CLOSED", "CANCELLED", "CANCELED", "EXPIRED", "REJECTED"})
+_CLOSED_STATUSES = frozenset({
+    "CLOSED",
+    "CLOSED_PENDING_HISTORY",
+    "CANCELLED",
+    "CANCELED",
+    "EXPIRED",
+    "REJECTED",
+})
 
 
 def _is_pos_finite(val: Any) -> bool:
@@ -436,6 +443,7 @@ class RiskManager:
         risk_pct: Optional[float] = None,
         usd_rates: Optional[Dict[str, float]] = None,
         symbol_specs: Optional[Dict[str, Any]] = None,
+        active_intents: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
         Комплексная проверка допуска новой сделки:
@@ -485,6 +493,27 @@ class RiskManager:
         active_pending = [
             o for o in (pending_orders or []) if self._is_active_entry(o, is_pending=True)
         ]
+
+        # Защита P0-3: блокируем новые входы при наличии незавершённых order_intents (SUBMITTED/UNKNOWN)
+        unresolved_intents = [
+            i for i in (active_intents or [])
+            if isinstance(i, dict)
+            and str(i.get("status", "")).strip().upper() in ("SUBMITTED", "UNKNOWN")
+        ]
+        if unresolved_intents:
+            reserved_total = sum(
+                float(i.get("reserved_risk") or 0.0)
+                for i in unresolved_intents
+                if _is_pos_finite(i.get("reserved_risk"))
+            )
+            intent_syms = ", ".join(
+                sorted({str(i.get("symbol") or i.get("intent_id") or "?") for i in unresolved_intents})
+            )
+            return _reject(
+                f"Новые входы заблокированы: есть незакрытые order_intents "
+                f"({len(unresolved_intents)}: {intent_syms}, reserved_risk=${reserved_total:.2f}) — "
+                f"требуется сверка reconcile_state()"
+            )
 
         # Защита X-4: блокируем новые входы при наличии позиции/ордера без серверного SL или с неизвестным риском
         unprotected_desc = self._find_unprotected_exposure(active_open, active_pending)

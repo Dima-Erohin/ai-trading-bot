@@ -946,14 +946,43 @@ class TelegramController:
         else:
             return "⚠️ Не удалось выполнить /close_all: TradeManager не подключён."
 
+        report = (
+            getattr(self.trade_manager, "last_emergency_close_report", None)
+            if self.trade_manager is not None
+            else None
+        )
+        rem_open = 0
+        rem_pending = 0
+        rem_intents = 0
+        reconcile_ok = True
+        if isinstance(report, dict):
+            rem_open = int(report.get("remaining_open_positions", 0) or 0)
+            rem_pending = int(report.get("remaining_pending_orders", 0) or 0)
+            rem_intents = int(report.get("remaining_intents", 0) or 0)
+            reconcile_ok = bool(report.get("reconcile_ok", True))
+
         if isinstance(result, dict):
             closed = int(result.get("closed_positions", result.get("closed", 0)) or 0)
             cancelled = int(result.get("cancelled_orders", result.get("cancelled", 0)) or 0)
             errors = int(result.get("errors", 0) or 0)
-            if errors > 0:
+            rem_open = max(rem_open, int(result.get("remaining_open_positions", 0) or 0))
+            rem_pending = max(rem_pending, int(result.get("remaining_pending_orders", 0) or 0))
+            rem_intents = max(rem_intents, int(result.get("remaining_intents", 0) or 0))
+            if result.get("reconcile_ok") is False:
+                reconcile_ok = False
+            has_residual = bool(
+                result.get("residual_exposure")
+                or rem_open > 0
+                or rem_pending > 0
+                or rem_intents > 0
+                or not reconcile_ok
+            )
+            if errors > 0 or has_residual:
                 return (
-                    f"⚠️ <b>Экстренное закрытие завершено С ОШИБКАМИ!</b>\n"
+                    f"⚠️ <b>Экстренное закрытие завершено С ОШИБКАМИ / ОСТАТОЧНОЙ ЭКСПОЗИЦИЕЙ!</b>\n"
                     f"Закрыто: <b>{closed}</b> | Отменено: <b>{cancelled}</b> | ❌ Ошибок: <b>{errors}</b>\n"
+                    f"Остаток — открытых позиций: <b>{rem_open}</b> | ордеров: <b>{rem_pending}</b> | "
+                    f"UNKNOWN intents: <b>{rem_intents}</b>\n"
                     f"<i>Проверьте терминал MT5 вручную!</i>"
                 )
             return (
@@ -963,18 +992,38 @@ class TelegramController:
         if isinstance(result, list):
             closed = sum(1 for e in result if isinstance(e, dict) and str(e.get("type", "")).upper() == "POSITION_CLOSED")
             cancelled = sum(1 for e in result if isinstance(e, dict) and str(e.get("type", "")).upper() == "ORDER_CANCELLED")
+            partial = sum(1 for e in result if isinstance(e, dict) and str(e.get("type", "")).upper() == "POSITION_PARTIAL_CLOSED")
             errors = [e for e in result if isinstance(e, dict) and str(e.get("type", "")).upper() == "ORDER_ERROR"]
-            if errors:
-                err_msgs = "; ".join(str((e.get("data") or {}).get("error") or e.get("reason") or "MT5 error") for e in errors[:3])
+            has_residual = bool(
+                rem_open > 0
+                or rem_pending > 0
+                or rem_intents > 0
+                or not reconcile_ok
+                or partial > 0
+            )
+            if errors or has_residual:
+                err_msgs = "; ".join(
+                    str((e.get("data") or {}).get("error") or e.get("reason") or e.get("message") or "MT5 error")
+                    for e in errors[:3]
+                )
+                err_line = f"\n❌ <code>{_esc(err_msgs[:300])}</code>" if err_msgs else ""
                 return (
-                    f"⚠️ <b>Экстренное закрытие выполнено С ОШИБКАМИ ({len(errors)})!</b>\n"
+                    f"⚠️ <b>Экстренное закрытие выполнено С ОШИБКАМИ ({len(errors)}) / ОСТАТОЧНОЙ ЭКСПОЗИЦИЕЙ!</b>\n"
                     f"Закрыто: <b>{closed}</b> | Отменено: <b>{cancelled}</b>\n"
-                    f"❌ <code>{_esc(err_msgs[:300])}</code>\n"
+                    f"Остаток — открытых позиций: <b>{rem_open}</b> | ордеров: <b>{rem_pending}</b> | "
+                    f"UNKNOWN intents: <b>{rem_intents}</b>{err_line}\n"
                     f"<i>Проверьте терминал MT5 вручную!</i>"
                 )
             return (
                 f"🛑 <b>Экстренное закрытие выполнено (торговля на паузе).</b>\n"
                 f"Закрыто позиций: <b>{closed}</b> | Отменено ордеров: <b>{cancelled}</b>"
+            )
+        if rem_open > 0 or rem_pending > 0 or rem_intents > 0 or not reconcile_ok:
+            return (
+                f"⚠️ <b>Экстренное закрытие завершено С ОСТАТОЧНОЙ ЭКСПОЗИЦИЕЙ!</b>\n"
+                f"Остаток — открытых позиций: <b>{rem_open}</b> | ордеров: <b>{rem_pending}</b> | "
+                f"UNKNOWN intents: <b>{rem_intents}</b>\n"
+                f"<i>Проверьте терминал MT5 вручную!</i>"
             )
         return "🛑 <b>Экстренное закрытие выполнено (торговля на паузе).</b>"
 

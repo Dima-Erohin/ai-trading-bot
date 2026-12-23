@@ -17,7 +17,9 @@ _UNSET: Any = object()
 VALID_DIRECTIONS = frozenset({"LONG", "SHORT"})
 VALID_ORDER_TYPES = frozenset({"MARKET", "LIMIT"})
 VALID_ORDER_STATUSES = frozenset({"PENDING", "FILLED", "CANCELLED", "EXPIRED"})
-VALID_POSITION_STATUSES = frozenset({"OPEN", "CLOSED"})
+VALID_POSITION_STATUSES = frozenset({"OPEN", "CLOSED", "CLOSED_PENDING_HISTORY"})
+VALID_INTENT_STATUSES = frozenset({"PREPARED", "SUBMITTED", "CONFIRMED", "UNKNOWN", "RECONCILED", "FAILED"})
+ACTIVE_INTENT_STATUSES = frozenset({"SUBMITTED", "UNKNOWN"})
 
 
 def _to_utc_dt(value: Optional[Union[datetime, str]] = None) -> datetime:
@@ -98,6 +100,15 @@ def _normalize_position_status(status: str) -> str:
     if norm not in VALID_POSITION_STATUSES:
         raise ValueError(
             f"Invalid position status '{status}'; expected one of {sorted(VALID_POSITION_STATUSES)}"
+        )
+    return norm
+
+
+def _normalize_intent_status(status: str) -> str:
+    norm = str(status or "").strip().upper()
+    if norm not in VALID_INTENT_STATUSES:
+        raise ValueError(
+            f"Invalid intent status '{status}'; expected one of {sorted(VALID_INTENT_STATUSES)}"
         )
     return norm
 
@@ -193,7 +204,7 @@ class TradeDatabase:
                     ticker TEXT NOT NULL,
                     symbol TEXT NOT NULL,
                     direction TEXT NOT NULL CHECK (direction IN ('LONG', 'SHORT')),
-                    status TEXT NOT NULL CHECK (status IN ('OPEN', 'CLOSED')),
+                    status TEXT NOT NULL CHECK (status IN ('OPEN', 'CLOSED', 'CLOSED_PENDING_HISTORY')),
                     entry_price REAL NOT NULL,
                     initial_sl REAL NOT NULL,
                     current_sl REAL NOT NULL,
@@ -234,8 +245,29 @@ class TradeDatabase:
                     value TEXT,
                     updated_at_utc TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS order_intents (
+                    intent_id TEXT PRIMARY KEY,
+                    symbol TEXT NOT NULL,
+                    direction TEXT NOT NULL CHECK (direction IN ('LONG', 'SHORT')),
+                    order_kind TEXT NOT NULL CHECK (order_kind IN ('MARKET', 'LIMIT')),
+                    status TEXT NOT NULL CHECK (status IN ('PREPARED', 'SUBMITTED', 'CONFIRMED', 'UNKNOWN', 'RECONCILED', 'FAILED')),
+                    reserved_risk REAL NOT NULL DEFAULT 0.0,
+                    comment TEXT,
+                    mt5_order_ticket INTEGER,
+                    mt5_position_identifier INTEGER,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    meta TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_order_intents_status ON order_intents(status);
+                CREATE INDEX IF NOT EXISTS idx_order_intents_symbol ON order_intents(symbol);
                 """
             )
+            # Безопасная идемпотентная миграция старых БД для поддержки CLOSED_PENDING_HISTORY
+            self._migrate_positions_status_check()
+
             # Защита от дублирования позиции на один order_id (мягкая миграция для старых БД)
             try:
                 self._conn.execute(
@@ -244,7 +276,7 @@ class TradeDatabase:
                 )
             except sqlite3.IntegrityError:
                 logger.warning("В существующей БД обнаружены дублирующиеся positions.order_id; уникальный индекс пропущен.")
-            self._conn.execute("PRAGMA user_version = 2;")
+            self._conn.execute("PRAGMA user_version = 3;")
 
             with self.transaction():
                 now_iso = _format_utc()
@@ -265,6 +297,83 @@ class TradeDatabase:
                         now_iso,
                     ),
                 )
+
+    def _migrate_positions_status_check(self) -> None:
+        """
+        Атомарная идемпотентная миграция таблицы positions для существующих БД:
+        расширяет CHECK (status IN ('OPEN', 'CLOSED')) до поддержки 'CLOSED_PENDING_HISTORY'
+        с полным сохранением строк, колонок и индексов.
+        """
+        row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'positions'"
+        ).fetchone()
+        if row is None:
+            return
+        ddl = str(row["sql"] or "")
+        if "CLOSED_PENDING_HISTORY" in ddl:
+            return
+
+        self._conn.execute("PRAGMA foreign_keys = OFF;")
+        try:
+            with self.transaction():
+                existing_cols = [
+                    str(r["name"])
+                    for r in self._conn.execute("PRAGMA table_info(positions)").fetchall()
+                ]
+                self._conn.execute(
+                    """
+                    CREATE TABLE positions_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        order_id INTEGER REFERENCES orders(id),
+                        ticker TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        direction TEXT NOT NULL CHECK (direction IN ('LONG', 'SHORT')),
+                        status TEXT NOT NULL CHECK (status IN ('OPEN', 'CLOSED', 'CLOSED_PENDING_HISTORY')),
+                        entry_price REAL NOT NULL,
+                        initial_sl REAL NOT NULL,
+                        current_sl REAL NOT NULL,
+                        take_profit REAL NOT NULL,
+                        lot_size REAL NOT NULL,
+                        risk_amount REAL NOT NULL,
+                        risk_pips REAL NOT NULL,
+                        spread_pips REAL NOT NULL DEFAULT 0.0,
+                        breakeven_moved INTEGER NOT NULL DEFAULT 0,
+                        opened_at_utc TEXT NOT NULL,
+                        closed_at_utc TEXT,
+                        exit_price REAL,
+                        exit_reason TEXT,
+                        pnl_pips REAL,
+                        pnl_r REAL,
+                        pnl_usd REAL,
+                        meta_json TEXT
+                    );
+                    """
+                )
+                new_cols = [
+                    str(r["name"])
+                    for r in self._conn.execute("PRAGMA table_info(positions_new)").fetchall()
+                ]
+                common_cols = [c for c in new_cols if c in existing_cols]
+                cols_sql = ", ".join(common_cols)
+                self._conn.execute(
+                    f"INSERT INTO positions_new ({cols_sql}) SELECT {cols_sql} FROM positions;"
+                )
+                self._conn.execute("DROP TABLE positions;")
+                self._conn.execute("ALTER TABLE positions_new RENAME TO positions;")
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_positions_status ON positions(status);"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_positions_ticker ON positions(ticker);"
+                )
+                self._conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_positions_closed_at ON positions(closed_at_utc);"
+                )
+            logger.info(
+                "[TradeDatabase] Мигрирована таблица positions: добавлен статус CLOSED_PENDING_HISTORY."
+            )
+        finally:
+            self._conn.execute("PRAGMA foreign_keys = ON;")
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -345,6 +454,13 @@ class TradeDatabase:
     def _event_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
         d = dict(row)
         d["payload"] = _deserialize_json_field(d.get("payload_json"))
+        return d
+
+    @staticmethod
+    def _intent_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["reserved_risk"] = float(d.get("reserved_risk") or 0.0)
+        d["meta"] = _deserialize_json_field(d.get("meta"))
         return d
 
     # ------------------------------------------------------------------
@@ -679,6 +795,44 @@ class TradeDatabase:
             ).fetchall()
             return [self._position_row_to_dict(r) for r in rows]
 
+    def get_pending_history_positions(self) -> List[Dict[str, Any]]:
+        """Возвращает позиции, ожидающие появления закрывающей сделки в истории (status = 'CLOSED_PENDING_HISTORY')."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM positions WHERE status = 'CLOSED_PENDING_HISTORY' ORDER BY id ASC"
+            ).fetchall()
+            return [self._position_row_to_dict(r) for r in rows]
+
+    def mark_position_pending_history(
+        self,
+        pos_id: int,
+        meta: Optional[Any] = None,
+        meta_json: Optional[str] = None,
+    ) -> bool:
+        """Переводит открытую позицию в CLOSED_PENDING_HISTORY без записи фиктивного exit_price и PnL."""
+        with self.transaction():
+            if meta is not None or meta_json is not None:
+                meta_str = _serialize_json_field(meta, meta_json)
+                cur = self._conn.execute(
+                    """
+                    UPDATE positions
+                    SET status = 'CLOSED_PENDING_HISTORY',
+                        meta_json = ?
+                    WHERE id = ? AND status = 'OPEN'
+                    """,
+                    (meta_str, int(pos_id)),
+                )
+            else:
+                cur = self._conn.execute(
+                    """
+                    UPDATE positions
+                    SET status = 'CLOSED_PENDING_HISTORY'
+                    WHERE id = ? AND status = 'OPEN'
+                    """,
+                    (int(pos_id),),
+                )
+            return cur.rowcount > 0
+
     def get_closed_positions(self, limit: Optional[int] = 100) -> List[Dict[str, Any]]:
         """Возвращает закрытые позиции в обратном хронологическом порядке."""
         with self._lock:
@@ -726,7 +880,7 @@ class TradeDatabase:
                 """
                 UPDATE positions
                 SET meta_json = ?
-                WHERE id = ? AND status = 'OPEN'
+                WHERE id = ? AND status IN ('OPEN', 'CLOSED_PENDING_HISTORY')
                 """,
                 (meta_str, int(pos_id)),
             )
@@ -797,7 +951,7 @@ class TradeDatabase:
                     pnl_pips = ?,
                     pnl_r = ?,
                     pnl_usd = ?
-                WHERE id = ? AND status = 'OPEN'
+                WHERE id = ? AND status IN ('OPEN', 'CLOSED_PENDING_HISTORY')
                 """,
                 (
                     closed_iso,
@@ -946,3 +1100,145 @@ class TradeDatabase:
             "total_pnl_usd": total_pnl_usd,
             "max_drawdown_r": round(max_dd, 4),
         }
+
+    # ------------------------------------------------------------------
+    # Order Intents (P0-3: idempotency & ambiguous send protection)
+    # ------------------------------------------------------------------
+
+    def create_order_intent(
+        self,
+        intent_id: str,
+        symbol: str,
+        direction: str,
+        order_kind: str,
+        status: str = "PREPARED",
+        reserved_risk: float = 0.0,
+        comment: Optional[str] = None,
+        mt5_order_ticket: Optional[int] = None,
+        mt5_position_identifier: Optional[int] = None,
+        created_at: Optional[Union[datetime, str]] = None,
+        meta: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Создаёт запись order_intent перед отправкой ордера в MT5."""
+        norm_id = str(intent_id or "").strip()
+        if not norm_id:
+            raise ValueError("intent_id must be non-empty")
+        norm_dir = _normalize_direction(direction)
+        norm_kind = _normalize_order_type(order_kind)
+        norm_status = _normalize_intent_status(status)
+        ts_iso = _format_utc(created_at)
+        meta_str = _serialize_json_field(meta, None)
+
+        with self.transaction():
+            self._conn.execute(
+                """
+                INSERT INTO order_intents (
+                    intent_id, symbol, direction, order_kind, status,
+                    reserved_risk, comment, mt5_order_ticket, mt5_position_identifier,
+                    created_at, updated_at, meta
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    norm_id,
+                    str(symbol),
+                    norm_dir,
+                    norm_kind,
+                    norm_status,
+                    float(reserved_risk),
+                    None if comment is None else str(comment)[:31],
+                    None if mt5_order_ticket is None else int(mt5_order_ticket),
+                    None if mt5_position_identifier is None else int(mt5_position_identifier),
+                    ts_iso,
+                    ts_iso,
+                    meta_str,
+                ),
+            )
+            row = self._conn.execute(
+                "SELECT * FROM order_intents WHERE intent_id = ?",
+                (norm_id,),
+            ).fetchone()
+            return self._intent_row_to_dict(row)
+
+    def update_order_intent(
+        self,
+        intent_id: str,
+        status: Any = _UNSET,
+        reserved_risk: Any = _UNSET,
+        comment: Any = _UNSET,
+        mt5_order_ticket: Any = _UNSET,
+        mt5_position_identifier: Any = _UNSET,
+        updated_at: Optional[Union[datetime, str]] = None,
+        meta: Any = _UNSET,
+    ) -> bool:
+        """Обновляет статус и поля существующего order_intent."""
+        fields: List[str] = []
+        values: List[Any] = []
+
+        if status is not _UNSET:
+            fields.append("status = ?")
+            values.append(_normalize_intent_status(status))
+        if reserved_risk is not _UNSET:
+            fields.append("reserved_risk = ?")
+            values.append(float(reserved_risk))
+        if comment is not _UNSET:
+            fields.append("comment = ?")
+            values.append(None if comment is None else str(comment)[:31])
+        if mt5_order_ticket is not _UNSET:
+            fields.append("mt5_order_ticket = ?")
+            values.append(None if mt5_order_ticket is None else int(mt5_order_ticket))
+        if mt5_position_identifier is not _UNSET:
+            fields.append("mt5_position_identifier = ?")
+            values.append(None if mt5_position_identifier is None else int(mt5_position_identifier))
+        if meta is not _UNSET:
+            fields.append("meta = ?")
+            values.append(_serialize_json_field(meta, None))
+
+        if not fields:
+            return False
+
+        fields.append("updated_at = ?")
+        values.append(_format_utc(updated_at))
+        values.append(str(intent_id))
+
+        with self.transaction():
+            cur = self._conn.execute(
+                f"UPDATE order_intents SET {', '.join(fields)} WHERE intent_id = ?",
+                values,
+            )
+            return cur.rowcount > 0
+
+    def get_order_intent(self, intent_id: str) -> Optional[Dict[str, Any]]:
+        """Возвращает order_intent по intent_id или None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM order_intents WHERE intent_id = ?",
+                (str(intent_id),),
+            ).fetchone()
+            return self._intent_row_to_dict(row) if row is not None else None
+
+    def get_order_intents(
+        self,
+        statuses: Optional[List[str]] = None,
+        symbol: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Возвращает записи order_intents с опциональной фильтрацией по статусам и символу."""
+        clauses: List[str] = []
+        params: List[Any] = []
+        if statuses:
+            norm_statuses = [_normalize_intent_status(s) for s in statuses]
+            placeholders = ", ".join("?" for _ in norm_statuses)
+            clauses.append(f"status IN ({placeholders})")
+            params.extend(norm_statuses)
+        if symbol is not None:
+            clauses.append("symbol = ?")
+            params.append(str(symbol))
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM order_intents {where_sql} ORDER BY created_at ASC, intent_id ASC"
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._intent_row_to_dict(r) for r in rows]
+
+    def get_active_order_intents(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Возвращает незакрытые order_intents в статусах SUBMITTED или UNKNOWN."""
+        return self.get_order_intents(statuses=["SUBMITTED", "UNKNOWN"], symbol=symbol)

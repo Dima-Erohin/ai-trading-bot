@@ -222,6 +222,7 @@ class TradeManager:
         self._manual_paused: bool = False
         self._last_reconcile_ok: bool = True
         self._last_reconcile_error: Optional[str] = None
+        self.last_emergency_close_report: Optional[Dict[str, Any]] = None
         self._lock = threading.RLock()
 
     def _maybe_reset_daily_state(self, now: datetime) -> None:
@@ -331,17 +332,37 @@ class TradeManager:
                         updated_at_utc=now,
                     )
 
+    def _get_active_order_intents(self) -> List[Dict[str, Any]]:
+        """Возвращает незакрытые order_intents (SUBMITTED/UNKNOWN) из брокера или SQLite БД."""
+        fn = getattr(self.broker, "get_active_order_intents", None)
+        if callable(fn):
+            try:
+                return list(fn() or [])
+            except Exception as exc:
+                logger.warning(f"[TradeManager] Ошибка чтения active_order_intents у брокера: {exc}")
+        db = getattr(self.broker, "db", None)
+        db_fn = getattr(db, "get_active_order_intents", None) if db is not None else None
+        if callable(db_fn):
+            try:
+                return list(db_fn() or [])
+            except Exception as exc:
+                logger.warning(f"[TradeManager] Ошибка чтения active_order_intents из БД: {exc}")
+        return []
+
     def get_status(self) -> Dict[str, Any]:
         """Возвращает агрегированный снимок состояния счета, позиций и ордеров."""
         with self._lock:
             state = dict(self.broker.get_account_info() or {})
             open_positions = list(self.broker.get_open_positions() or [])
             pending_orders = list(self.broker.get_pending_orders() or [])
+            active_intents = self._get_active_order_intents()
             state["is_paused"] = bool(self._manual_paused or state.get("is_paused", False))
             state["open_positions"] = open_positions
             state["pending_orders"] = pending_orders
             state["open_positions_count"] = len(open_positions)
             state["pending_orders_count"] = len(pending_orders)
+            state["active_order_intents"] = active_intents
+            state["active_order_intents_count"] = len(active_intents)
             reconcile_ok, reconcile_err = self._is_reconcile_healthy()
             state["last_reconcile_ok"] = reconcile_ok
             state["last_reconcile_error"] = reconcile_err or None
@@ -654,10 +675,11 @@ class TradeManager:
                     )
                 return events
 
-            # Получаем актуальное состояние счета, позиций и ордеров
+            # Получаем актуальное состояние счета, позиций, ордеров и активных order_intents
             account_state = self.broker.get_account_info() or {}
             open_positions = list(self.broker.get_open_positions() or [])
             pending_orders = list(self.broker.get_pending_orders() or [])
+            active_intents = self._get_active_order_intents()
             min_conf = float(getattr(config, "MIN_CONFIDENCE_SCORE", 60.0))
 
             for sig in signals:
@@ -772,8 +794,11 @@ class TradeManager:
                     "pending_orders": pending_orders,
                 }
                 try:
-                    if "symbol_specs" in inspect.signature(self.risk_manager.evaluate_trade_approval).parameters:
+                    eval_params = inspect.signature(self.risk_manager.evaluate_trade_approval).parameters
+                    if "symbol_specs" in eval_params:
                         eval_kwargs["symbol_specs"] = sym_specs
+                    if "active_intents" in eval_params:
+                        eval_kwargs["active_intents"] = active_intents
                 except (TypeError, ValueError):
                     pass
 
@@ -781,6 +806,12 @@ class TradeManager:
 
                 approved = bool(approval.get("approved", False))
                 reject_reason = str(approval.get("reason") or "Отклонено риск-менеджером")
+                if approved and active_intents:
+                    approved = False
+                    reject_reason = (
+                        f"Новые входы заблокированы: есть незакрытые order_intents ({len(active_intents)}) — "
+                        "требуется сверка reconcile_state()"
+                    )
                 if approved and (self._manual_paused or account_state.get("is_paused")):
                     approved = False
                     reject_reason = str(account_state.get("pause_reason") or "Торговля на паузе")
@@ -929,10 +960,11 @@ class TradeManager:
                             )
                         )
 
-                    # Обязательно перечитываем позиции и отложенные ордера после каждой сделки
+                    # Обязательно перечитываем позиции, отложенные ордера и active_intents после каждой сделки
                     account_state = self.broker.get_account_info() or account_state
                     open_positions = list(self.broker.get_open_positions() or [])
                     pending_orders = list(self.broker.get_pending_orders() or [])
+                    active_intents = self._get_active_order_intents()
 
                 except Exception as exc:
                     err_msg = f"[ERROR] Ошибка выставления {action} {symbol}: {exc}"
@@ -946,6 +978,10 @@ class TradeManager:
                             {"action": action, "direction": direction, "error": str(exc)},
                         )
                     )
+                    # Перечитываем состояние после ошибки (напр. при записи UNKNOWN order_intent)
+                    open_positions = list(self.broker.get_open_positions() or [])
+                    pending_orders = list(self.broker.get_pending_orders() or [])
+                    active_intents = self._get_active_order_intents()
 
             return events
 
@@ -1185,6 +1221,40 @@ class TradeManager:
         actual_exit = (
             _to_optional_float(close_res.get("exit_price")) or exit_price
         ) if isinstance(close_res, dict) else exit_price
+
+        is_partial = isinstance(close_res, dict) and (
+            bool(close_res.get("partial_close"))
+            or close_res.get("closed") is False
+            or str(close_res.get("status", "")).upper() == "OPEN"
+        )
+        if is_partial:
+            rem_vol = _to_optional_float(close_res.get("remaining_volume"))
+            filled_vol = _to_optional_float(close_res.get("filled_volume"))
+            msg = (
+                f"[PARTIAL_CLOSE:{exit_reason}] Частично закрыт {direction} {symbol} (#{pos_id}) "
+                f"@ {actual_exit:.{decimals}f} | закрыто={filled_vol}, остаток={rem_vol} лота (OPEN)"
+            )
+            logger.warning(msg)
+            data: Dict[str, Any] = {
+                "position_id": pos_id,
+                "direction": direction,
+                "entry_price": pos.get("entry_price"),
+                "price": actual_exit,
+                "close_price": actual_exit,
+                "exit_price": actual_exit,
+                "exit_reason": exit_reason,
+                "reason": exit_reason,
+                "closed": False,
+                "partial_close": True,
+                "filled_volume": filled_vol,
+                "remaining_volume": rem_vol,
+                "lot_size": close_res.get("lot_size"),
+                "risk_amount": close_res.get("risk_amount"),
+                "close_result": close_res,
+            }
+            if extra_data:
+                data.update(extra_data)
+            return _make_event("POSITION_PARTIAL_CLOSED", ticker, symbol, msg, data)
 
         msg = (
             f"[CLOSE:{exit_reason}] Закрыт {direction} {symbol} (#{pos_id}) "
@@ -1429,18 +1499,27 @@ class TradeManager:
 
     def emergency_close_all(self, now_utc: Optional[datetime] = None) -> List[Dict[str, Any]]:
         """
-        Экстренно ставит торговлю на ручную паузу (чтобы идущий AI-скан не открыл новые сделки),
-        отменяет все отложенные ордера и закрывает все открытые позиции с exit_reason='MANUAL'.
+        Атомарное экстренное закрытие (/close_all, P0-6):
+        1. Установить паузу (is_paused = True).
+        2. Синхронизировать с сервером (reconcile_state).
+        3. Отменить все PENDING-ордера (перехватывая ошибки по каждому ордеру отдельно).
+        4. Повторно синхронизировать с MT5 (подхватить лимитки, успевшие исполниться во время отмены).
+        5. Закрыть все фактически открытые позиции (перехватывая ошибки по каждой позиции отдельно).
+        6. Выполнить финальную серверную проверку остаточных ордеров, позиций, UNKNOWN intents и IPC.
+        7. Зафиксировать ORDER_ERROR и флаг residual_exposure при любой остаточной экспозиции/ошибке.
         """
         with self._lock:
             now = _to_utc(now_utc)
+            # 1. Пауза до любых действий, чтобы параллельный AI-скан не открыл новые сделки
             self.pause("MANUAL: Экстренное закрытие /close_all")
             events: List[Dict[str, Any]] = []
+
+            # 2. Первичная синхронизация с сервером
             events.extend(self._reconcile_broker(now))
 
+            # 3. Отмена всех PENDING-ордеров (с раздельной обработкой ошибок и проверкой исполнения в гонке)
             pending_orders = list(self.broker.get_pending_orders() or [])
-            open_positions = list(self.broker.get_open_positions() or [])
-
+            db = getattr(self.broker, "db", None)
             for order in pending_orders:
                 order_id = order["id"]
                 ticker = str(order.get("ticker", ""))
@@ -1466,6 +1545,37 @@ class TradeManager:
                                 },
                             )
                         )
+                    else:
+                        # Проверяем: ордер успел исполниться (FILLED) или реально остался PENDING/не отменился?
+                        refreshed_status: Optional[str] = None
+                        if db is not None and callable(getattr(db, "get_order", None)):
+                            refreshed = db.get_order(order_id)
+                            if refreshed is not None:
+                                refreshed_status = str(refreshed.get("status") or "").upper()
+                        if refreshed_status == "FILLED":
+                            logger.info(
+                                f"[MANUAL] Лимитный ордер {direction} {symbol} (#{order_id}) "
+                                "успел исполниться во время отмены — будет закрыт на следующем шаге."
+                            )
+                        else:
+                            err_msg = (
+                                f"[ERROR] Не удалось отменить лимитный ордер {direction} {symbol} (#{order_id}): "
+                                "cancel_order вернул False (ордер остаётся PENDING)"
+                            )
+                            logger.error(err_msg)
+                            events.append(
+                                _make_event(
+                                    "ORDER_ERROR",
+                                    ticker,
+                                    symbol,
+                                    err_msg,
+                                    {
+                                        "operation": "MANUAL_CANCEL",
+                                        "order_id": order_id,
+                                        "error": "cancel_order returned False",
+                                    },
+                                )
+                            )
                 except Exception as exc:
                     err_msg = f"[ERROR] Ошибка экстренной отмены ордера {symbol} (#{order_id}): {exc}"
                     logger.error(err_msg)
@@ -1479,6 +1589,11 @@ class TradeManager:
                         )
                     )
 
+            # 4. Повторная синхронизация с MT5, чтобы подхватить любую лимитку, исполнившуюся во время отмены
+            events.extend(self._reconcile_broker(now))
+
+            # 5. Закрытие ВСЕХ фактически открытых позиций (свежий список после повторной сверки!)
+            open_positions = list(self.broker.get_open_positions() or [])
             if open_positions:
                 pos_tickers = list(dict.fromkeys(str(p["ticker"]) for p in open_positions if p.get("ticker")))
                 quotes: Dict[str, Dict[str, Any]] = {}
@@ -1509,7 +1624,29 @@ class TradeManager:
                         )
                         continue
                     try:
-                        events.append(self._close_and_record(pos, exit_price, "MANUAL", now))
+                        close_ev = self._close_and_record(pos, exit_price, "MANUAL", now)
+                        events.append(close_ev)
+                        if close_ev.get("type") == "POSITION_PARTIAL_CLOSED":
+                            rem_vol = (close_ev.get("data") or {}).get("remaining_volume")
+                            err_msg = (
+                                f"[ERROR] Неполное экстренное закрытие {symbol} (#{pos_id}): "
+                                f"остаток {rem_vol} лота остаётся OPEN"
+                            )
+                            logger.error(err_msg)
+                            events.append(
+                                _make_event(
+                                    "ORDER_ERROR",
+                                    ticker,
+                                    symbol,
+                                    err_msg,
+                                    {
+                                        "operation": "MANUAL_CLOSE_PARTIAL",
+                                        "position_id": pos_id,
+                                        "remaining_volume": rem_vol,
+                                        "error": err_msg,
+                                    },
+                                )
+                            )
                     except Exception as exc:
                         err_msg = f"[ERROR] Ошибка экстренного закрытия {symbol} (#{pos_id}): {exc}"
                         logger.error(err_msg)
@@ -1523,4 +1660,65 @@ class TradeManager:
                             )
                         )
 
+            # 6. Финальная серверная проверка остаточных ордеров, позиций, UNKNOWN intents и состояния IPC
+            events.extend(self._reconcile_broker(now))
+            reconcile_ok, reconcile_err = self._is_reconcile_healthy()
+            remaining_open = list(self.broker.get_open_positions() or [])
+            remaining_pending = list(self.broker.get_pending_orders() or [])
+            remaining_intents = self._get_active_order_intents()
+            residual_exposure = bool(
+                (not reconcile_ok)
+                or len(remaining_open) > 0
+                or len(remaining_pending) > 0
+                or len(remaining_intents) > 0
+            )
+
+            # 7. Фиксация ORDER_ERROR и структурированного отчёта при остаточной экспозиции / сбое сверки
+            if residual_exposure:
+                parts: List[str] = []
+                if remaining_open:
+                    parts.append(f"открытых позиций: {len(remaining_open)}")
+                if remaining_pending:
+                    parts.append(f"отложенных ордеров: {len(remaining_pending)}")
+                if remaining_intents:
+                    parts.append(f"незакрытых intents: {len(remaining_intents)}")
+                if not reconcile_ok:
+                    parts.append(f"сбой сверки MT5: {reconcile_err}")
+                summary = ", ".join(parts)
+                err_msg = f"[ERROR] После /close_all осталась остаточная экспозиция/ошибка ({summary})"
+                logger.error(err_msg)
+                events.append(
+                    _make_event(
+                        "ORDER_ERROR",
+                        "",
+                        "SYSTEM",
+                        err_msg,
+                        {
+                            "operation": "EMERGENCY_CLOSE_VERIFY",
+                            "residual_exposure": True,
+                            "remaining_open_positions": len(remaining_open),
+                            "remaining_pending_orders": len(remaining_pending),
+                            "remaining_intents": len(remaining_intents),
+                            "reconcile_ok": reconcile_ok,
+                            "reconcile_error": reconcile_err or None,
+                            "error": summary,
+                        },
+                    )
+                )
+
+            error_events = [e for e in events if str(e.get("type", "")).upper() == "ORDER_ERROR"]
+            closed_count = sum(1 for e in events if str(e.get("type", "")).upper() == "POSITION_CLOSED")
+            cancelled_count = sum(1 for e in events if str(e.get("type", "")).upper() == "ORDER_CANCELLED")
+            self.last_emergency_close_report = {
+                "ok": (not residual_exposure) and (len(error_events) == 0),
+                "residual_exposure": residual_exposure,
+                "closed_positions": closed_count,
+                "cancelled_orders": cancelled_count,
+                "errors": len(error_events),
+                "remaining_open_positions": len(remaining_open),
+                "remaining_pending_orders": len(remaining_pending),
+                "remaining_intents": len(remaining_intents),
+                "reconcile_ok": reconcile_ok,
+                "reconcile_error": reconcile_err or None,
+            }
             return events
