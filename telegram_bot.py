@@ -892,33 +892,41 @@ class TelegramController:
         return "⏸ <b>Торговля поставлена на паузу.</b> Новые входы отключены; текущие позиции продолжают сопровождаться."
 
     def _cmd_resume(self, arg: str = "") -> str:
+        tokens = [t for t in str(arg or "").strip().split() if t]
+        explicit_reset = any(t.lower() in ("reset", "--reset", "reset_daily") for t in tokens)
+        target_tokens = [t for t in tokens if t.lower() not in ("reset", "--reset", "reset_daily")]
+        target_arg = " ".join(target_tokens)
+
         if len(self.accounts) > 1 and self.on_resume is None:
-            targets = self._select_target_accounts(arg)
+            targets = self._select_target_accounts(target_arg)
             if not targets:
-                return f"❓ Аккаунт <code>{_esc(arg)}</code> не найден."
+                return f"❓ Аккаунт <code>{_esc(target_arg)}</code> не найден."
             resumed_labels = []
             for acc in targets:
                 tm = acc.get("trade_manager")
                 if tm is not None and hasattr(tm, "resume"):
                     try:
-                        tm.resume(reset_kill_switch=True)
+                        tm.resume(reset_daily_counters=explicit_reset)
                     except TypeError:
                         tm.resume()
                     resumed_labels.append(str(acc.get("label") or acc.get("name")))
-            return f"▶️ <b>Торговля возобновлена для:</b> <code>{_esc(', '.join(resumed_labels))}</code>."
+            suffix = " (дневные счётчики риска сброшены)" if explicit_reset else " (дневные счётчики риска сохранены)"
+            return f"▶️ <b>Торговля возобновлена для:</b> <code>{_esc(', '.join(resumed_labels))}</code>{suffix}."
 
         if self.on_resume is not None:
             self.on_resume()
         elif self.trade_manager is not None and hasattr(self.trade_manager, "resume"):
             try:
-                self.trade_manager.resume(reset_kill_switch=True)
+                self.trade_manager.resume(reset_daily_counters=explicit_reset)
             except TypeError:
                 self.trade_manager.resume()
         elif self.db is not None and hasattr(self.db, "set_state"):
             self.db.set_state("paused", "0")
         else:
             return "⚠️ Не удалось снять паузу: TradeManager/DB не подключены."
-        return "▶️ <b>Торговля возобновлена.</b> Пауза и дневной Kill-Switch сброшены."
+        if explicit_reset:
+            return "▶️ <b>Торговля возобновлена.</b> Пауза и дневные счётчики риска сброшены."
+        return "▶️ <b>Торговля возобновлена.</b> Пауза снята (дневные счётчики риска сохранены)."
 
     def _cmd_close_all(self, arg: str = "") -> str:
         if len(self.accounts) > 1 and self.on_close_all is None:

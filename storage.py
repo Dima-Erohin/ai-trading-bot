@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -528,10 +529,13 @@ class TradeDatabase:
     def reset_daily_counters_if_new_day(
         self,
         now_utc: Optional[Union[datetime, str]] = None,
+        fresh_balance: Optional[float] = None,
     ) -> bool:
         """
         Сбрасывает дневной PnL, базовый баланс дня, серию убытков и авто-паузу
         при наступлении нового торгового дня UTC. Возвращает True, если сброс выполнен.
+        Если передан fresh_balance, он используется как свежий Balance на 00:00 UTC
+        (и одновременно обновляет balance и daily_start_balance).
         """
         target_date = _format_utc_date(now_utc)
         now_iso = _format_utc(now_utc)
@@ -540,6 +544,15 @@ class TradeDatabase:
             state = self.get_account_state()
             if target_date <= state["daily_date_utc"]:
                 return False
+
+            if fresh_balance is not None:
+                if isinstance(fresh_balance, bool):
+                    raise ValueError(f"Invalid fresh_balance: {fresh_balance!r}")
+                base_balance = float(fresh_balance)
+                if not math.isfinite(base_balance) or base_balance <= 0.0:
+                    raise ValueError(f"Invalid fresh_balance: {fresh_balance!r}")
+            else:
+                base_balance = float(state["balance"])
 
             pause_reason = state.get("pause_reason")
             is_manual_pause = bool(
@@ -551,15 +564,19 @@ class TradeDatabase:
             next_paused = True if is_manual_pause else False
             next_reason = pause_reason if is_manual_pause else None
 
-            self.update_account_state(
-                daily_start_balance=state["balance"],
-                daily_pnl=0.0,
-                daily_date_utc=target_date,
-                consecutive_losses=0,
-                is_paused=next_paused,
-                pause_reason=next_reason,
-                updated_at_utc=now_iso,
-            )
+            update_kwargs: Dict[str, Any] = {
+                "daily_start_balance": base_balance,
+                "daily_pnl": 0.0,
+                "daily_date_utc": target_date,
+                "consecutive_losses": 0,
+                "is_paused": next_paused,
+                "pause_reason": next_reason,
+                "updated_at_utc": now_iso,
+            }
+            if fresh_balance is not None:
+                update_kwargs["balance"] = base_balance
+
+            self.update_account_state(**update_kwargs)
             return True
 
     # ------------------------------------------------------------------
