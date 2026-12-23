@@ -243,6 +243,9 @@ class Analyzer:
                 "reward_pips": 0.0,
                 "risk_reward_ratio": 0.0,
                 "pullback_rrr": 0.0,
+                "pullback_risk_pips": 0.0,
+                "pullback_reward_pips": 0.0,
+                "pullback_valid": False,
                 "raw_risk_reward_ratio": 0.0,
                 "spread_pips": spread_pips,
                 "adr_pips": adr_pips,
@@ -289,14 +292,24 @@ class Analyzer:
         risk_pips = DataProvider.calc_pips(ticker, eff_risk)
         reward_pips = DataProvider.calc_pips(ticker, eff_reward)
 
-        # Расчет спред-скорректированного R:R при входе лимитом от pullback_entry
+        # Расчет точного R:R при входе лимитом от pullback_entry:
+        # BUY LIMIT исполняется строго по Ask = pullback_entry (SL/TP по Bid),
+        # SELL LIMIT исполняется строго по Bid = pullback_entry (SL/TP по Ask),
+        # поэтому фактический риск равен |pullback_entry - stop_loss| без двойного учёта спреда.
         if direction == "LONG":
-            pb_risk = max((pullback_entry - stop_loss) + spread_price, 1e-12)
-            pb_reward = max((take_profit - pullback_entry) - spread_price, 0.0)
+            pb_risk_raw = pullback_entry - stop_loss
+            pb_valid_geom = (pb_risk_raw > 1e-12) and (take_profit > pullback_entry)
+            pb_risk = max(pb_risk_raw, 1e-12)
+            pb_reward = max(take_profit - pullback_entry, 0.0)
         else:
-            pb_risk = max((stop_loss - pullback_entry) + spread_price, 1e-12)
-            pb_reward = max((pullback_entry - take_profit) - spread_price, 0.0)
-        pullback_rrr = round(pb_reward / pb_risk, 2) if pb_reward > 0 else 0.0
+            pb_risk_raw = stop_loss - pullback_entry
+            # Для SELL LIMIT дистанция до SL обязана быть строго больше спреда, чтобы Ask при активации не выбил SL
+            pb_valid_geom = (pb_risk_raw > spread_price + 1e-12) and (pullback_entry > take_profit)
+            pb_risk = max(pb_risk_raw, 1e-12)
+            pb_reward = max(pullback_entry - take_profit, 0.0)
+        pullback_rrr = round(pb_reward / pb_risk, 2) if (pb_valid_geom and pb_reward > 0) else 0.0
+        pullback_risk_pips = DataProvider.calc_pips(ticker, pb_risk_raw) if pb_valid_geom else 0.0
+        pullback_reward_pips = DataProvider.calc_pips(ticker, pb_reward) if pb_valid_geom else 0.0
 
         return {
             "entry_price": round(float(current_price), decimals),
@@ -305,6 +318,9 @@ class Analyzer:
             "pullback_entry": round(float(pullback_entry), decimals),
             "risk_pips": risk_pips,
             "reward_pips": reward_pips,
+            "pullback_risk_pips": pullback_risk_pips,
+            "pullback_reward_pips": pullback_reward_pips,
+            "pullback_valid": pb_valid_geom,
             "risk_reward_ratio": effective_rrr,
             "pullback_rrr": pullback_rrr,
             "raw_risk_reward_ratio": raw_rrr,
@@ -640,6 +656,24 @@ class Analyzer:
                         action = "NEUTRAL"
                         reason = "Боковой рынок / флэт"
 
+                    # Для лимитного входа WAIT_PULLBACK проверяем геометрию и пересчитываем confidence по pullback_rrr
+                    if action == "WAIT_PULLBACK":
+                        if not levels.get("pullback_valid", True):
+                            action = "NEUTRAL"
+                            reason = "Отклонено: нарушена геометрия лимитного ордера (дистанция до SL <= спред)"
+                        else:
+                            confidence = compute_calibrated_confidence(
+                                directional_consensus=consensus_1h,
+                                trend_r2=macro_r2,
+                                forecast_sharpe=sharpe_1h,
+                                mae_atr_ratio=mae_atr_1h,
+                                small_base_ratio=small_base_ratio,
+                                micro_aligned=levels["micro_aligned"],
+                                predicted_stop_hit=levels["predicted_stop_hit"],
+                                effective_rrr=levels["pullback_rrr"],
+                                min_rrr=config.MIN_RISK_REWARD_RATIO,
+                            )
+
                     # Гейт уверенности применяется и к рыночным входам, и к боевым лимиткам WAIT_PULLBACK
                     if action in ("LONG", "SHORT", "WAIT_PULLBACK") and confidence < config.MIN_CONFIDENCE_SCORE:
                         action = "NEUTRAL"
@@ -660,8 +694,8 @@ class Analyzer:
                     "take_profit": levels["take_profit"],
                     "stop_loss": levels["stop_loss"],
                     "pullback_entry": levels["pullback_entry"],
-                    "risk_pips": levels["risk_pips"],
-                    "reward_pips": levels["reward_pips"],
+                    "risk_pips": levels.get("pullback_risk_pips", levels["risk_pips"]) if action == "WAIT_PULLBACK" else levels["risk_pips"],
+                    "reward_pips": levels.get("pullback_reward_pips", levels["reward_pips"]) if action == "WAIT_PULLBACK" else levels["reward_pips"],
                     "risk_reward_ratio": levels["risk_reward_ratio"],
                     "pullback_rrr": levels["pullback_rrr"],
                     "micro_timeframe": config.MICRO_TIMEFRAME,

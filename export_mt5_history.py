@@ -211,30 +211,42 @@ def export_history(
                 )
                 continue
 
-            # Расчёт реалистичного медианного исторического спреда из поля `spread` баров 15m
+            # Расчёт фактического медианного исторического спреда из поля `spread` баров 15m
+            # без тихой подмены на табличные SPREAD_PIPS
             pip_size = DataProvider.get_pip_size(key)
             ref_spread_pips = float(get_spread_pips(key))
             point = float(getattr(info, "point", 0.0) or 0.0) if info else 0.0
-            median_spread_pips = None
-            if "spread" in df_15m.columns and point > 0:
+            tick_size = float(getattr(info, "trade_tick_size", 0.0) or 0.0) if info else 0.0
+            if tick_size <= 0.0 and point > 0.0:
+                tick_size = point
+
+            raw_spread_pips = None
+            spread_source = "fallback_table"
+            if "spread" in df_15m.columns and point > 0.0:
                 sp_vals = pd.to_numeric(df_15m["spread"], errors="coerce").dropna()
                 sp_vals = sp_vals[sp_vals > 0]
-                if len(sp_vals) >= 100:
-                    median_spread_pips = round(float(sp_vals.median()) * point / pip_size, 2)
+                if len(sp_vals) > 0:
+                    raw_spread_pips = round(float(sp_vals.median()) * point / pip_size, 4)
+                    spread_source = "mt5_rates_median"
 
-            if median_spread_pips is not None and (0.3 * ref_spread_pips <= median_spread_pips <= 3.0 * ref_spread_pips):
-                spread_pips = median_spread_pips
-            else:
-                spread_pips = ref_spread_pips
-                if median_spread_pips is not None:
-                    logger.warning(
-                        f"  [SPREAD] {key}: аномальный медианный спред MT5 {median_spread_pips}p "
-                        f"(ожидалось ~{ref_spread_pips}p) — использован табличный спред."
-                    )
+            if raw_spread_pips is None and info is not None and point > 0.0:
+                info_sp = float(getattr(info, "spread", 0.0) or 0.0)
+                if info_sp > 0.0:
+                    raw_spread_pips = round(info_sp * point / pip_size, 4)
+                    spread_source = "mt5_symbol_info"
 
-            # Сохраняем чистый OHLC CSV (без вспомогательной колонки spread)
-            df_1h[["timestamps", "open", "high", "low", "close"]].to_csv(dir_1h / f"{key}.csv", index=False)
-            df_15m[["timestamps", "open", "high", "low", "close"]].to_csv(dir_15m / f"{key}.csv", index=False)
+            if raw_spread_pips is None or raw_spread_pips <= 0.0:
+                raw_spread_pips = ref_spread_pips
+                spread_source = "fallback_table"
+                logger.warning(
+                    f"  [SPREAD] {key}: отсутствует фактический спред MT5 — использован fallback {ref_spread_pips}p."
+                )
+
+            # Сохраняем OHLC + сырую побарную колонку spread (в пунктах MT5), если она присутствует
+            cols_1h = ["timestamps", "open", "high", "low", "close"] + (["spread"] if "spread" in df_1h.columns else [])
+            cols_15m = ["timestamps", "open", "high", "low", "close"] + (["spread"] if "spread" in df_15m.columns else [])
+            df_1h[cols_1h].to_csv(dir_1h / f"{key}.csv", index=False)
+            df_15m[cols_15m].to_csv(dir_15m / f"{key}.csv", index=False)
 
             ratio_15m_to_1h = round(len(df_15m) / max(len(df_1h), 1), 2)
             if ratio_15m_to_1h < 3.6:
@@ -247,7 +259,11 @@ def export_history(
                 "asset_class": classify_asset(key),
                 "digits": int(info.digits) if info else DataProvider.get_price_decimals(key),
                 "pip_size": pip_size,
-                "spread_pips": max(spread_pips, 0.2),
+                "point": point,
+                "tick_size": tick_size,
+                "raw_spread_pips": raw_spread_pips,
+                "spread_pips": raw_spread_pips,
+                "spread_source": spread_source,
                 "bars_1h": int(len(df_1h)),
                 "bars_15m": int(len(df_15m)),
                 "ratio_15m_to_1h": ratio_15m_to_1h,

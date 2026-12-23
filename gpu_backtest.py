@@ -126,6 +126,25 @@ def classify_market_regime(df_1h_hist: pd.DataFrame, decision_time_utc: datetime
 # Консервативная симуляция сделки на будущих 15m свечах (timestamp >= t)
 # ---------------------------------------------------------------------------
 
+def resolve_instrument_spread_pips(sym: str, sym_meta: Optional[Dict[str, Any]] = None) -> float:
+    """
+    Возвращает фактический спред инструмента из манифеста (raw_spread_pips / spread_pips)
+    без искусственного коридора 0.5x..2.0x. Откат на табличный SPREAD_PIPS допускается
+    ТОЛЬКО если фактический спред отсутствует или <= 0.
+    """
+    meta = sym_meta or {}
+    for key in ("raw_spread_pips", "spread_pips"):
+        val = meta.get(key)
+        if val is not None:
+            try:
+                fval = float(val)
+                if math.isfinite(fval) and fval > 0.0:
+                    return fval
+            except (TypeError, ValueError):
+                pass
+    return float(get_spread_pips(sym))
+
+
 def simulate_signal_on_future(
     signal: Dict[str, Any],
     future_15m: pd.DataFrame,
@@ -137,6 +156,8 @@ def simulate_signal_on_future(
     limit_cancel_progress_pct: float = config.LIMIT_CANCEL_PROGRESS_PCT,
     breakeven_trigger_r: float = config.BREAKEVEN_TRIGGER_R,
     max_hold_hours: float = config.MAX_HOLD_HOURS,
+    swap_r_per_day: float = 0.0,
+    point: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Консервативная симуляция LONG / SHORT / WAIT_PULLBACK на будущих 15m Bid-свечах (>= t):
@@ -165,8 +186,32 @@ def simulate_signal_on_future(
 
     ticker = signal["ticker"]
     pip = DataProvider.get_pip_size(ticker)
-    spread_price = max(0.0, float(spread_pips)) * pip
+    base_spread_price = max(0.0, float(spread_pips)) * pip
     slip_price = max(0.0, float(slippage_pips)) * pip
+
+    pt = 0.0
+    if point is not None:
+        try:
+            fpt = float(point)
+            if math.isfinite(fpt) and fpt > 0.0:
+                pt = fpt
+        except (TypeError, ValueError):
+            pt = 0.0
+    has_bar_spread = (pt > 0.0) and ("spread" in future_15m.columns)
+    bar_spread_arr = (
+        pd.to_numeric(future_15m["spread"], errors="coerce").to_numpy(dtype=np.float64)
+        if has_bar_spread
+        else None
+    )
+
+    def _get_bar_spread_price(bar_idx: int) -> float:
+        if bar_spread_arr is not None and 0 <= bar_idx < len(bar_spread_arr):
+            v = float(bar_spread_arr[bar_idx])
+            if math.isfinite(v) and v > 0.0:
+                return v * pt
+        return base_spread_price
+
+    entry_bar_spread = _get_bar_spread_price(0)
 
     tp = float(signal["take_profit"])
     sl = float(signal["stop_loss"])
@@ -186,6 +231,11 @@ def simulate_signal_on_future(
     planned_risk = (planned_entry - sl) if is_long else (sl - planned_entry)
     if planned_risk <= 1e-12:
         return None
+    if is_limit:
+        if is_long and not (sl < limit_px < tp):
+            return None
+        if (not is_long) and (not (tp < limit_px < sl) or planned_risk <= entry_bar_spread + 1e-12):
+            return None
 
     # 1. Фаза ожидания лимитки (для WAIT_PULLBACK)
     fill_idx = 0
@@ -201,15 +251,16 @@ def simulate_signal_on_future(
             bar_open = float(row.open)
             bar_hi = float(row.high)
             bar_lo = float(row.low)
+            bar_sp = _get_bar_spread_price(i)
 
             # Сначала проверяем, не открылся ли бар уже за порогом 50% ухода к TP
             if target_dist > 1e-12:
-                open_prog = ((bar_open - ref_entry) / target_dist) if is_long else ((ref_entry - (bar_open + spread_price)) / target_dist)
+                open_prog = ((bar_open - ref_entry) / target_dist) if is_long else ((ref_entry - (bar_open + bar_sp)) / target_dist)
                 if open_prog >= limit_cancel_progress_pct:
                     return None  # MISSED_MOVE_50PCT
 
             # BUY LIMIT исполняется по Ask_low = Bid_low + spread <= limit_px; SELL LIMIT — по Bid_high >= limit_px
-            if is_long and (bar_lo + spread_price) <= limit_px:
+            if is_long and (bar_lo + bar_sp) <= limit_px:
                 fill_idx = i
                 filled = True
                 break
@@ -219,7 +270,7 @@ def simulate_signal_on_future(
                 break
 
             if target_dist > 1e-12:
-                prog = ((bar_hi - ref_entry) / target_dist) if is_long else ((ref_entry - (bar_lo + spread_price)) / target_dist)
+                prog = ((bar_hi - ref_entry) / target_dist) if is_long else ((ref_entry - (bar_lo + bar_sp)) / target_dist)
                 if prog >= limit_cancel_progress_pct:
                     return None  # MISSED_MOVE_50PCT
         if not filled:
@@ -227,11 +278,13 @@ def simulate_signal_on_future(
         # Лимитный ордер исполняется по цене не хуже limit_px (Ask для LONG, Bid для SHORT)
         entry_exec = limit_px
         opened_at = pd.Timestamp(future_15m["timestamps"].iloc[fill_idx])
+        effective_entry_spread = _get_bar_spread_price(fill_idx)
     else:
         # Рыночный вход по open первой будущей 15m Bid-свечи:
         # LONG покупает по Ask = open + spread + slip; SHORT продаёт по Bid = open - slip
         first_open = float(future_15m["open"].iloc[0])
-        entry_exec = (first_open + spread_price + slip_price) if is_long else (first_open - slip_price)
+        effective_entry_spread = entry_bar_spread
+        entry_exec = (first_open + effective_entry_spread + slip_price) if is_long else (first_open - slip_price)
         opened_at = first_fut_ts
 
         # Отклоняем вход, если гэп на открытии уже пробил SL или раздул дистанцию до SL > 1.35x
@@ -246,7 +299,8 @@ def simulate_signal_on_future(
 
     # По умолчанию, если история оборвалась до истечения max_hold_hours — это END_OF_DATA, а не TIME_EXIT
     last_row = future_15m.iloc[-1]
-    exit_price = float(last_row["close"]) if is_long else (float(last_row["close"]) + spread_price)
+    last_bar_sp = _get_bar_spread_price(len(future_15m) - 1)
+    exit_price = float(last_row["close"]) if is_long else (float(last_row["close"]) + last_bar_sp)
     exit_reason = "END_OF_DATA"
     closed_at = pd.Timestamp(last_row["timestamps"])
     holding_bars = len(future_15m) - fill_idx
@@ -259,6 +313,7 @@ def simulate_signal_on_future(
         hi = float(row["high"])
         lo = float(row["low"])
         cl = float(row["close"])
+        bar_sp = _get_bar_spread_price(j)
         is_limit_fill_bar = is_limit and (j == fill_idx)
 
         # Консервативно: SL проверяется РАНЬШЕ TP (с учётом Ask для SHORT и гэпа через SL!)
@@ -280,9 +335,9 @@ def simulate_signal_on_future(
                 break
         else:
             # SHORT закрывается по Ask = Bid + spread
-            ask_op = op + spread_price
-            ask_hi = hi + spread_price
-            ask_lo = lo + spread_price
+            ask_op = op + bar_sp
+            ask_hi = hi + bar_sp
+            ask_lo = lo + bar_sp
             if not is_limit_fill_bar and ask_op >= current_sl:
                 exit_price = ask_op + slip_price
                 exit_reason = "BREAKEVEN" if be_moved else "SL"
@@ -301,14 +356,14 @@ def simulate_signal_on_future(
 
         # Time-Exit по истечении max_hold_hours ТОРГОВЫХ часов
         if compute_trading_hours_between(opened_at.to_pydatetime(), bar_ts.to_pydatetime()) >= max_hold_hours:
-            exit_price = (cl - slip_price) if is_long else (cl + spread_price + slip_price)
+            exit_price = (cl - slip_price) if is_long else (cl + bar_sp + slip_price)
             exit_reason = "TIME_EXIT"
             closed_at = bar_ts
             break
 
         # Перевод в безубыток при достижении +1.0R (строго ПОСЛЕ бара заполнения лимитки — без внутрибарного lookahead!)
         if not be_moved and not is_limit_fill_bar:
-            fav = (hi - entry_exec) if is_long else (entry_exec - (lo + spread_price))
+            fav = (hi - entry_exec) if is_long else (entry_exec - (lo + bar_sp))
             if fav >= breakeven_trigger_r * initial_risk:
                 # Истинный 0R безубыток: LONG закрывается по Bid=entry_exec, SHORT по Ask=entry_exec
                 candidate_be = entry_exec
@@ -316,9 +371,12 @@ def simulate_signal_on_future(
                     current_sl = candidate_be
                     be_moved = True
 
+    overnight_days = max(0, (closed_at.date() - opened_at.date()).days)
+    comm_cost_r = float(commission_r)
+    swap_cost_r = float(swap_r_per_day) * overnight_days
     pnl_price = (exit_price - entry_exec) if is_long else (entry_exec - exit_price)
     pnl_pips = round(pnl_price / pip, 2)
-    pnl_r = round((pnl_price / initial_risk) - float(commission_r), 4)
+    pnl_r = round((pnl_price / initial_risk) - comm_cost_r - swap_cost_r, 4)
 
     return {
         "decision_time_utc": str(dec_naive),
@@ -335,7 +393,11 @@ def simulate_signal_on_future(
         "exit_reason": exit_reason,
         "breakeven_moved": be_moved,
         "holding_bars_15m": holding_bars,
-        "spread_pips": spread_pips,
+        "risk_pips": round(initial_risk / pip, 2),
+        "spread_pips": round(effective_entry_spread / pip, 4),
+        "commission_r": round(comm_cost_r, 4),
+        "swap_r": round(swap_cost_r, 4),
+        "overnight_days": int(overnight_days),
         "pnl_pips": pnl_pips,
         "pnl_r": pnl_r,
         "confidence_score": signal.get("confidence_score", 0.0),
@@ -463,6 +525,8 @@ def load_history_dataset(
             df["amount"] = 0.0
             for c in ("open", "high", "low", "close", "volume", "amount"):
                 df[c] = df[c].astype(np.float64)
+            if "spread" in df.columns:
+                df["spread"] = pd.to_numeric(df["spread"], errors="coerce").astype(np.float64)
             if idx_df == 0:
                 df1 = df
             else:
@@ -513,6 +577,7 @@ def run_gpu_backtest(
     end_date: Optional[str] = None,
     slippage_pips: float = 0.3,
     commission_r: float = 0.0,
+    swap_r_per_day: float = 0.0,
     max_scans: Optional[int] = None,
     use_amp: bool = True,
     mock_model: bool = False,
@@ -751,10 +816,7 @@ def run_gpu_backtest(
                     continue
 
                 sym_meta = meta_by_sym.get(sym, {})
-                # Согласуем спред с Analyzer (market_regime), игнорируя битые 0.2p / 459.7p снимки манифеста
-                ref_sp = float(get_spread_pips(sym))
-                raw_sp = float(sym_meta.get("spread_pips", ref_sp))
-                sp_pips = raw_sp if (0.5 * ref_sp <= raw_sp <= 2.0 * ref_sp) else ref_sp
+                sp_pips = resolve_instrument_spread_pips(sym, sym_meta)
 
                 trade = simulate_signal_on_future(
                     signal=sig,
@@ -764,6 +826,8 @@ def run_gpu_backtest(
                     slippage_pips=slippage_pips,
                     commission_r=commission_r,
                     breakeven_trigger_r=(9999.0 if disable_breakeven else config.BREAKEVEN_TRIGGER_R),
+                    swap_r_per_day=swap_r_per_day,
+                    point=sym_meta.get("point"),
                 )
                 if trade is not None:
                     regime = classify_market_regime(slice_1h[sym], t_utc)
@@ -876,6 +940,7 @@ def main():
     parser.add_argument("--end-date", type=str, default=None, help="Конец теста YYYY-MM-DD")
     parser.add_argument("--slippage-pips", type=float, default=0.3)
     parser.add_argument("--commission-r", type=float, default=0.0, help="Комиссия за круг в долях R (напр. 0.02)")
+    parser.add_argument("--swap-r-per-day", type=float, default=0.0, help="Своп за перенос через сутки в долях R (напр. 0.01)")
     parser.add_argument("--max-scans", type=int, default=None, help="Ограничить число сканов (для быстрого теста)")
     parser.add_argument("--no-amp", action="store_true", help="Отключить GPU bfloat16 autocast")
     parser.add_argument("--mock-model", action="store_true", help="Самопроверка конвейера без загрузки весов Kronos")
@@ -906,6 +971,7 @@ def main():
         end_date=args.end_date,
         slippage_pips=args.slippage_pips,
         commission_r=args.commission_r,
+        swap_r_per_day=args.swap_r_per_day,
         max_scans=args.max_scans,
         use_amp=not args.no_amp,
         mock_model=args.mock_model,

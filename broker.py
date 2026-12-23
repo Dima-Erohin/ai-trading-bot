@@ -496,6 +496,17 @@ class PaperBroker(BaseBroker):
         spread_p = _validate_non_negative_finite(spread_pips, "spread_pips")
         norm_dir = _validate_order_levels(direction, limit_px, sl_px, tp_px)
 
+        pip_size = _get_pip_size(ticker, symbol)
+        spread_price = spread_p * pip_size
+        if norm_dir == "SHORT" and (sl_px - limit_px) <= spread_price + 1e-12:
+            raise ValueError(
+                f"SHORT LIMIT stop_loss ({sl_px}) - limit_price ({limit_px}) must exceed spread ({spread_price:.6f})"
+            )
+        if pip_size > 0.0:
+            exact_risk_p = round(abs(limit_px - sl_px) / pip_size, 2)
+            if exact_risk_p > 0.0:
+                risk_p = exact_risk_p
+
         if expires_at_utc is None:
             raise ValueError("expires_at_utc is required for LIMIT orders")
 

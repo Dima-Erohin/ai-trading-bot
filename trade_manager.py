@@ -1059,8 +1059,20 @@ class TradeManager:
                     if sig.get("spread_pips") is not None
                     else float(get_spread_pips(ticker))
                 )
+                spread_price = max(spread_pips, 0.0) * pip_size
 
-                if action in ("LONG", "SHORT") and _to_optional_float(sig.get("risk_pips")) is not None and float(sig["risk_pips"]) > 0:
+                if action == "WAIT_PULLBACK":
+                    # Защита геометрии SELL LIMIT: запас до SL должен быть строго больше спреда
+                    if direction == "SHORT" and (stop_loss - order_entry) <= spread_price + 1e-12:
+                        logger.warning(
+                            f"[TradeManager] Пропуск {symbol} (WAIT_PULLBACK SHORT): дистанция SL - Limit "
+                            f"({stop_loss - order_entry:.{decimals}f}) <= spread ({spread_price:.{decimals}f})."
+                        )
+                        continue
+                    # Лимитка исполняется строго по limit_price -> риск = |limit_price - stop_loss| без +spread
+                    raw_sl_pips = abs(order_entry - stop_loss) / pip_size
+                    sl_pips = round(max(raw_sl_pips, 0.1), 1)
+                elif _to_optional_float(sig.get("risk_pips")) is not None and float(sig["risk_pips"]) > 0:
                     sl_pips = float(sig["risk_pips"])
                 else:
                     raw_sl_pips = abs(order_entry - stop_loss) / pip_size
