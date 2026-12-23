@@ -1,3 +1,4 @@
+import json
 import logging
 import math
 import os
@@ -15,11 +16,6 @@ logger = logging.getLogger("MT5Broker")
 
 from mt5_bridge import get_mt5_module, is_mt5_bridge_mode, reset_mt5_bridge
 
-try:
-    mt5 = get_mt5_module()
-except Exception:  # pragma: no cover - non-Windows without bridge or missing package
-    mt5 = None  # type: ignore
-
 
 _TRANSIENT_RETCODES = frozenset({
     10004,  # TRADE_RETCODE_REQUOTE
@@ -28,6 +24,60 @@ _TRANSIENT_RETCODES = frozenset({
     10021,  # TRADE_RETCODE_PRICE_OFF
     10031,  # TRADE_RETCODE_CONNECTION
 })
+
+
+def is_live_trading_env_enabled() -> bool:
+    """Второй ключ для Live-торговли: активен ТОЛЬКО при ALLOW_LIVE_TRADING=1."""
+    return os.getenv("ALLOW_LIVE_TRADING", "0").strip() == "1"
+
+
+def is_dual_demo_env_enabled() -> bool:
+    """Проверяет, включён ли Dual-Demo режим через переменную окружения DUAL_DEMO_MODE."""
+    return os.getenv("DUAL_DEMO_MODE", "").strip().lower() in ("1", "true", "yes")
+
+
+def validate_live_trading_guard(allow_live: bool, dual_demo: bool = False) -> None:
+    """
+    Двухключевая защита Live-торговли и безусловный запрет Live в Dual-Demo:
+    - В Dual-Demo (--dual-demo / DUAL_DEMO_MODE=1 / >1 профиля) allow_live=True запрещён ВСЕГДА.
+    - В single-режиме allow_live=True требует строго ALLOW_LIVE_TRADING=1 в окружении.
+    """
+    if not allow_live:
+        return
+    if dual_demo or is_dual_demo_env_enabled():
+        raise RuntimeError(
+            "ЗАЩИТА: Live-торговля (--allow-live) безусловно запрещена в режиме Dual-Demo "
+            "(--dual-demo / DUAL_DEMO_MODE=1), даже если установлен ALLOW_LIVE_TRADING=1."
+        )
+    if not is_live_trading_env_enabled():
+        raise RuntimeError(
+            "ЗАЩИТА: Для Live-торговли требуются оба ключа: allow_live=True (--allow-live) "
+            "и переменная окружения ALLOW_LIVE_TRADING=1."
+        )
+
+
+def _format_bound_account_json(login: int, server: str, trade_mode: int) -> str:
+    return json.dumps(
+        {"login": int(login), "server": str(server).strip(), "trade_mode": int(trade_mode)},
+        sort_keys=True,
+    )
+
+
+def _parse_bound_account_json(raw: str) -> Tuple[int, str, int]:
+    try:
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError("not a JSON object")
+        b_login = int(payload["login"])
+        b_server = str(payload["server"]).strip()
+        b_mode = int(payload["trade_mode"])
+        if b_login <= 0 or not b_server:
+            raise ValueError("empty login/server")
+        return (b_login, b_server, b_mode)
+    except Exception as exc:
+        raise RuntimeError(
+            f"ЗАЩИТА: Повреждена запись привязки счёта mt5_bound_account в SQLite: {exc}"
+        ) from exc
 
 
 def _utc_now() -> datetime:
@@ -93,57 +143,174 @@ class MT5Broker(BaseBroker):
         max_order_retries: int = 3,
         bridge_host: Optional[str] = None,
         bridge_port: Optional[int] = None,
+        dual_demo: bool = False,
     ):
-        global mt5
         self.bridge_host = bridge_host
         self.bridge_port = bridge_port
-        if bridge_host is not None or mt5 is None:
-            self._mt5 = get_mt5_module(bridge_host=bridge_host, bridge_port=bridge_port)
-        else:
-            self._mt5 = mt5
+        self.allow_live = bool(allow_live)
+        self.dual_demo = bool(dual_demo) or is_dual_demo_env_enabled()
+
+        # Немедленная проверка двухключевой защиты Live и безусловного запрета Live в Dual-Demo
+        validate_live_trading_guard(allow_live=self.allow_live, dual_demo=self.dual_demo)
+
+        self._mt5 = get_mt5_module(bridge_host=bridge_host, bridge_port=bridge_port)
 
         self.db = db
         self.terminal_path = terminal_path or os.getenv("MT5_TERMINAL_PATH") or getattr(config, "MT5_TERMINAL_PATH", None)
         self.magic_number = int(magic_number if magic_number is not None else getattr(config, "MT5_MAGIC_NUMBER", 20261209))
-        self.allow_live = bool(allow_live)
         self.deviation = int(deviation)
         self.max_order_retries = max(1, int(max_order_retries))
 
-        env_login = os.getenv("MT5_LOGIN")
-        self.login = login if login is not None else (int(env_login) if env_login else None)
-        self.password = password or os.getenv("MT5_PASSWORD") or None
-        self.server = server or os.getenv("MT5_SERVER") or None
+        # В Dual-Demo НЕ подставляем single-account MT5_LOGIN/MT5_PASSWORD/MT5_SERVER,
+        # чтобы исключить кросс-контаминацию между Account #1 и Account #2.
+        if self.dual_demo:
+            self.login = int(login) if login is not None else None
+            self.password = password or None
+            self.server = str(server).strip() if server and str(server).strip() else None
+        else:
+            env_login = os.getenv("MT5_LOGIN", "").strip()
+            self.login = int(login) if login is not None else (int(env_login) if env_login else None)
+            self.password = password or os.getenv("MT5_PASSWORD") or None
+            raw_server = server if server is not None else os.getenv("MT5_SERVER")
+            self.server = str(raw_server).strip() if raw_server and str(raw_server).strip() else None
 
         self._symbol_map: Dict[str, str] = {}
         self._all_broker_symbols: List[str] = []
         self._connected = False
+        self._bound_account: Optional[Tuple[int, str, int]] = None
         self._server_utc_offset_hours: Optional[float] = None
+        self.last_reconcile_ok: bool = True
+        self.last_reconcile_error: Optional[str] = None
         self._data_helper = DataProvider(
             source="mt5",
+            mt5_broker=self,
             mt5_bridge_host=self.bridge_host,
             mt5_bridge_port=self.bridge_port,
         )
         self.connect()
 
+    def _extract_account_identity(self, acc: Any) -> Tuple[int, str, int]:
+        if acc is None:
+            raise RuntimeError("MT5 account_info() вернул None при проверке идентичности счёта.")
+        try:
+            acc_login = int(getattr(acc, "login", 0) or 0)
+        except (TypeError, ValueError):
+            acc_login = 0
+        acc_server = str(getattr(acc, "server", "") or "").strip()
+        raw_mode = getattr(acc, "trade_mode", None)
+        if acc_login <= 0 or not acc_server or raw_mode is None:
+            raise RuntimeError(
+                f"ЗАЩИТА: Некорректная идентификация MT5-счёта "
+                f"(login={acc_login!r}, server={acc_server!r}, trade_mode={raw_mode!r})."
+            )
+        return (acc_login, acc_server, int(raw_mode))
+
+    def _validate_trade_mode(self, acc_login: int, acc_server: str, acc_trade_mode: int) -> bool:
+        validate_live_trading_guard(allow_live=self.allow_live, dual_demo=self.dual_demo)
+        demo_mode = int(self._mt5.ACCOUNT_TRADE_MODE_DEMO)
+        is_demo = acc_trade_mode == demo_mode
+        if not is_demo and not self.allow_live:
+            real_mode = getattr(self._mt5, "ACCOUNT_TRADE_MODE_REAL", 2)
+            contest_mode = getattr(self._mt5, "ACCOUNT_TRADE_MODE_CONTEST", 1)
+            if acc_trade_mode == real_mode:
+                mode_name = "REAL"
+            elif acc_trade_mode == contest_mode:
+                mode_name = "CONTEST"
+            else:
+                mode_name = str(acc_trade_mode)
+            raise RuntimeError(
+                f"ЗАЩИТА: MT5 подключен к счету режима {mode_name} (login={acc_login}, server={acc_server}). "
+                "По умолчанию разрешен только DEMO-счет. Для реального счета требуются --allow-live и ALLOW_LIVE_TRADING=1."
+            )
+        return is_demo
+
+    def _assert_account_identity(self, acc: Optional[Any] = None) -> Any:
+        """
+        Непрерывная проверка идентичности активного счёта MT5 (login + server + trade_mode),
+        двухключевой защиты Live/Demo и SQLite-привязки mt5_bound_account.
+        Должна вызываться внутри MT5_IPC_LOCK непосредственно перед брокерскими операциями.
+        """
+        if self._mt5 is None:
+            raise RuntimeError("MT5 модуль не инициализирован.")
+        validate_live_trading_guard(allow_live=self.allow_live, dual_demo=self.dual_demo)
+        if acc is None:
+            acc = self._mt5.account_info()
+        current_id = self._extract_account_identity(acc)
+        acc_login, acc_server, acc_trade_mode = current_id
+        self._validate_trade_mode(acc_login, acc_server, acc_trade_mode)
+
+        if self.login is not None and acc_login != int(self.login):
+            raise RuntimeError(
+                f"ЗАЩИТА: Несовпадение MT5 login (ожидался {self.login}, подключён {acc_login}). Операция заблокирована."
+            )
+        if self.server is not None and acc_server != str(self.server).strip():
+            raise RuntimeError(
+                f"ЗАЩИТА: Несовпадение MT5 server (ожидался {self.server!r}, подключён {acc_server!r}). Операция заблокирована."
+            )
+        if self._bound_account is None:
+            raise RuntimeError("ЗАЩИТА: MT5Broker не привязан к счёту (_bound_account не установлен).")
+        if current_id != self._bound_account:
+            raise RuntimeError(
+                f"ЗАЩИТА: Обнаружено переключение счёта MT5! "
+                f"Привязанный счёт={self._bound_account}, текущий={current_id}. Операция заблокирована."
+            )
+
+        raw_db_bound = self.db.get_state("mt5_bound_account")
+        if raw_db_bound is not None and raw_db_bound.strip():
+            db_bound = _parse_bound_account_json(raw_db_bound)
+            if current_id != db_bound:
+                raise RuntimeError(
+                    f"ЗАЩИТА: Несовпадение с привязкой SQLite mt5_bound_account! "
+                    f"SQLite={db_bound}, текущий MT5={current_id}. Операция заблокирована."
+                )
+        return acc
+
     def _ensure_connected(self) -> None:
-        """Проверяет живое соединение с терминалом MT5 (или Wine-мостом) и при обрыве переподключается."""
+        """Проверяет живое соединение с терминалом MT5 (или Wine-мостом), идентичность счёта и при обрыве переподключается."""
         with config.MT5_IPC_LOCK:
             try:
                 term = self._mt5.terminal_info() if self._mt5 is not None else None
                 acc = self._mt5.account_info() if term is not None else None
-                if term is not None and acc is not None and getattr(term, "connected", True):
-                    return
             except Exception as exc:
                 logger.warning("[MT5Broker] Ошибка проверки соединения MT5 (%s) — сброс моста...", exc)
                 if is_mt5_bridge_mode(bridge_host=self.bridge_host):
                     reset_mt5_bridge(bridge_host=self.bridge_host, bridge_port=self.bridge_port)
                     self._mt5 = get_mt5_module(bridge_host=self.bridge_host, bridge_port=self.bridge_port)
+                term = None
+                acc = None
+
+            if term is not None and acc is not None and getattr(term, "connected", True):
+                try:
+                    self._assert_account_identity(acc)
+                    return
+                except RuntimeError as id_err:
+                    has_matching_creds = bool(
+                        self.login
+                        and self.password
+                        and self.server
+                        and self._bound_account is not None
+                        and int(self.login) == self._bound_account[0]
+                        and str(self.server).strip() == self._bound_account[1]
+                    )
+                    if not has_matching_creds:
+                        self._connected = False
+                        raise
+                    logger.warning(
+                        "[MT5Broker] Обнаружено переключение счёта MT5 (%s) — попытка повторного входа в привязанный счёт %s...",
+                        id_err,
+                        self._bound_account,
+                    )
+                    self._connected = False
+                    self.connect()
+                    return
+
             logger.warning("[MT5Broker] Обнаружен разрыв связи с терминалом MT5 — выполняем переподключение...")
             self._connected = False
             self.connect()
 
     def connect(self) -> Dict[str, Any]:
-        """Инициализирует подключение к терминалу MT5, проверяет Demo-режим и синхронизирует состояние."""
+        """Инициализирует подключение к терминалу MT5, проверяет Demo/Live guard, привязку счёта и синхронизирует состояние."""
+        validate_live_trading_guard(allow_live=self.allow_live, dual_demo=self.dual_demo)
         if self._mt5 is None:
             self._mt5 = get_mt5_module(bridge_host=self.bridge_host, bridge_port=self.bridge_port)
         with config.MT5_IPC_LOCK:
@@ -162,20 +329,49 @@ class MT5Broker(BaseBroker):
                     "Убедитесь, что терминал MT5 установлен и выполнен вход в торговый счет."
                 )
 
-            acc = self._mt5.account_info()
-            if acc is None:
-                err = self._mt5.last_error()
-                self._mt5.shutdown()
-                raise RuntimeError(f"MT5 запущен, но account_info() вернул None (выполните вход в счет): {err}")
+            try:
+                acc = self._mt5.account_info()
+                if acc is None:
+                    err = self._mt5.last_error()
+                    raise RuntimeError(f"MT5 запущен, но account_info() вернул None (выполните вход в счет): {err}")
 
-            is_demo = acc.trade_mode == self._mt5.ACCOUNT_TRADE_MODE_DEMO
-            if not is_demo and not self.allow_live:
-                mode_name = "REAL" if acc.trade_mode == self._mt5.ACCOUNT_TRADE_MODE_REAL else str(acc.trade_mode)
+                current_id = self._extract_account_identity(acc)
+                acc_login, acc_server, acc_trade_mode = current_id
+                is_demo = self._validate_trade_mode(acc_login, acc_server, acc_trade_mode)
+
+                if self.login is not None and acc_login != int(self.login):
+                    raise RuntimeError(
+                        f"ЗАЩИТА: MT5 подключён к счёту login={acc_login}, но ожидался login={self.login}."
+                    )
+                if self.server is not None and acc_server != str(self.server).strip():
+                    raise RuntimeError(
+                        f"ЗАЩИТА: MT5 подключён к серверу {acc_server!r}, но ожидался {self.server!r}."
+                    )
+
+                raw_db_bound = self.db.get_state("mt5_bound_account")
+                if raw_db_bound is not None and raw_db_bound.strip():
+                    db_bound = _parse_bound_account_json(raw_db_bound)
+                    if current_id != db_bound:
+                        raise RuntimeError(
+                            f"ЗАЩИТА: SQLite БД уже привязана к счёту {db_bound}, "
+                            f"но MT5 подключён к {current_id}. Смешивание счетов или Demo/Live в одной БД запрещено!"
+                        )
+                if self._bound_account is not None and current_id != self._bound_account:
+                    raise RuntimeError(
+                        f"ЗАЩИТА: Экземпляр MT5Broker привязан к счёту {self._bound_account}, "
+                        f"но переподключение вернуло {current_id}."
+                    )
+
+                if raw_db_bound is None or not raw_db_bound.strip():
+                    self.db.set_state(
+                        "mt5_bound_account",
+                        _format_bound_account_json(acc_login, acc_server, acc_trade_mode),
+                    )
+                self._bound_account = current_id
+            except Exception:
+                self._connected = False
                 self._mt5.shutdown()
-                raise RuntimeError(
-                    f"ЗАЩИТА: MT5 подключен к счету режима {mode_name} (login={acc.login}, server={acc.server}). "
-                    "По умолчанию разрешен только DEMO-счет. Для реального счета передайте --allow-live."
-                )
+                raise
 
             term = self._mt5.terminal_info()
             if term is not None and not term.trade_allowed:
@@ -186,7 +382,7 @@ class MT5Broker(BaseBroker):
 
             self._connected = True
             self._build_symbol_cache()
-            self._server_utc_offset_hours = self._data_helper.detect_mt5_server_utc_offset_hours(mt5)
+            self._server_utc_offset_hours = self._data_helper.detect_mt5_server_utc_offset_hours(self._mt5)
 
             # Сначала актуализируем реальный баланс из MT5, затем выполняем daily reset (чтобы daily_start_balance был точным!)
             real_balance = float(acc.balance)
@@ -228,7 +424,7 @@ class MT5Broker(BaseBroker):
 
     def disconnect(self) -> None:
         with config.MT5_IPC_LOCK:
-            if self._connected and mt5 is not None:
+            if self._connected and self._mt5 is not None:
                 self._mt5.shutdown()
                 self._connected = False
 
@@ -252,8 +448,8 @@ class MT5Broker(BaseBroker):
             if not self._all_broker_symbols:
                 self._build_symbol_cache()
 
-            trade_mode_full = getattr(mt5, "SYMBOL_TRADE_MODE_FULL", 4)
-            trade_mode_disabled = getattr(mt5, "SYMBOL_TRADE_MODE_DISABLED", 0)
+            trade_mode_full = getattr(self._mt5, "SYMBOL_TRADE_MODE_FULL", 4)
+            trade_mode_disabled = getattr(self._mt5, "SYMBOL_TRADE_MODE_DISABLED", 0)
 
             def _trade_priority(sym_name: str) -> int:
                 info = self._mt5.symbol_info(sym_name)
@@ -319,8 +515,7 @@ class MT5Broker(BaseBroker):
             logger.warning(f"[MT5Broker] Не удалось получить risk specs для {ticker}: {exc}")
             return None
 
-    @staticmethod
-    def _candidate_filling_modes(sym_info: Any, is_pending: bool = False) -> List[int]:
+    def _candidate_filling_modes(self, sym_info: Any, is_pending: bool = False) -> List[int]:
         """Возвращает приоритетный список режимов исполнения (с fallback при 10030 INVALID_FILL)."""
         if is_pending:
             return [self._mt5.ORDER_FILLING_RETURN, self._mt5.ORDER_FILLING_IOC, self._mt5.ORDER_FILLING_FOK]
@@ -417,10 +612,10 @@ class MT5Broker(BaseBroker):
         refresh_price_fn: Optional[Any] = None,
     ) -> Any:
         """Отправляет order_send с fallback по filling_mode (10030) и ретраями транзиентных ошибок."""
-        invalid_fill = getattr(mt5, "TRADE_RETCODE_INVALID_FILL", 10030)
+        invalid_fill = getattr(self._mt5, "TRADE_RETCODE_INVALID_FILL", 10030)
         done_codes = (
             self._mt5.TRADE_RETCODE_DONE,
-            getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010),
+            getattr(self._mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010),
         )
         filling_modes = self._candidate_filling_modes(sym_info, is_pending=is_pending)
 
@@ -434,6 +629,7 @@ class MT5Broker(BaseBroker):
                     if fresh_px is not None:
                         req["price"] = fresh_px
 
+                self._assert_account_identity()
                 res = self._mt5.order_send(req)
                 last_res = res
                 if res is not None and res.retcode in done_codes:
@@ -450,26 +646,310 @@ class MT5Broker(BaseBroker):
 
         return last_res
 
-    def _resolve_position_ticket_from_deal(self, result: Any) -> int:
-        """Корректно извлекает position_id из сделки MT5 (работает и для Hedging, и для Netting счетов)."""
+    @staticmethod
+    def _extract_position_identifier(lp: Any) -> int:
+        """Извлекает стабильный POSITION_IDENTIFIER позиции MT5 с фолбэком на ticket."""
+        ident = int(getattr(lp, "identifier", 0) or 0)
+        if ident > 0:
+            return ident
+        return int(getattr(lp, "ticket", 0) or 0)
+
+    def _estimate_risk_amount_usd(
+        self,
+        broker_symbol: str,
+        entry_price: float,
+        stop_loss: float,
+        volume: float,
+    ) -> float:
+        """Оценивает денежный риск (USD) по серверным спецификациям символа; возвращает 0.0, если оценить нельзя."""
+        if entry_price <= 0.0 or stop_loss <= 0.0 or volume <= 0.0:
+            return 0.0
+        if not (math.isfinite(entry_price) and math.isfinite(stop_loss) and math.isfinite(volume)):
+            return 0.0
+        sym_info = self._mt5.symbol_info(broker_symbol)
+        if sym_info is None:
+            return 0.0
+        tick_size = float(getattr(sym_info, "trade_tick_size", 0.0) or 0.0)
+        tick_val = float(getattr(sym_info, "trade_tick_value", 0.0) or 0.0)
+        if tick_size > 0.0 and tick_val > 0.0 and math.isfinite(tick_size) and math.isfinite(tick_val):
+            ticks = abs(float(entry_price) - float(stop_loss)) / tick_size
+            risk_usd = round(ticks * tick_val * float(volume), 2)
+            return risk_usd if risk_usd > 0.0 and math.isfinite(risk_usd) else 0.0
+        return 0.0
+
+    def _get_deals_for_order(
+        self,
+        order_ticket: int,
+        deal_ticket: int = 0,
+        now: Optional[datetime] = None,
+    ) -> List[Any]:
+        """
+        Получает сделки по ордеру строго через документированный контракт MT5:
+        1) history_deals_get(ticket=order_ticket) с фильтрацией в Python по deal.order / deal.ticket.
+        2) Фолбэк: history_deals_get(date_from, date_to) с фильтрацией в Python.
+        НЕ использует недокументированный аргумент `order=` и НЕ передаёт `deal_ticket` в `ticket=`.
+        """
+        order_id = int(order_ticket or 0)
+        deal_id = int(deal_ticket or 0)
+        if order_id <= 0 and deal_id <= 0:
+            return []
+
+        def _filter_deals(raw_deals: Any, allow_untyped_stub: bool = False) -> List[Any]:
+            if not raw_deals:
+                return []
+            exact_deal: List[Any] = []
+            by_order: List[Any] = []
+            for d in raw_deals:
+                d_ticket = int(getattr(d, "ticket", 0) or 0)
+                d_order = int(getattr(d, "order", 0) or 0)
+                if deal_id > 0 and d_ticket == deal_id:
+                    exact_deal.append(d)
+                elif order_id > 0 and d_order == order_id:
+                    by_order.append(d)
+                elif allow_untyped_stub and d_order == 0 and d_ticket == 0:
+                    by_order.append(d)
+            return exact_deal + by_order
+
+        if order_id > 0:
+            raw = self._mt5.history_deals_get(ticket=order_id)
+            matched = _filter_deals(raw, allow_untyped_stub=True)
+            if matched:
+                return matched
+
+        ref_now = _to_utc_dt(now)
+        date_from = (ref_now - timedelta(days=7)).replace(tzinfo=None)
+        date_to = (ref_now + timedelta(days=1)).replace(tzinfo=None)
+        try:
+            raw_range = self._mt5.history_deals_get(date_from, date_to)
+        except TypeError:
+            raw_range = None
+        return _filter_deals(raw_range, allow_untyped_stub=False)
+
+    def _get_deals_for_position(
+        self,
+        pos_identifier: int,
+        fallback_ticket: int = 0,
+        now: Optional[datetime] = None,
+    ) -> List[Any]:
+        """
+        Получает сделки по позиции через документированный контракт MT5:
+        1) history_deals_get(position=pos_identifier) (с фолбэком на fallback_ticket для старых записей).
+        2) Фолбэк: history_deals_get(date_from, date_to) с фильтрацией по deal.position_id.
+        """
+        ident = int(pos_identifier or 0)
+        fb_ticket = int(fallback_ticket or 0)
+        target_ids = {i for i in (ident, fb_ticket) if i > 0}
+        if not target_ids:
+            return []
+
+        def _filter_pos_deals(raw_deals: Any, allow_untyped_stub: bool = False) -> List[Any]:
+            if not raw_deals:
+                return []
+            res: List[Any] = []
+            for d in raw_deals:
+                p_id = int(getattr(d, "position_id", 0) or 0)
+                if p_id in target_ids or (allow_untyped_stub and p_id == 0):
+                    res.append(d)
+            return res
+
+        if ident > 0:
+            raw = self._mt5.history_deals_get(position=ident)
+            matched = _filter_pos_deals(raw, allow_untyped_stub=True)
+            if matched:
+                return matched
+
+        if fb_ticket > 0 and fb_ticket != ident:
+            raw = self._mt5.history_deals_get(position=fb_ticket)
+            matched = _filter_pos_deals(raw, allow_untyped_stub=True)
+            if matched:
+                return matched
+
+        ref_now = _to_utc_dt(now)
+        date_from = (ref_now - timedelta(days=30)).replace(tzinfo=None)
+        date_to = (ref_now + timedelta(days=1)).replace(tzinfo=None)
+        try:
+            raw_range = self._mt5.history_deals_get(date_from, date_to)
+        except TypeError:
+            raw_range = None
+        return _filter_pos_deals(raw_range, allow_untyped_stub=False)
+
+    def _resolve_position_identity_from_result(
+        self,
+        result: Any,
+        broker_symbol: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> Tuple[int, int]:
+        """
+        Извлекает пару (mt5_ticket, mt5_position_identifier) из результата исполнения MT5
+        (работает для Hedging и Netting, когда order, deal, ticket и identifier различаются).
+        """
+        order_ticket = int(getattr(result, "order", 0) or 0)
         deal_ticket = int(getattr(result, "deal", 0) or 0)
-        if deal_ticket > 0:
-            deals = self._mt5.history_deals_get(ticket=deal_ticket)
-            if deals:
-                pos_id = int(getattr(deals[0], "position_id", 0) or 0)
-                if pos_id > 0:
-                    return pos_id
-        return int(getattr(result, "order", 0) or 0)
+
+        pos_identifier = 0
+        deals = self._get_deals_for_order(order_ticket, deal_ticket=deal_ticket, now=now)
+        if deals:
+            pos_identifier = int(getattr(deals[0], "position_id", 0) or 0)
+
+        live_raw = None
+        if broker_symbol:
+            live_raw = self._mt5.positions_get(symbol=broker_symbol)
+        if not live_raw:
+            live_raw = self._mt5.positions_get()
+
+        if live_raw:
+            candidates = [
+                lp for lp in live_raw
+                if (not hasattr(lp, "magic")) or int(getattr(lp, "magic", 0) or 0) == self.magic_number
+            ]
+            matched_lp = None
+            if pos_identifier > 0:
+                for lp in candidates:
+                    if self._extract_position_identifier(lp) == pos_identifier or int(getattr(lp, "ticket", 0) or 0) == pos_identifier:
+                        matched_lp = lp
+                        break
+            if matched_lp is None and order_ticket > 0:
+                for lp in candidates:
+                    if self._extract_position_identifier(lp) == order_ticket or int(getattr(lp, "ticket", 0) or 0) == order_ticket:
+                        matched_lp = lp
+                        break
+            if matched_lp is not None:
+                live_ticket = int(getattr(matched_lp, "ticket", 0) or 0)
+                lp_ident = int(getattr(matched_lp, "identifier", 0) or 0)
+                resolved_ident = lp_ident if lp_ident > 0 else (pos_identifier if pos_identifier > 0 else live_ticket)
+                return (live_ticket, resolved_ident)
+
+        fallback_id = pos_identifier if pos_identifier > 0 else order_ticket
+        return (fallback_id, fallback_id)
+
+    def _resolve_position_ticket_from_deal(self, result: Any) -> int:
+        """Корректно извлекает position ticket/identifier из результата сделки MT5."""
+        mt5_ticket, _ = self._resolve_position_identity_from_result(result)
+        return mt5_ticket
+
+    def _find_live_position_for_db_pos(
+        self,
+        pos: Dict[str, Any],
+        sym: str,
+    ) -> Tuple[Optional[Any], int, int]:
+        """
+        Ищет живую позицию на сервере MT5 для записи БД (вызывать внутри MT5_IPC_LOCK).
+        Приоритет:
+        1) По mt5_position_identifier (устойчиво к смене тикета на сервере).
+        2) По mt5_ticket (обратная совместимость со старыми записями SQLite).
+        3) Если оба отсутствуют (<=0) — пытается однозначно найти на сервере по symbol + magic + direction;
+           если не найдена или найдено >1 — бросает RuntimeError (запрет молчаливого закрытия в БД!).
+        Возвращает (live_pos_or_None, resolved_ticket, resolved_identifier).
+        """
+        meta = dict(pos.get("meta") or {})
+        mt5_ticket = int(meta.get("mt5_ticket") or 0)
+        mt5_ident = int(meta.get("mt5_position_identifier") or 0)
+
+        matched_lp = None
+
+        if mt5_ticket > 0:
+            by_ticket = self._mt5.positions_get(ticket=mt5_ticket)
+            if by_ticket is None:
+                raise RuntimeError(
+                    f"Сбой IPC MT5 при проверке позиции #{mt5_ticket}: {self._mt5.last_error()} "
+                    "(позиция НЕ изменена в БД!)"
+                )
+            if len(by_ticket) > 0:
+                cand = by_ticket[0]
+                cand_ident = self._extract_position_identifier(cand)
+                if mt5_ident <= 0 or cand_ident == mt5_ident:
+                    matched_lp = cand
+
+        if matched_lp is None:
+            all_live = self._mt5.positions_get(symbol=sym)
+            if all_live is None:
+                raise RuntimeError(
+                    f"Сбой IPC MT5 при поиске позиции #{pos['id']} ({sym}): {self._mt5.last_error()} "
+                    "(позиция НЕ изменена в БД!)"
+                )
+            our_live = [
+                lp for lp in all_live
+                if (not hasattr(lp, "magic")) or int(getattr(lp, "magic", 0) or 0) == self.magic_number
+            ]
+
+            if mt5_ident > 0:
+                for lp in our_live:
+                    if self._extract_position_identifier(lp) == mt5_ident:
+                        matched_lp = lp
+                        break
+
+            if matched_lp is None and mt5_ticket > 0:
+                for lp in our_live:
+                    if self._extract_position_identifier(lp) == mt5_ticket or int(getattr(lp, "ticket", 0) or 0) == mt5_ticket:
+                        matched_lp = lp
+                        break
+
+            if matched_lp is None and mt5_ticket <= 0 and mt5_ident <= 0:
+                is_long = str(pos.get("direction", "")).upper() == "LONG"
+                expected_type = self._mt5.POSITION_TYPE_BUY if is_long else self._mt5.POSITION_TYPE_SELL
+                pos_norm = strip_broker_suffix(str(pos.get("ticker") or sym))
+
+                # Исключаем тикеты/идентификаторы, уже привязанные к другим открытым позициям БД
+                bound_tickets = set()
+                bound_idents = set()
+                for other in self.db.get_open_positions():
+                    if int(other["id"]) == int(pos["id"]):
+                        continue
+                    om = other.get("meta") or {}
+                    ot = int(om.get("mt5_ticket") or 0)
+                    oi = int(om.get("mt5_position_identifier") or 0)
+                    if ot > 0:
+                        bound_tickets.add(ot)
+                    if oi > 0:
+                        bound_idents.add(oi)
+
+                sym_matches = []
+                for lp in our_live:
+                    lp_t = int(getattr(lp, "ticket", 0) or 0)
+                    lp_i = self._extract_position_identifier(lp)
+                    if lp_t in bound_tickets or lp_i in bound_idents:
+                        continue
+                    lp_sym = str(getattr(lp, "symbol", "") or "")
+                    if lp_sym != sym and strip_broker_suffix(lp_sym) != pos_norm:
+                        continue
+                    if int(getattr(lp, "type", -1)) != expected_type:
+                        continue
+                    sym_matches.append(lp)
+
+                if len(sym_matches) == 1:
+                    matched_lp = sym_matches[0]
+                elif len(sym_matches) > 1:
+                    raise RuntimeError(
+                        f"Невозможно закрыть позицию #{pos['id']} ({sym}): отсутствует mt5_ticket/identifier, "
+                        f"а на сервере найдено {len(sym_matches)} однонаправленных позиций (неоднозначность)."
+                    )
+                else:
+                    raise RuntimeError(
+                        f"Невозможно закрыть позицию #{pos['id']} ({sym}): отсутствует валидный mt5_ticket/identifier "
+                        "и позиция не найдена на сервере MT5 (молчаливое закрытие в БД запрещено!)."
+                    )
+
+        if matched_lp is not None:
+            live_ticket = int(getattr(matched_lp, "ticket", 0) or 0)
+            live_ident = self._extract_position_identifier(matched_lp)
+            if live_ticket != mt5_ticket or live_ident != mt5_ident:
+                meta["mt5_ticket"] = live_ticket
+                meta["mt5_position_identifier"] = live_ident
+                self.db.update_position_meta(pos["id"], meta=meta)
+            return (matched_lp, live_ticket, live_ident)
+
+        resolved_ident = mt5_ident if mt5_ident > 0 else mt5_ticket
+        return (None, mt5_ticket, resolved_ident)
 
     def _get_server_offset_sec(self) -> int:
         if self._server_utc_offset_hours is None:
-            self._server_utc_offset_hours = self._data_helper.detect_mt5_server_utc_offset_hours(mt5)
+            self._server_utc_offset_hours = self._data_helper.detect_mt5_server_utc_offset_hours(self._mt5)
         return int(round(float(self._server_utc_offset_hours or 0.0) * 3600))
 
     def get_account_info(self) -> Dict[str, Any]:
         self._ensure_connected()
         with config.MT5_IPC_LOCK:
-            acc = self._mt5.account_info()
+            acc = self._assert_account_identity()
         state = self.db.get_account_state()
         if acc is not None:
             balance = float(acc.balance)
@@ -526,22 +1006,45 @@ class MT5Broker(BaseBroker):
         2. Серверно истёкшие/отменённые PENDING лимитки -> EXPIRED/CANCELLED.
         3. Серверно закрытые OPEN позиции (SL/TP/ручное закрытие) -> CLOSED с реальным PnL/комиссией/свопом.
         4. Сиротские живые позиции с нашим magic_number в MT5 -> восстановление в SQLite.
+
+        Обновляет self.last_reconcile_ok / self.last_reconcile_error, чтобы TradeManager
+        блокировал новые входы при сбое IPC/сверки.
         """
+        try:
+            return self._reconcile_state_inner(now_utc=now_utc)
+        except Exception as exc:
+            self.last_reconcile_ok = False
+            self.last_reconcile_error = str(exc)
+            raise
+
+    def _reconcile_state_inner(self, now_utc: Optional[Union[datetime, str]] = None) -> List[Dict[str, Any]]:
         self._ensure_connected()
         now = _to_utc_dt(now_utc)
         events: List[Dict[str, Any]] = []
 
         with config.MT5_IPC_LOCK:
+            self._assert_account_identity()
             live_positions_raw = self._mt5.positions_get()
             live_orders_raw = self._mt5.orders_get()
             if live_positions_raw is None or live_orders_raw is None:
-                logger.warning(f"[MT5Broker] reconcile_state пропущен: сбой IPC ({self._mt5.last_error()}).")
+                err_info = self._mt5.last_error()
+                self.last_reconcile_ok = False
+                self.last_reconcile_error = f"Сбой IPC MT5 при сверке состояния ({err_info})"
+                logger.warning(f"[MT5Broker] reconcile_state пропущен: сбой IPC ({err_info}).")
                 return events
 
+            live_our_positions = [
+                p for p in live_positions_raw
+                if int(getattr(p, "magic", 0)) == self.magic_number
+            ]
             live_pos_by_ticket = {
                 int(p.ticket): p
-                for p in live_positions_raw
-                if int(getattr(p, "magic", 0)) == self.magic_number
+                for p in live_our_positions
+            }
+            live_pos_by_identifier = {
+                self._extract_position_identifier(p): p
+                for p in live_our_positions
+                if self._extract_position_identifier(p) > 0
             }
             live_ord_by_ticket = {
                 int(o.ticket): o
@@ -551,27 +1054,31 @@ class MT5Broker(BaseBroker):
 
             # 1. Синхронизация PENDING ордеров БД
             db_pending = self.db.get_pending_orders()
+            known_mt5_order_tickets = set()
             for order in db_pending:
                 meta = dict(order.get("meta") or {})
                 ord_ticket = int(meta.get("mt5_order_ticket") or 0)
-                if ord_ticket <= 0 or ord_ticket in live_ord_by_ticket:
+                if ord_ticket > 0 and ord_ticket in live_ord_by_ticket:
+                    known_mt5_order_tickets.add(ord_ticket)
+                    continue
+                if ord_ticket <= 0:
                     continue
 
                 # Ордера больше нет в активных MT5 — проверяем, исполнился ли он в позицию или сделку
-                matched_pos = live_pos_by_ticket.get(ord_ticket)
-                if matched_pos is None:
-                    # Ищем по истории сделок для order=ord_ticket (Netting / разные тикеты)
-                    deals = self._mt5.history_deals_get(order=ord_ticket)
-                    if deals:
-                        pos_ticket = int(getattr(deals[0], "position_id", 0) or ord_ticket)
-                        matched_pos = live_pos_by_ticket.get(pos_ticket)
-                        if matched_pos is not None:
-                            ord_ticket = pos_ticket
+                matched_pos = live_pos_by_identifier.get(ord_ticket) or live_pos_by_ticket.get(ord_ticket)
+                deals = self._get_deals_for_order(ord_ticket, now=now)
+                deal_pos_ident = int(getattr(deals[0], "position_id", 0) or 0) if deals else 0
+                if matched_pos is None and deal_pos_ident > 0:
+                    matched_pos = live_pos_by_identifier.get(deal_pos_ident) or live_pos_by_ticket.get(deal_pos_ident)
 
                 if matched_pos is not None:
                     fill_px = float(matched_pos.price_open)
                     actual_vol = float(matched_pos.volume)
-                    meta["mt5_ticket"] = int(matched_pos.ticket)
+                    live_ticket = int(matched_pos.ticket)
+                    lp_ident = int(getattr(matched_pos, "identifier", 0) or 0)
+                    pos_ident = lp_ident if lp_ident > 0 else (deal_pos_ident if deal_pos_ident > 0 else live_ticket)
+                    meta["mt5_ticket"] = live_ticket
+                    meta["mt5_position_identifier"] = pos_ident
                     with self.db.transaction():
                         self.db.update_order_status(order["id"], status="FILLED", filled_at_utc=now)
                         pos_id = self.db.create_position(
@@ -592,7 +1099,7 @@ class MT5Broker(BaseBroker):
                         )
                     msg = (
                         f"[MT5 SYNC] Сервер исполнил лимитку {order['direction']} {order['symbol']} "
-                        f"(#{order['id']} -> pos_id={pos_id}, ticket={matched_pos.ticket}) @ {fill_px}"
+                        f"(#{order['id']} -> pos_id={pos_id}, ticket={live_ticket}, identifier={pos_ident}) @ {fill_px}"
                     )
                     logger.info(msg)
                     events.append({
@@ -603,18 +1110,18 @@ class MT5Broker(BaseBroker):
                         "data": {
                             "order_id": order["id"],
                             "position_id": pos_id,
-                            "mt5_ticket": int(matched_pos.ticket),
+                            "mt5_ticket": live_ticket,
+                            "mt5_position_identifier": pos_ident,
                             "entry_price": fill_px,
                             "lot_size": actual_vol,
                         },
                     })
                 else:
                     # Проверяем, была ли сделка уже открыта И закрыта между тиками
-                    deals = self._mt5.history_deals_get(order=ord_ticket)
                     if deals:
                         # Позиция открылась и сразу закрылась на сервере
-                        pos_ticket = int(getattr(deals[0], "position_id", 0) or ord_ticket)
-                        pos_deals = self._mt5.history_deals_get(position=pos_ticket) or deals
+                        pos_ident = deal_pos_ident if deal_pos_ident > 0 else ord_ticket
+                        pos_deals = self._get_deals_for_position(pos_ident, now=now) or deals
                         entry_px = float(getattr(pos_deals[0], "price", order["entry_price"]) or order["entry_price"])
                         exit_px = float(getattr(pos_deals[-1], "price", entry_px) or entry_px)
                         net_usd = round(sum(
@@ -629,7 +1136,8 @@ class MT5Broker(BaseBroker):
                         pnl_pips = round(diff / pip, 2)
                         risk_amt = max(float(order.get("risk_amount") or 1.0), 1e-6)
                         pnl_r = round(net_usd / risk_amt, 4)
-                        meta["mt5_ticket"] = pos_ticket
+                        meta["mt5_ticket"] = pos_ident
+                        meta["mt5_position_identifier"] = pos_ident
                         with self.db.transaction():
                             self.db.update_order_status(order["id"], status="FILLED", filled_at_utc=now)
                             pos_id = self.db.create_position(
@@ -687,19 +1195,205 @@ class MT5Broker(BaseBroker):
                             "data": {"order_id": order["id"], "reason": reason},
                         })
 
+            # 1b. Обратный проход по серверным PENDING ордерам с нашим magic_number (P2-3)
+            buy_pending_types = {
+                int(getattr(self._mt5, "ORDER_TYPE_BUY_LIMIT", 2)),
+                int(getattr(self._mt5, "ORDER_TYPE_BUY_STOP", 4)),
+                int(getattr(self._mt5, "ORDER_TYPE_BUY_STOP_LIMIT", 6)),
+            }
+            sell_pending_types = {
+                int(getattr(self._mt5, "ORDER_TYPE_SELL_LIMIT", 3)),
+                int(getattr(self._mt5, "ORDER_TYPE_SELL_STOP", 5)),
+                int(getattr(self._mt5, "ORDER_TYPE_SELL_STOP_LIMIT", 7)),
+            }
+            for ord_ticket, lo in live_ord_by_ticket.items():
+                if ord_ticket in known_mt5_order_tickets:
+                    continue
+                lo_type = int(getattr(lo, "type", -1))
+                if lo_type in buy_pending_types:
+                    direction = "LONG"
+                elif lo_type in sell_pending_types:
+                    direction = "SHORT"
+                else:
+                    continue
+
+                broker_sym = str(getattr(lo, "symbol", "") or "")
+                ticker = strip_broker_suffix(broker_sym)
+                display = DataProvider.get_display_symbol(ticker)
+                entry_px = float(getattr(lo, "price_open", 0.0) or 0.0)
+                raw_sl = float(getattr(lo, "sl", 0.0) or 0.0)
+                raw_tp = float(getattr(lo, "tp", 0.0) or 0.0)
+                vol = float(
+                    getattr(lo, "volume_current", 0.0)
+                    or getattr(lo, "volume_initial", 0.0)
+                    or getattr(lo, "volume", 0.0)
+                    or 0.0
+                )
+                sl_px = raw_sl if raw_sl > 0.0 else 0.0
+                tp_px = raw_tp if raw_tp > 0.0 else 0.0
+                missing_sl = sl_px <= 0.0
+                if not missing_sl:
+                    pip = _pip_size(ticker)
+                    risk_pips = max(round(abs(entry_px - sl_px) / pip, 1), 0.1)
+                    risk_amount = self._estimate_risk_amount_usd(broker_sym, entry_px, sl_px, vol)
+                    unknown_risk = risk_amount <= 0.0
+                else:
+                    risk_pips = 0.0
+                    risk_amount = 0.0
+                    unknown_risk = True
+
+                raw_exp = int(getattr(lo, "time_expiration", 0) or 0)
+                if raw_exp > 0:
+                    expires_at = datetime.fromtimestamp(raw_exp - self._get_server_offset_sec(), tz=timezone.utc)
+                else:
+                    ttl_h = float(getattr(config, "LIMIT_ORDER_TTL_HOURS", 4.0) or 4.0)
+                    expires_at = now + timedelta(hours=ttl_h)
+
+                ord_meta = {
+                    "mt5_order_ticket": ord_ticket,
+                    "broker_symbol": broker_sym,
+                    "recovered_orphan": True,
+                    "missing_sl": missing_sl,
+                    "unprotected": missing_sl,
+                    "unknown_risk": unknown_risk,
+                }
+                with self.db.transaction():
+                    order_id = self.db.create_order(
+                        ticker=ticker,
+                        symbol=display,
+                        direction=direction,
+                        order_type="LIMIT",
+                        status="PENDING",
+                        entry_price=entry_px,
+                        stop_loss=sl_px,
+                        take_profit=tp_px,
+                        lot_size=vol,
+                        risk_amount=risk_amount,
+                        risk_pips=risk_pips,
+                        spread_pips=0.0,
+                        created_at_utc=now,
+                        expires_at_utc=expires_at,
+                        meta=ord_meta,
+                    )
+                msg = (
+                    f"[MT5 SYNC] Восстановлен сиротский лимитный ордер MT5 ticket={ord_ticket} "
+                    f"({direction} {broker_sym} @ {entry_px}, vol={vol}, sl={sl_px}) -> order_id={order_id}"
+                )
+                logger.warning(msg)
+                events.append({
+                    "type": "ORDER_RECOVERED",
+                    "ticker": ticker,
+                    "symbol": display,
+                    "message": msg,
+                    "data": {
+                        "order_id": order_id,
+                        "mt5_order_ticket": ord_ticket,
+                        "entry_price": entry_px,
+                        "stop_loss": sl_px,
+                        "take_profit": tp_px,
+                        "lot_size": vol,
+                        "risk_amount": risk_amount,
+                        "missing_sl": missing_sl,
+                        "unknown_risk": unknown_risk,
+                    },
+                })
+
             # 2. Синхронизация OPEN позиций БД (обнаружение закрытий по SL/TP или руками в терминале)
             db_open = self.db.get_open_positions()
             known_mt5_tickets = set()
+            known_mt5_identifiers = set()
             for pos in db_open:
-                meta = pos.get("meta") or {}
+                meta = dict(pos.get("meta") or {})
                 mt5_ticket = int(meta.get("mt5_ticket") or 0)
-                if mt5_ticket > 0:
-                    known_mt5_tickets.add(mt5_ticket)
-                if mt5_ticket <= 0 or mt5_ticket in live_pos_by_ticket:
+                mt5_ident = int(meta.get("mt5_position_identifier") or 0)
+
+                # Сопоставление с живой позицией: приоритет POSITION_IDENTIFIER, фолбэк на mt5_ticket (для старых БД)
+                matched_lp = None
+                if mt5_ident > 0:
+                    matched_lp = live_pos_by_identifier.get(mt5_ident)
+                if matched_lp is None and mt5_ticket > 0:
+                    matched_lp = live_pos_by_identifier.get(mt5_ticket) or live_pos_by_ticket.get(mt5_ticket)
+
+                if matched_lp is not None:
+                    live_ticket = int(matched_lp.ticket)
+                    live_ident = self._extract_position_identifier(matched_lp)
+                    known_mt5_tickets.add(live_ticket)
+                    if live_ident > 0:
+                        known_mt5_identifiers.add(live_ident)
+
+                    live_vol = float(getattr(matched_lp, "volume", pos["lot_size"]) or 0.0)
+                    live_sl = float(getattr(matched_lp, "sl", 0.0) or 0.0)
+                    live_tp = float(getattr(matched_lp, "tp", 0.0) or 0.0)
+                    db_vol = float(pos.get("lot_size") or 0.0)
+                    db_sl = float(pos.get("current_sl") or 0.0)
+                    db_tp = float(pos.get("take_profit") or 0.0)
+
+                    meta_changed = False
+                    if mt5_ticket != live_ticket or mt5_ident != live_ident:
+                        meta["mt5_ticket"] = live_ticket
+                        meta["mt5_position_identifier"] = live_ident
+                        meta_changed = True
+
+                    new_risk_amount: Optional[float] = None
+                    new_risk_pips: Optional[float] = None
+                    if live_sl <= 0.0:
+                        if not meta.get("missing_sl") or not meta.get("unprotected") or not meta.get("unknown_risk"):
+                            meta["missing_sl"] = True
+                            meta["unprotected"] = True
+                            meta["unknown_risk"] = True
+                            meta_changed = True
+                    else:
+                        if meta.get("missing_sl") or meta.get("unprotected"):
+                            meta["missing_sl"] = False
+                            meta["unprotected"] = False
+                            meta_changed = True
+                        if meta.get("unknown_risk"):
+                            existing_risk = float(pos.get("risk_amount") or 0.0)
+                            if existing_risk > 0.0 and not meta.get("recovered_orphan"):
+                                meta["unknown_risk"] = False
+                                meta_changed = True
+                            else:
+                                broker_sym = str(meta.get("broker_symbol") or getattr(matched_lp, "symbol", "") or "")
+                                est_risk = self._estimate_risk_amount_usd(
+                                    broker_sym, float(pos["entry_price"]), live_sl, live_vol
+                                )
+                                if est_risk > 0.0:
+                                    pip = _pip_size(pos["ticker"])
+                                    new_risk_amount = est_risk
+                                    new_risk_pips = max(round(abs(float(pos["entry_price"]) - live_sl) / pip, 1), 0.1)
+                                    meta["unknown_risk"] = False
+                                    meta_changed = True
+
+                    vol_changed = live_vol > 0.0 and abs(live_vol - db_vol) > 1e-8
+                    sl_changed = abs(live_sl - db_sl) > 1e-8
+                    tp_changed = abs(live_tp - db_tp) > 1e-8
+
+                    if meta_changed or vol_changed or sl_changed or tp_changed or new_risk_amount is not None:
+                        self.db.sync_position_from_broker(
+                            pos["id"],
+                            lot_size=live_vol if vol_changed else None,
+                            current_sl=live_sl if sl_changed else None,
+                            take_profit=live_tp if tp_changed else None,
+                            risk_amount=new_risk_amount,
+                            risk_pips=new_risk_pips,
+                            meta=meta if meta_changed else None,
+                        )
+                        logger.info(
+                            f"[MT5 SYNC] Синхронизирована позиция #{pos['id']} ({pos['symbol']}): "
+                            f"ticket={live_ticket}, identifier={live_ident}, vol={live_vol}, sl={live_sl}, tp={live_tp}"
+                        )
                     continue
 
-                # Позиция закрылась на сервере MT5 — читаем реальную закрывающую сделку
-                pos_deals = self._mt5.history_deals_get(position=mt5_ticket) or ()
+                if mt5_ticket > 0:
+                    known_mt5_tickets.add(mt5_ticket)
+                if mt5_ident > 0:
+                    known_mt5_identifiers.add(mt5_ident)
+                if mt5_ticket <= 0 and mt5_ident <= 0:
+                    continue
+
+                # Позиция закрылась на сервере MT5 — читаем реальную закрывающую сделку по POSITION_IDENTIFIER
+                history_ident = mt5_ident if mt5_ident > 0 else mt5_ticket
+                pos_deals = self._get_deals_for_position(history_ident, fallback_ticket=mt5_ticket, now=now)
                 out_deals = [d for d in pos_deals if int(getattr(d, "entry", -1)) in (1, 2)]  # DEAL_ENTRY_OUT / INOUT
                 if out_deals:
                     exit_px = float(out_deals[-1].price)
@@ -710,16 +1404,17 @@ class MT5Broker(BaseBroker):
                         for d in pos_deals
                     ), 2)
                     reason_code = int(getattr(out_deals[-1], "reason", -1))
-                    if reason_code == getattr(mt5, "DEAL_REASON_SL", 4):
+                    if reason_code == getattr(self._mt5, "DEAL_REASON_SL", 4):
                         exit_reason = "BREAKEVEN" if bool(pos.get("breakeven_moved")) else "SL"
-                    elif reason_code == getattr(mt5, "DEAL_REASON_TP", 5):
+                    elif reason_code == getattr(self._mt5, "DEAL_REASON_TP", 5):
                         exit_reason = "TP"
-                    elif reason_code == getattr(mt5, "DEAL_REASON_SO", 6):
+                    elif reason_code == getattr(self._mt5, "DEAL_REASON_SO", 6):
                         exit_reason = "STOP_OUT"
                     else:
                         exit_reason = "SERVER_CLOSED"
                 else:
-                    exit_px = float(pos["current_sl"])
+                    raw_curr_sl = float(pos.get("current_sl") or 0.0)
+                    exit_px = raw_curr_sl if raw_curr_sl > 0.0 else float(pos["entry_price"])
                     exit_reason = "SERVER_CLOSED"
                     net_usd = None
 
@@ -728,7 +1423,8 @@ class MT5Broker(BaseBroker):
                 diff = (exit_px - entry_px) if is_long else (entry_px - exit_px)
                 pip = _pip_size(pos["ticker"])
                 pnl_pips = round(diff / pip, 2)
-                init_risk_px = abs(entry_px - float(pos["initial_sl"]))
+                raw_init_sl = float(pos.get("initial_sl") or 0.0)
+                init_risk_px = abs(entry_px - raw_init_sl) if raw_init_sl > 0.0 else 0.0
                 if net_usd is not None and float(pos.get("risk_amount") or 0.0) > 1e-6:
                     pnl_usd = net_usd
                     pnl_r = round(pnl_usd / float(pos["risk_amount"]), 4)
@@ -770,18 +1466,32 @@ class MT5Broker(BaseBroker):
                 })
 
             # 3. Восстановление сиротских позиций MT5 с нашим magic_number (напр. после крэша при открытии)
+            # Запрет выдуманного 1% SL / 2% TP (X-4): фиксируем фактические значения сервера!
             for ticket, lp in live_pos_by_ticket.items():
-                if ticket in known_mt5_tickets:
+                ident = self._extract_position_identifier(lp)
+                if ticket in known_mt5_tickets or (ident > 0 and ident in known_mt5_identifiers):
                     continue
                 direction = "LONG" if int(lp.type) == self._mt5.POSITION_TYPE_BUY else "SHORT"
                 broker_sym = str(lp.symbol)
                 ticker = strip_broker_suffix(broker_sym)
                 display = DataProvider.get_display_symbol(ticker)
                 entry_px = float(lp.price_open)
-                sl_px = float(lp.sl) if float(lp.sl) > 0 else (entry_px * 0.99 if direction == "LONG" else entry_px * 1.01)
-                tp_px = float(lp.tp) if float(lp.tp) > 0 else (entry_px * 1.02 if direction == "LONG" else entry_px * 0.98)
-                pip = _pip_size(ticker)
-                risk_pips = max(round(abs(entry_px - sl_px) / pip, 1), 1.0)
+                raw_sl = float(getattr(lp, "sl", 0.0) or 0.0)
+                raw_tp = float(getattr(lp, "tp", 0.0) or 0.0)
+                vol = float(getattr(lp, "volume", 0.0) or 0.0)
+                sl_px = raw_sl if raw_sl > 0.0 else 0.0
+                tp_px = raw_tp if raw_tp > 0.0 else 0.0
+                missing_sl = sl_px <= 0.0
+                if not missing_sl:
+                    pip = _pip_size(ticker)
+                    risk_pips = max(round(abs(entry_px - sl_px) / pip, 1), 0.1)
+                    risk_amount = self._estimate_risk_amount_usd(broker_sym, entry_px, sl_px, vol)
+                    unknown_risk = risk_amount <= 0.0
+                else:
+                    risk_pips = 0.0
+                    risk_amount = 0.0
+                    unknown_risk = True
+
                 with self.db.transaction():
                     pos_id = self.db.create_position(
                         order_id=None,
@@ -792,22 +1502,39 @@ class MT5Broker(BaseBroker):
                         initial_sl=sl_px,
                         current_sl=sl_px,
                         take_profit=tp_px,
-                        lot_size=float(lp.volume),
-                        risk_amount=0.0,
+                        lot_size=vol,
+                        risk_amount=risk_amount,
                         risk_pips=risk_pips,
                         spread_pips=0.0,
                         opened_at_utc=now,
-                        meta={"mt5_ticket": ticket, "broker_symbol": broker_sym, "recovered_orphan": True},
+                        meta={
+                            "mt5_ticket": ticket,
+                            "mt5_position_identifier": ident,
+                            "broker_symbol": broker_sym,
+                            "recovered_orphan": True,
+                            "missing_sl": missing_sl,
+                            "unprotected": missing_sl,
+                            "unknown_risk": unknown_risk,
+                        },
                     )
-                logger.warning(
-                    f"[MT5 SYNC] Восстановлена сиротская позиция MT5 ticket={ticket} ({direction} {broker_sym} @ {entry_px}) -> pos_id={pos_id}"
-                )
+                if missing_sl:
+                    logger.warning(
+                        f"[MT5 SYNC] ВНИМАНИЕ: сиротская позиция MT5 ticket={ticket} ({direction} {broker_sym} @ {entry_px}) "
+                        f"БЕЗ серверного SL (sl=0.0) -> pos_id={pos_id}. Новые входы заблокированы до установки SL/закрытия!"
+                    )
+                else:
+                    logger.warning(
+                        f"[MT5 SYNC] Восстановлена сиротская позиция MT5 ticket={ticket} "
+                        f"({direction} {broker_sym} @ {entry_px}, sl={sl_px}, risk=${risk_amount:.2f}) -> pos_id={pos_id}"
+                    )
 
+        self.last_reconcile_ok = True
+        self.last_reconcile_error = None
         return events
 
     def _update_account_after_close_locked(self, pnl_usd: float, now: datetime) -> Dict[str, Any]:
         """Обновляет баланс (из реального MT5), daily_pnl и consecutive_losses (внутри lock/tx)."""
-        acc = self._mt5.account_info()
+        acc = self._assert_account_identity()
         state = self.db.get_account_state()
         new_bal = float(acc.balance) if acc is not None else float(state["balance"]) + pnl_usd
         new_daily_pnl = round(float(state["daily_pnl"]) + pnl_usd, 2)
@@ -850,6 +1577,7 @@ class MT5Broker(BaseBroker):
         order_type = self._mt5.ORDER_TYPE_BUY if is_long else self._mt5.ORDER_TYPE_SELL
 
         with config.MT5_IPC_LOCK:
+            self._assert_account_identity()
             sym_info = self._mt5.symbol_info(sym)
             tick = self._mt5.symbol_info_tick(sym)
             if sym_info is None or tick is None or tick.bid <= 0 or tick.ask <= 0:
@@ -871,6 +1599,7 @@ class MT5Broker(BaseBroker):
                 )
 
             self._validate_stops_and_margin(sym, sym_info, order_type, is_long, exec_price, sl_price, tp_price, vol)
+            self._assert_account_identity()
 
             request = {
                 "action": self._mt5.TRADE_ACTION_DEAL,
@@ -893,7 +1622,7 @@ class MT5Broker(BaseBroker):
                 return _round_to_tick(float(t.ask if is_long else t.bid), sym_info)
 
             result = self._send_with_retries(request, sym_info, is_pending=False, refresh_price_fn=_refresh_px)
-            done_codes = (self._mt5.TRADE_RETCODE_DONE, getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010))
+            done_codes = (self._mt5.TRADE_RETCODE_DONE, getattr(self._mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010))
             if result is None or result.retcode not in done_codes:
                 code = getattr(result, "retcode", None)
                 comment = getattr(result, "comment", self._mt5.last_error())
@@ -901,15 +1630,16 @@ class MT5Broker(BaseBroker):
 
             fill_price = float(result.price) if getattr(result, "price", 0.0) > 0 else exec_price
             filled_vol = float(getattr(result, "volume", vol) or vol)
-            mt5_ticket = self._resolve_position_ticket_from_deal(result)
+            mt5_ticket, mt5_pos_ident = self._resolve_position_identity_from_result(result, broker_symbol=sym, now=now)
 
         full_meta = dict(meta or {})
         full_meta.update({
             "mt5_ticket": mt5_ticket,
+            "mt5_position_identifier": mt5_pos_ident,
             "mt5_order": int(getattr(result, "order", 0) or 0),
             "mt5_deal": int(getattr(result, "deal", 0) or 0),
             "broker_symbol": sym,
-            "partial_fill": bool(result.retcode == getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010)),
+            "partial_fill": bool(result.retcode == getattr(self._mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010)),
         })
 
         with self.db.transaction():
@@ -988,6 +1718,7 @@ class MT5Broker(BaseBroker):
         order_type = self._mt5.ORDER_TYPE_BUY_LIMIT if is_long else self._mt5.ORDER_TYPE_SELL_LIMIT
 
         with config.MT5_IPC_LOCK:
+            self._assert_account_identity()
             sym_info = self._mt5.symbol_info(sym)
             tick = self._mt5.symbol_info_tick(sym)
             if sym_info is None or tick is None or tick.bid <= 0 or tick.ask <= 0:
@@ -1006,10 +1737,11 @@ class MT5Broker(BaseBroker):
                 raise RuntimeError(f"SELL LIMIT {sym} ({lim_price}) <= текущего Bid ({tick.bid})")
 
             self._validate_stops_and_margin(sym, sym_info, order_type, is_long, lim_price, sl_price, tp_price, vol)
+            self._assert_account_identity()
 
             # Переводим UTC expiration в серверное время брокера MT5 и проверяем поддержку SYMBOL_EXPIRATION_SPECIFIED
             exp_mode = int(getattr(sym_info, "expiration_mode", 0) or 0)
-            supports_specified = bool(exp_mode & getattr(mt5, "SYMBOL_EXPIRATION_SPECIFIED", 4))
+            supports_specified = bool(exp_mode & getattr(self._mt5, "SYMBOL_EXPIRATION_SPECIFIED", 4))
             server_exp_epoch = int(exp_utc.timestamp()) + self._get_server_offset_sec()
 
             request: Dict[str, Any] = {
@@ -1076,12 +1808,14 @@ class MT5Broker(BaseBroker):
         mt5_ticket = int(meta.get("mt5_order_ticket") or 0)
         if mt5_ticket > 0:
             with config.MT5_IPC_LOCK:
+                self._assert_account_identity()
                 existing = self._mt5.orders_get(ticket=mt5_ticket)
                 if existing is None:
                     logger.error(f"[MT5Broker] Сбой IPC при проверке ордера #{mt5_ticket} — отмена в БД заблокирована.")
                     return False
                 if len(existing) > 0:
                     req = {"action": self._mt5.TRADE_ACTION_REMOVE, "order": mt5_ticket}
+                    self._assert_account_identity()
                     res = self._mt5.order_send(req)
                     if res is None or res.retcode not in (self._mt5.TRADE_RETCODE_DONE, self._mt5.TRADE_RETCODE_INVALID_ORDER):
                         logger.error(
@@ -1100,12 +1834,20 @@ class MT5Broker(BaseBroker):
         if not pos or pos.get("status") != "OPEN":
             return False
         meta = pos.get("meta") or {}
-        mt5_ticket = int(meta.get("mt5_ticket") or 0)
         sym = meta.get("broker_symbol") or self.resolve_symbol(pos["ticker"])
-        if mt5_ticket <= 0 or not sym:
+        if not sym:
             return False
 
         with config.MT5_IPC_LOCK:
+            self._assert_account_identity()
+            try:
+                live_lp, resolved_ticket, _ = self._find_live_position_for_db_pos(pos, sym)
+            except RuntimeError as exc:
+                logger.warning(f"[MT5Broker] modify_position_sl(#{position_id}) отклонён: {exc}")
+                return False
+            mt5_ticket = int(live_lp.ticket) if live_lp is not None else int(resolved_ticket)
+            if mt5_ticket <= 0:
+                return False
             sym_info = self._mt5.symbol_info(sym)
             if sym_info is None:
                 return False
@@ -1119,6 +1861,7 @@ class MT5Broker(BaseBroker):
                 "sl": sl_val,
                 "tp": tp_val,
             }
+            self._assert_account_identity()
             res = self._mt5.order_send(req)
             if res is None or res.retcode != self._mt5.TRADE_RETCODE_DONE:
                 logger.warning(
@@ -1144,73 +1887,73 @@ class MT5Broker(BaseBroker):
             raise ValueError(f"Position {position_id} is already {pos.get('status')}")
 
         meta = pos.get("meta") or {}
-        mt5_ticket = int(meta.get("mt5_ticket") or 0)
         sym = meta.get("broker_symbol") or self.resolve_symbol(pos["ticker"])
+        if not sym:
+            raise RuntimeError(
+                f"Символ {pos['ticker']} не найден в MT5 — закрытие позиции #{position_id} в БД заблокировано."
+            )
+
         actual_exit = float(exit_price)
         real_net_usd: Optional[float] = None
 
-        if mt5_ticket > 0 and sym:
-            with config.MT5_IPC_LOCK:
-                live_positions = self._mt5.positions_get(ticket=mt5_ticket)
-                if live_positions is None:
+        with config.MT5_IPC_LOCK:
+            self._assert_account_identity()
+            lp, resolved_ticket, resolved_ident = self._find_live_position_for_db_pos(pos, sym)
+            was_live = lp is not None
+
+            if lp is not None:
+                close_ticket = int(lp.ticket)
+                sym_info = self._mt5.symbol_info(sym)
+                tick = self._mt5.symbol_info_tick(sym)
+                if sym_info is None or tick is None or tick.bid <= 0 or tick.ask <= 0:
+                    raise RuntimeError(f"Нет живой котировки MT5 для закрытия {sym} #{close_ticket}")
+
+                is_long = pos["direction"].upper() == "LONG"
+                close_type = self._mt5.ORDER_TYPE_SELL if is_long else self._mt5.ORDER_TYPE_BUY
+                close_px = _round_to_tick(float(tick.bid if is_long else tick.ask), sym_info)
+                req = {
+                    "action": self._mt5.TRADE_ACTION_DEAL,
+                    "position": close_ticket,
+                    "symbol": sym,
+                    "volume": float(lp.volume),
+                    "type": close_type,
+                    "price": close_px,
+                    "deviation": self.deviation,
+                    "magic": self.magic_number,
+                    "comment": f"Kronos_{exit_reason}"[:31],
+                    "type_time": self._mt5.ORDER_TIME_GTC,
+                }
+
+                def _refresh_close_px() -> Optional[float]:
+                    t = self._mt5.symbol_info_tick(sym)
+                    if t is None or t.bid <= 0 or t.ask <= 0:
+                        return None
+                    return _round_to_tick(float(t.bid if is_long else t.ask), sym_info)
+
+                res = self._send_with_retries(req, sym_info, is_pending=False, refresh_price_fn=_refresh_close_px)
+                done_codes = (self._mt5.TRADE_RETCODE_DONE, getattr(self._mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010))
+                if res is None or res.retcode not in done_codes:
+                    code = getattr(res, "retcode", None)
+                    comment = getattr(res, "comment", self._mt5.last_error())
                     raise RuntimeError(
-                        f"Сбой IPC MT5 при проверке позиции #{mt5_ticket}: {self._mt5.last_error()} "
-                        "(позиция НЕ закрыта в БД!)"
+                        f"MT5 ОТКЛОНИЛ закрытие позиции #{close_ticket} ({sym}): retcode={code}, comment={comment} "
+                        "(позиция остаётся OPEN в БД!)"
                     )
+                if getattr(res, "price", 0.0) > 0:
+                    actual_exit = float(res.price)
 
-                if len(live_positions) > 0:
-                    lp = live_positions[0]
-                    sym_info = self._mt5.symbol_info(sym)
-                    tick = self._mt5.symbol_info_tick(sym)
-                    if sym_info is None or tick is None or tick.bid <= 0 or tick.ask <= 0:
-                        raise RuntimeError(f"Нет живой котировки MT5 для закрытия {sym} #{mt5_ticket}")
-
-                    is_long = pos["direction"].upper() == "LONG"
-                    close_type = self._mt5.ORDER_TYPE_SELL if is_long else self._mt5.ORDER_TYPE_BUY
-                    close_px = _round_to_tick(float(tick.bid if is_long else tick.ask), sym_info)
-                    req = {
-                        "action": self._mt5.TRADE_ACTION_DEAL,
-                        "position": mt5_ticket,
-                        "symbol": sym,
-                        "volume": float(lp.volume),
-                        "type": close_type,
-                        "price": close_px,
-                        "deviation": self.deviation,
-                        "magic": self.magic_number,
-                        "comment": f"Kronos_{exit_reason}"[:31],
-                        "type_time": self._mt5.ORDER_TIME_GTC,
-                    }
-
-                    def _refresh_close_px() -> Optional[float]:
-                        t = self._mt5.symbol_info_tick(sym)
-                        if t is None or t.bid <= 0 or t.ask <= 0:
-                            return None
-                        return _round_to_tick(float(t.bid if is_long else t.ask), sym_info)
-
-                    res = self._send_with_retries(req, sym_info, is_pending=False, refresh_price_fn=_refresh_close_px)
-                    done_codes = (self._mt5.TRADE_RETCODE_DONE, getattr(mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010))
-                    if res is None or res.retcode not in done_codes:
-                        code = getattr(res, "retcode", None)
-                        comment = getattr(res, "comment", self._mt5.last_error())
-                        raise RuntimeError(
-                            f"MT5 ОТКЛОНИЛ закрытие позиции #{mt5_ticket} ({sym}): retcode={code}, comment={comment} "
-                            "(позиция остаётся OPEN в БД!)"
-                        )
-                    if getattr(res, "price", 0.0) > 0:
-                        actual_exit = float(res.price)
-
-                # Читаем фактический PnL + комиссию + своп из истории сделок MT5
-                deals = self._mt5.history_deals_get(position=mt5_ticket) or ()
-                if deals:
-                    out_deals = [d for d in deals if int(getattr(d, "entry", -1)) in (1, 2)]
-                    if out_deals and len(live_positions) == 0:
-                        actual_exit = float(out_deals[-1].price)
-                    real_net_usd = round(sum(
-                        float(getattr(d, "profit", 0.0) or 0.0)
-                        + float(getattr(d, "commission", 0.0) or 0.0)
-                        + float(getattr(d, "swap", 0.0) or 0.0)
-                        for d in deals
-                    ), 2)
+            # Читаем фактический PnL + комиссию + своп из истории сделок MT5 по POSITION_IDENTIFIER
+            deals = self._get_deals_for_position(resolved_ident, fallback_ticket=resolved_ticket, now=now)
+            if deals:
+                out_deals = [d for d in deals if int(getattr(d, "entry", -1)) in (1, 2)]
+                if out_deals and not was_live:
+                    actual_exit = float(out_deals[-1].price)
+                real_net_usd = round(sum(
+                    float(getattr(d, "profit", 0.0) or 0.0)
+                    + float(getattr(d, "commission", 0.0) or 0.0)
+                    + float(getattr(d, "swap", 0.0) or 0.0)
+                    for d in deals
+                ), 2)
 
         entry = float(pos["entry_price"])
         is_long = pos["direction"].upper() == "LONG"
@@ -1230,6 +1973,7 @@ class MT5Broker(BaseBroker):
             pnl_usd = round(pnl_r * risk_amt, 2)
 
         with config.MT5_IPC_LOCK:
+            self._assert_account_identity()
             with self.db.transaction():
                 closed_ok = self.db.close_position(
                     pos_id=position_id,

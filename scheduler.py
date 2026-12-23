@@ -246,6 +246,27 @@ class AutonomousScheduler:
         self.last_scan_slot = slot
 
 
+def _validate_live_guard(allow_live: bool, dual_demo: bool = False) -> None:
+    """Единая точка проверки двухключевого Live guard и безусловного запрета Live в Dual-Demo."""
+    if not allow_live:
+        return
+    try:
+        from mt5_broker import validate_live_trading_guard
+    except ImportError:
+        if dual_demo or os.getenv("DUAL_DEMO_MODE", "").strip().lower() in ("1", "true", "yes"):
+            raise RuntimeError(
+                "ЗАЩИТА: Live-торговля (--allow-live) безусловно запрещена в режиме Dual-Demo "
+                "(--dual-demo / DUAL_DEMO_MODE=1), даже если установлен ALLOW_LIVE_TRADING=1."
+            )
+        if os.getenv("ALLOW_LIVE_TRADING", "0").strip() != "1":
+            raise RuntimeError(
+                "ЗАЩИТА: Для Live-торговли требуются оба ключа: allow_live=True (--allow-live) "
+                "и переменная окружения ALLOW_LIVE_TRADING=1."
+            )
+        return
+    validate_live_trading_guard(allow_live=allow_live, dual_demo=dual_demo)
+
+
 class AutonomousRunner:
     """
     24/7 Two-Contour Autonomous Trading Runner:
@@ -308,6 +329,13 @@ class AutonomousRunner:
         else:
             self.account_profiles = []
         self._account_runtimes: List[Dict[str, Any]] = []
+
+        # Безусловный запрет Live в Dual-Demo (>1 профиля / --dual-demo / DUAL_DEMO_MODE=1)
+        # и двухключевая проверка ALLOW_LIVE_TRADING=1 для single-Live.
+        _validate_live_guard(
+            allow_live=self.allow_live,
+            dual_demo=(self.dual_demo or env_dual or len(self.account_profiles) > 1),
+        )
 
         eff_scan_hours = scan_hours if scan_hours is not None else tuple(getattr(config, "AI_SCAN_HOURS_UTC", AI_SCAN_HOURS_UTC))
         self.scheduler = AutonomousScheduler(scan_hours=eff_scan_hours)
@@ -381,6 +409,7 @@ class AutonomousRunner:
                         allow_live=self.allow_live,
                         bridge_host=prof.bridge_host,
                         bridge_port=prof.bridge_port,
+                        dual_demo=(self.dual_demo or len(profiles) > 1),
                     )
                 else:
                     from broker import PaperBroker
@@ -1042,6 +1071,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         parser.error(f"--pairs должно быть в диапазоне 1..{max_pairs}")
     if not (1 <= args.top <= args.pairs):
         parser.error(f"--top должно быть в диапазоне 1..{args.pairs}")
+
+    env_dual = os.getenv("DUAL_DEMO_MODE", "").strip().lower() in ("1", "true", "yes")
+    _validate_live_guard(
+        allow_live=bool(args.allow_live),
+        dual_demo=bool(args.dual_demo or env_dual),
+    )
 
     dual_flag = True if args.dual_demo else None
     runner = AutonomousRunner(

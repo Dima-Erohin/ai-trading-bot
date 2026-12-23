@@ -397,6 +397,34 @@ class RiskManager:
 
         return False, ""
 
+    @staticmethod
+    def _find_unprotected_exposure(
+        active_open: List[Dict[str, Any]],
+        active_pending: List[Dict[str, Any]],
+    ) -> Optional[str]:
+        """
+        Проверяет наличие незащищённой позиции/ордера (без серверного SL или с неизвестным риском).
+        Возвращает описание проблемной экспозиции или None, если вся экспозиция защищена.
+        """
+        for is_pending, items in ((False, active_open), (True, active_pending)):
+            kind = "ордер" if is_pending else "позиция"
+            for item in items:
+                meta = item.get("meta") if isinstance(item.get("meta"), dict) else {}
+                label = str(item.get("symbol") or item.get("ticker") or f"#{item.get('id', '?')}")
+                if bool(meta.get("unprotected")) or bool(meta.get("missing_sl")):
+                    return f"{kind} {label} без серверного SL"
+                if bool(meta.get("unknown_risk")):
+                    return f"{kind} {label} с неизвестным риском"
+                if is_pending:
+                    if "stop_loss" in item and not _is_pos_finite(item.get("stop_loss")):
+                        return f"{kind} {label} без Stop-Loss (SL<=0)"
+                else:
+                    if "current_sl" in item and not _is_pos_finite(item.get("current_sl")):
+                        return f"{kind} {label} без Stop-Loss (SL<=0)"
+                if bool(meta.get("recovered_orphan")) and not _is_pos_finite(item.get("risk_amount")):
+                    return f"сиротская {kind} {label} с неизвестным риском"
+        return None
+
     def evaluate_trade_approval(
         self,
         ticker: str,
@@ -457,6 +485,13 @@ class RiskManager:
         active_pending = [
             o for o in (pending_orders or []) if self._is_active_entry(o, is_pending=True)
         ]
+
+        # Защита X-4: блокируем новые входы при наличии позиции/ордера без серверного SL или с неизвестным риском
+        unprotected_desc = self._find_unprotected_exposure(active_open, active_pending)
+        if unprotected_desc is not None:
+            return _reject(
+                f"Новые входы заблокированы: обнаружена незащищённая экспозиция ({unprotected_desc})"
+            )
 
         # Проверка на дубликат тикера (по нормализованному коду без суффикса)
         for item in active_open + active_pending:

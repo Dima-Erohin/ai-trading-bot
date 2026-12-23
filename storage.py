@@ -713,6 +713,67 @@ class TradeDatabase:
             )
             return cur.rowcount > 0
 
+    def update_position_meta(
+        self,
+        pos_id: int,
+        meta: Optional[Any] = None,
+        meta_json: Optional[str] = None,
+    ) -> bool:
+        """Обновляет meta_json открытой позиции (например, новый mt5_ticket или mt5_position_identifier)."""
+        meta_str = _serialize_json_field(meta, meta_json)
+        with self.transaction():
+            cur = self._conn.execute(
+                """
+                UPDATE positions
+                SET meta_json = ?
+                WHERE id = ? AND status = 'OPEN'
+                """,
+                (meta_str, int(pos_id)),
+            )
+            return cur.rowcount > 0
+
+    def sync_position_from_broker(
+        self,
+        pos_id: int,
+        lot_size: Optional[float] = None,
+        current_sl: Optional[float] = None,
+        take_profit: Optional[float] = None,
+        risk_amount: Optional[float] = None,
+        risk_pips: Optional[float] = None,
+        meta: Optional[Any] = None,
+        meta_json: Optional[str] = None,
+    ) -> bool:
+        """Атомарно синхронизирует актуальные серверные поля (volume/sl/tp/risk/meta) открытой позиции."""
+        fields: List[str] = []
+        values: List[Any] = []
+        if lot_size is not None:
+            fields.append("lot_size = ?")
+            values.append(float(lot_size))
+        if current_sl is not None:
+            fields.append("current_sl = ?")
+            values.append(float(current_sl))
+        if take_profit is not None:
+            fields.append("take_profit = ?")
+            values.append(float(take_profit))
+        if risk_amount is not None:
+            fields.append("risk_amount = ?")
+            values.append(float(risk_amount))
+        if risk_pips is not None:
+            fields.append("risk_pips = ?")
+            values.append(float(risk_pips))
+        if meta is not None or meta_json is not None:
+            fields.append("meta_json = ?")
+            values.append(_serialize_json_field(meta, meta_json))
+        if not fields:
+            return False
+        values.append(int(pos_id))
+        with self.transaction():
+            cur = self._conn.execute(
+                f"UPDATE positions SET {', '.join(fields)} WHERE id = ? AND status = 'OPEN'",
+                values,
+            )
+            return cur.rowcount > 0
+
     def close_position(
         self,
         pos_id: int,

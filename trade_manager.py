@@ -220,6 +220,8 @@ class TradeManager:
             else getattr(config, "NEWS_BLOCK_AFTER_HOURS", getattr(config, "NEWS_AFTER_HOURS", None))
         )
         self._manual_paused: bool = False
+        self._last_reconcile_ok: bool = True
+        self._last_reconcile_error: Optional[str] = None
         self._lock = threading.RLock()
 
     def _maybe_reset_daily_state(self, now: datetime) -> None:
@@ -340,6 +342,9 @@ class TradeManager:
             state["pending_orders"] = pending_orders
             state["open_positions_count"] = len(open_positions)
             state["pending_orders_count"] = len(pending_orders)
+            reconcile_ok, reconcile_err = self._is_reconcile_healthy()
+            state["last_reconcile_ok"] = reconcile_ok
+            state["last_reconcile_error"] = reconcile_err or None
             return state
 
     def _check_news_filter(self, ticker: str, now: datetime) -> Tuple[bool, str]:
@@ -546,14 +551,48 @@ class TradeManager:
 
         return events
 
+    def _is_reconcile_healthy(self) -> Tuple[bool, str]:
+        """Проверяет, завершилась ли последняя сверка состояния брокера успешно."""
+        broker_ok = getattr(self.broker, "last_reconcile_ok", True)
+        if broker_ok is False:
+            err = str(
+                getattr(self.broker, "last_reconcile_error", None)
+                or self._last_reconcile_error
+                or "Сбой сверки состояния брокера (reconcile_state)"
+            )
+            return False, err
+        if not self._last_reconcile_ok:
+            return False, str(self._last_reconcile_error or "Сбой сверки состояния брокера (reconcile_state)")
+        return True, ""
+
     def _reconcile_broker(self, now: datetime) -> List[Dict[str, Any]]:
         """Выполняет синхронизацию состояния брокера (MT5 -> SQLite), если поддерживается."""
         reconcile_fn = getattr(self.broker, "reconcile_state", None)
         if not callable(reconcile_fn):
+            self._last_reconcile_ok = True
+            self._last_reconcile_error = None
             return []
         try:
-            return list(reconcile_fn(now_utc=now) or [])
+            events = list(reconcile_fn(now_utc=now) or [])
+            if getattr(self.broker, "last_reconcile_ok", True) is False:
+                self._last_reconcile_ok = False
+                self._last_reconcile_error = str(
+                    getattr(self.broker, "last_reconcile_error", None)
+                    or "Сбой сверки состояния брокера (reconcile_state)"
+                )
+            else:
+                self._last_reconcile_ok = True
+                self._last_reconcile_error = None
+            return events
         except Exception as exc:
+            self._last_reconcile_ok = False
+            self._last_reconcile_error = str(exc)
+            if hasattr(self.broker, "last_reconcile_ok"):
+                try:
+                    self.broker.last_reconcile_ok = False
+                    self.broker.last_reconcile_error = str(exc)
+                except Exception:
+                    pass
             logger.warning(f"[TradeManager] Ошибка reconcile_state брокера: {exc}")
             return []
 
@@ -588,6 +627,32 @@ class TradeManager:
                 ks_ev = self._maybe_trigger_kill_switch(now)
                 if ks_ev is not None:
                     events.append(ks_ev)
+
+            # 1.5. Блокируем новые входы, если последняя сверка брокера завершилась сбоем (X-3)
+            reconcile_ok, reconcile_err = self._is_reconcile_healthy()
+            if not reconcile_ok:
+                logger.warning(
+                    f"[TradeManager] Новые входы заблокированы: сбой сверки брокера ({reconcile_err})."
+                )
+                for sig in signals:
+                    action = str(sig.get("action", "")).strip().upper()
+                    if action not in ("LONG", "SHORT", "WAIT_PULLBACK"):
+                        continue
+                    ticker = str(sig.get("ticker", "")).strip()
+                    if not ticker:
+                        continue
+                    symbol = str(sig.get("symbol") or _get_display_symbol(ticker))
+                    msg = f"[RECONCILE BLOCK] {symbol} ({action}): новые входы заблокированы — {reconcile_err}"
+                    events.append(
+                        _make_event(
+                            "SIGNAL_BLOCKED_RECONCILE",
+                            ticker,
+                            symbol,
+                            msg,
+                            {"action": action, "reason": reconcile_err},
+                        )
+                    )
+                return events
 
             # Получаем актуальное состояние счета, позиций и ордеров
             account_state = self.broker.get_account_info() or {}
@@ -1048,16 +1113,17 @@ class TradeManager:
                 signal_ref_px = _to_optional_float(meta.get("signal_market_price"))
                 base_px = signal_ref_px if (signal_ref_px is not None and signal_ref_px > 0) else entry_price
                 progress: Optional[float] = None
-                if direction == "LONG":
-                    tp_dist = take_profit - base_px
-                    cur_px = bid if bid is not None else mid
-                    if tp_dist > 0.0 and cur_px is not None:
-                        progress = (cur_px - base_px) / tp_dist
-                else:
-                    tp_dist = base_px - take_profit
-                    cur_px = ask if ask is not None else mid
-                    if tp_dist > 0.0 and cur_px is not None:
-                        progress = (base_px - cur_px) / tp_dist
+                if take_profit > 0.0:
+                    if direction == "LONG":
+                        tp_dist = take_profit - base_px
+                        cur_px = bid if bid is not None else mid
+                        if tp_dist > 0.0 and cur_px is not None:
+                            progress = (cur_px - base_px) / tp_dist
+                    else:
+                        tp_dist = base_px - take_profit
+                        cur_px = ask if ask is not None else mid
+                        if tp_dist > 0.0 and cur_px is not None:
+                            progress = (base_px - cur_px) / tp_dist
 
                 if progress is not None and progress + 1e-9 >= self.limit_cancel_progress_pct:
                     cancelled = self.broker.cancel_order(order_id, "MISSED_MOVE_50PCT", now_utc=now)
@@ -1236,7 +1302,7 @@ class TradeManager:
                             continue
 
                 # 3. Перевод в безубыток (+1.0 R -> entry ± spread)
-                if not breakeven_moved:
+                if not breakeven_moved and initial_sl > 0.0:
                     initial_risk = (
                         (entry_price - initial_sl) if direction == "LONG" else (initial_sl - entry_price)
                     )
