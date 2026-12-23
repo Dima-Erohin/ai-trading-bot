@@ -90,6 +90,9 @@ class Analyzer:
         """
         Расчет среднего дневного диапазона (Average Daily Range) за последние N ЗАВЕРШЁННЫХ торговых дней.
         Текущая незавершённая дата строго исключается, чтобы сканы в 12:00–16:00 UTC не занижали ADR.
+        Порог минимального числа баров в дне адаптируется к медианной длине торгового дня инструмента:
+        для 24ч Forex (~23–24 бара) отфильтровываются короткие воскресные куски (1–3 бара и неполные дни),
+        а для не-круглосуточных индексов (CA60: 6–8 баров, SWI20: 10–13 баров) корректно считается ADR > 0.
         """
         if df_1h is None or df_1h.empty or "timestamps" not in df_1h.columns:
             return 0.0
@@ -100,15 +103,33 @@ class Analyzer:
             "high": df_1h["high"].astype(np.float64).values,
             "low": df_1h["low"].astype(np.float64).values,
         })
-        grouped = tmp.groupby("date")
+        grouped = list(tmp.groupby("date"))
+        completed = [(d, g) for d, g in grouped if d < last_date]
+
+        def _adaptive_min_bars(groups: List[Any]) -> int:
+            counts = [len(g) for _, g in groups]
+            if not counts:
+                return 4
+            # Исключаем короткие воскресные/праздничные куски (1–3 бара) при оценке типичной длины дня
+            typical = [c for c in counts if c >= 4]
+            ref_counts = typical if typical else counts
+            median_bars = float(np.median(ref_counts))
+            return max(4, int(round(0.6 * median_bars)))
+
+        min_bars = _adaptive_min_bars(completed)
         daily_ranges = [
             float(g["high"].max() - g["low"].min())
-            for d, g in grouped
-            if d < last_date and len(g) >= 12
+            for _, g in completed
+            if len(g) >= min_bars
         ]
         if not daily_ranges:
             # Фолбэк, если вся история умещается в 1 день
-            daily_ranges = [float(g["high"].max() - g["low"].min()) for _, g in grouped if len(g) >= 12]
+            fallback_min_bars = _adaptive_min_bars(grouped)
+            daily_ranges = [
+                float(g["high"].max() - g["low"].min())
+                for _, g in grouped
+                if len(g) >= fallback_min_bars
+            ]
         if not daily_ranges:
             return 0.0
         adr = float(np.mean(daily_ranges[-days:]))

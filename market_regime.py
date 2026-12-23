@@ -140,6 +140,18 @@ _YAHOO_ALIAS_MAP: Dict[str, str] = {
 }
 _INDEX_LIST_BY_LEN = sorted(KNOWN_INDICES, key=len, reverse=True)
 
+# Индивидуальные внутридневные торговые сессии (Пн–Пт, UTC) для не-круглосуточных индексов:
+# (open_summer_hm, close_summer_hm, open_winter_hm, close_winter_hm, dst_region)
+INSTRUMENT_TRADING_SESSIONS_UTC: Dict[
+    str, Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int], Tuple[int, int], str]
+] = {
+    "CA60":   ((13, 30), (20, 0), (14, 30), (21, 0), "US"),   # S&P/TSX 60: 09:30–16:00 ET (6.5ч)
+    "SWI20":  ((7, 0),   (20, 0), (8, 0),   (21, 0), "EU"),   # SMI 20: 09:00–22:00 CET/CEST (13ч)
+    "ESP35":  ((7, 0),   (19, 0), (8, 0),   (20, 0), "EU"),   # IBEX 35: 09:00–21:00 CET/CEST (12ч)
+    "IT40":   ((7, 0),   (20, 0), (8, 0),   (21, 0), "EU"),   # FTSE MIB: 09:00–22:00 CET/CEST (13ч)
+    "NETH25": ((7, 0),   (20, 0), (8, 0),   (21, 0), "EU"),   # AEX 25: 09:00–22:00 CET/CEST (13ч)
+}
+
 
 def strip_broker_suffix(ticker: str) -> str:
     """
@@ -270,15 +282,95 @@ def is_forex_weekend_closed(dt_utc: Optional[datetime] = None) -> bool:
     return False
 
 
-def compute_trading_hours_between(start_utc: datetime, end_utc: datetime) -> float:
+def _last_sunday(year: int, month: int) -> datetime:
+    """Возвращает дату последнего воскресенья месяца (UTC 00:00)."""
+    if month == 12:
+        next_month = datetime(year + 1, 1, 1, tzinfo=timezone.utc)
+    else:
+        next_month = datetime(year, month + 1, 1, tzinfo=timezone.utc)
+    last_day = next_month - timedelta(days=1)
+    days_back = (last_day.weekday() - 6) % 7
+    return last_day - timedelta(days=days_back)
+
+
+def is_eu_dst(dt_utc: Optional[datetime] = None) -> bool:
     """
-    Вычисляет количество ТОРГОВЫХ часов между start_utc и end_utc,
-    исключая 48-часовые окна выходного закрытия Forex (с учётом US DST).
+    Точное определение летнего времени Европы (CEST, UTC+2):
+    начинается в последнее воскресенье марта в 01:00 UTC,
+    заканчивается в последнее воскресенье октября в 01:00 UTC.
+    """
+    dt = _to_utc(dt_utc)
+    start_utc = _last_sunday(dt.year, 3) + timedelta(hours=1)
+    end_utc = _last_sunday(dt.year, 10) + timedelta(hours=1)
+    return start_utc <= dt < end_utc
+
+
+def _get_instrument_session_bounds_utc(
+    clean_ticker: str, day_utc: datetime
+) -> Optional[Tuple[datetime, datetime]]:
+    """Возвращает (open_utc, close_utc) для дня day_utc, если у инструмента есть дневная сессия."""
+    spec = INSTRUMENT_TRADING_SESSIONS_UTC.get(clean_ticker)
+    if spec is None:
+        return None
+    if day_utc.weekday() >= 5:
+        return None
+    open_sum, close_sum, open_win, close_win, region = spec
+    ref_noon = day_utc.replace(hour=12, minute=0, second=0, microsecond=0)
+    dst_active = is_us_dst(ref_noon) if region == "US" else is_eu_dst(ref_noon)
+    open_h, open_m = open_sum if dst_active else open_win
+    close_h, close_m = close_sum if dst_active else close_win
+    open_dt = day_utc.replace(hour=open_h, minute=open_m, second=0, microsecond=0)
+    close_dt = day_utc.replace(hour=close_h, minute=close_m, second=0, microsecond=0)
+    return open_dt, close_dt
+
+
+def is_instrument_session_open(ticker: str, now_utc: Optional[datetime] = None) -> bool:
+    """
+    Проверяет, открыта ли торговая сессия конкретного инструмента в момент now_utc:
+    - для не-круглосуточных индексов (CA60, SWI20, ESP35, IT40, NETH25) учитывает выходные и ночной перерыв;
+    - для круглосуточных Forex/металлов/24ч индексов учитывает выходные Forex (с US DST).
+    """
+    dt = _to_utc(now_utc)
+    clean = strip_broker_suffix(ticker)
+    if clean in INSTRUMENT_TRADING_SESSIONS_UTC:
+        bounds = _get_instrument_session_bounds_utc(clean, dt)
+        if bounds is None:
+            return False
+        open_dt, close_dt = bounds
+        return open_dt <= dt < close_dt
+    return not is_forex_weekend_closed(dt)
+
+
+def compute_trading_hours_between(
+    start_utc: datetime,
+    end_utc: datetime,
+    ticker: Optional[str] = None,
+) -> float:
+    """
+    Вычисляет количество ТОРГОВЫХ часов между start_utc и end_utc:
+    - если передан ticker из INSTRUMENT_TRADING_SESSIONS_UTC (CA60, SWI20, ESP35, IT40, NETH25),
+      учитывает как выходные, так и внутридневные клиринговые/ночные паузы;
+    - для остальных инструментов исключает 48-часовые окна выходного закрытия Forex (с учётом US DST).
     """
     s = _to_utc(start_utc)
     e = _to_utc(end_utc)
     if e <= s:
         return 0.0
+
+    clean = strip_broker_suffix(ticker) if ticker else ""
+    if clean and clean in INSTRUMENT_TRADING_SESSIONS_UTC:
+        open_sec = 0.0
+        day_cursor = s.replace(hour=0, minute=0, second=0, microsecond=0)
+        end_day = e.replace(hour=0, minute=0, second=0, microsecond=0)
+        while day_cursor <= end_day:
+            bounds = _get_instrument_session_bounds_utc(clean, day_cursor)
+            if bounds is not None:
+                ov_start = max(s, bounds[0])
+                ov_end = min(e, bounds[1])
+                if ov_end > ov_start:
+                    open_sec += (ov_end - ov_start).total_seconds()
+            day_cursor += timedelta(days=1)
+        return max(0.0, open_sec / 3600.0)
 
     total_sec = (e - s).total_seconds()
     closed_sec = 0.0

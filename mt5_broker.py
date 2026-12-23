@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import config
 from broker import BaseBroker
 from data_provider import DataProvider
-from market_regime import strip_broker_suffix
+from market_regime import is_instrument_session_open, strip_broker_suffix
 from storage import TradeDatabase
 
 logger = logging.getLogger("MT5Broker")
@@ -29,6 +29,23 @@ _AMBIGUOUS_RETCODES = frozenset({
     10012,  # TRADE_RETCODE_TIMEOUT
     10031,  # TRADE_RETCODE_CONNECTION
 })
+
+TRADE_RETCODE_MARKET_CLOSED = 10018
+
+
+class MarketClosedError(RuntimeError):
+    """Рынок инструмента временно закрыт (ночной перерыв / 10018 MARKET_CLOSED / SYMBOL_TRADE_MODE_DISABLED)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retcode: Optional[int] = TRADE_RETCODE_MARKET_CLOSED,
+        symbol: str = "",
+    ):
+        super().__init__(message)
+        self.retcode = retcode
+        self.symbol = symbol
 
 
 class _OrderPrecheckRejected(RuntimeError):
@@ -191,6 +208,7 @@ class MT5Broker(BaseBroker):
         self._server_utc_offset_hours: Optional[float] = None
         self.last_reconcile_ok: bool = True
         self.last_reconcile_error: Optional[str] = None
+        self.last_cancel_retcode: Optional[int] = None
         self._data_helper = DataProvider(
             source="mt5",
             mt5_broker=self,
@@ -3044,8 +3062,37 @@ class MT5Broker(BaseBroker):
         res_dict.update({"order_id": order_id, "order": order_row})
         return res_dict
 
+    def is_symbol_market_open(
+        self,
+        ticker: str,
+        now_utc: Optional[Union[datetime, str]] = None,
+    ) -> Tuple[bool, str]:
+        """
+        Проверяет, открыт ли рынок для данного инструмента:
+        1) локальное расписание торговых сессий (is_instrument_session_open);
+        2) серверный trade_mode символа в MT5 (SYMBOL_TRADE_MODE_DISABLED).
+        """
+        now = _to_utc_dt(now_utc)
+        if not is_instrument_session_open(ticker, now):
+            return False, f"Торговая сессия {ticker} закрыта (внебиржевой/ночной перерыв)"
+        if self._connected and self._mt5 is not None:
+            try:
+                sym = self.resolve_symbol(ticker)
+                if sym:
+                    with self._ipc_lock:
+                        sym_info = self._mt5.symbol_info(sym)
+                    if sym_info is not None:
+                        disabled = int(getattr(self._mt5, "SYMBOL_TRADE_MODE_DISABLED", 0))
+                        mode = int(getattr(sym_info, "trade_mode", 4))
+                        if mode == disabled:
+                            return False, f"Символ {sym} в MT5 закрыт (SYMBOL_TRADE_MODE_DISABLED)"
+            except Exception as exc:
+                logger.debug(f"[MT5Broker] Проверка trade_mode для {ticker} пропущена: {exc}")
+        return True, ""
+
     def cancel_order(self, order_id: int, reason: str, now_utc: Optional[Union[datetime, str]] = None) -> bool:
         self._ensure_connected()
+        self.last_cancel_retcode = None
         now = _to_utc_dt(now_utc)
         order = self.db.get_order(order_id)
         if not order or order.get("status") != "PENDING":
@@ -3075,9 +3122,20 @@ class MT5Broker(BaseBroker):
                             f"retcode=None, comment={self._mt5.last_error()} (статус в БД сохранён PENDING!)"
                         )
                         return False
+                    market_closed_code = int(
+                        getattr(self._mt5, "TRADE_RETCODE_MARKET_CLOSED", TRADE_RETCODE_MARKET_CLOSED)
+                    )
                     if res.retcode == self._mt5.TRADE_RETCODE_INVALID_ORDER:
                         check_if_filled = True
+                    elif int(getattr(res, "retcode", 0) or 0) == market_closed_code:
+                        self.last_cancel_retcode = market_closed_code
+                        logger.info(
+                            f"[MT5Broker] Отмена ордера MT5 #{mt5_ticket} отложена: рынок закрыт "
+                            f"(retcode={market_closed_code}, comment={getattr(res, 'comment', '')})"
+                        )
+                        return False
                     elif res.retcode != self._mt5.TRADE_RETCODE_DONE:
+                        self.last_cancel_retcode = int(getattr(res, "retcode", 0) or 0)
                         logger.error(
                             f"[MT5Broker] ОТКАЗ отмены ордера MT5 #{mt5_ticket}: "
                             f"retcode={getattr(res, 'retcode', None)}, comment={getattr(res, 'comment', self._mt5.last_error())} "
@@ -3278,6 +3336,14 @@ class MT5Broker(BaseBroker):
             if lp is not None:
                 close_ticket = int(lp.ticket)
                 sym_info = self._mt5.symbol_info(sym)
+                if sym_info is not None:
+                    disabled_mode = int(getattr(self._mt5, "SYMBOL_TRADE_MODE_DISABLED", 0))
+                    if int(getattr(sym_info, "trade_mode", 4)) == disabled_mode:
+                        raise MarketClosedError(
+                            f"MT5 рынок закрыт для {sym} #{close_ticket}: SYMBOL_TRADE_MODE_DISABLED",
+                            retcode=TRADE_RETCODE_MARKET_CLOSED,
+                            symbol=sym,
+                        )
                 tick = self._mt5.symbol_info_tick(sym)
                 if sym_info is None or tick is None or tick.bid <= 0 or tick.ask <= 0:
                     raise RuntimeError(f"Нет живой котировки MT5 для закрытия {sym} #{close_ticket}")
@@ -3307,7 +3373,18 @@ class MT5Broker(BaseBroker):
 
                 res = self._send_with_retries(req, sym_info, is_pending=False, refresh_price_fn=_refresh_close_px)
                 done_partial_code = int(getattr(self._mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010))
+                market_closed_code = int(
+                    getattr(self._mt5, "TRADE_RETCODE_MARKET_CLOSED", TRADE_RETCODE_MARKET_CLOSED)
+                )
                 done_codes = (self._mt5.TRADE_RETCODE_DONE, done_partial_code)
+                if res is not None and int(getattr(res, "retcode", 0) or 0) == market_closed_code:
+                    comment = getattr(res, "comment", self._mt5.last_error())
+                    raise MarketClosedError(
+                        f"MT5 рынок закрыт при закрытии позиции #{close_ticket} ({sym}): "
+                        f"retcode={market_closed_code}, comment={comment}",
+                        retcode=market_closed_code,
+                        symbol=sym,
+                    )
                 if res is None or res.retcode not in done_codes:
                     code = getattr(res, "retcode", None)
                     comment = getattr(res, "comment", self._mt5.last_error())

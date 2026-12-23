@@ -10,6 +10,7 @@ from market_regime import (
     compute_trading_hours_between,
     get_market_session,
     get_spread_pips,
+    is_instrument_session_open,
     strip_broker_suffix,
 )
 
@@ -179,6 +180,7 @@ class TradeManager:
         reversal_consensus_threshold: Optional[float] = None,
         news_before_hours: Optional[float] = None,
         news_after_hours: Optional[float] = None,
+        market_closed_retry_cooldown_sec: Optional[float] = None,
     ):
         self.broker = broker
         self.risk_manager = risk_manager
@@ -219,6 +221,13 @@ class TradeManager:
             if news_after_hours is not None
             else getattr(config, "NEWS_BLOCK_AFTER_HOURS", getattr(config, "NEWS_AFTER_HOURS", None))
         )
+        self.market_closed_retry_cooldown_sec: float = (
+            float(market_closed_retry_cooldown_sec)
+            if market_closed_retry_cooldown_sec is not None
+            else _cfg_float("MARKET_CLOSED_RETRY_COOLDOWN_SEC", "market_closed_retry_cooldown_sec", 300.0)
+        )
+        self._deferred_market_closed: Dict[Tuple[str, Any], datetime] = {}
+        self._deferred_session_logged: set = set()
         self._manual_paused: bool = False
         self._last_reconcile_ok: bool = True
         self._last_reconcile_error: Optional[str] = None
@@ -572,6 +581,53 @@ class TradeManager:
             state["last_reconcile_error"] = reconcile_err or None
             return state
 
+    @staticmethod
+    def _is_market_closed_error(exc: Exception) -> bool:
+        """Определяет, вызвано ли исключение временным закрытием рынка (10018 MARKET_CLOSED / trade_mode)."""
+        if getattr(exc, "retcode", None) == 10018:
+            return True
+        cls_name = type(exc).__name__
+        if cls_name == "MarketClosedError":
+            return True
+        text = str(exc).upper()
+        return ("10018" in text) or ("MARKET_CLOSED" in text) or ("MARKET CLOSED" in text) or ("TRADE_MODE_DISABLED" in text)
+
+    def _is_instrument_tradable_now(self, ticker: str, now: datetime) -> Tuple[bool, str]:
+        """Проверяет доступность торговой сессии инструмента (расписание + broker.is_symbol_market_open)."""
+        if not is_instrument_session_open(ticker, now):
+            return False, f"Внебиржевой/ночной перерыв торговой сессии для {ticker}"
+        broker_check = getattr(self.broker, "is_symbol_market_open", None)
+        if callable(broker_check):
+            try:
+                res = broker_check(ticker, now_utc=now)
+                if isinstance(res, tuple) and len(res) >= 2:
+                    return bool(res[0]), str(res[1] or "")
+                return bool(res), ""
+            except Exception as exc:
+                logger.debug(f"[TradeManager] Ошибка проверки is_symbol_market_open({ticker}): {exc}")
+        return True, ""
+
+    def _prefetch_news_calendar(self, now: datetime) -> None:
+        """
+        Прогревает/обновляет кеш календаря новостей ДО захвата self._lock,
+        чтобы сетевые HTTP-запросы никогда не удерживали торговый замок TradeManager.
+        """
+        if self.news_filter is None:
+            return
+        refresh_fn = getattr(self.news_filter, "refresh", None)
+        if not callable(refresh_fn):
+            return
+        try:
+            sig = inspect.signature(refresh_fn)
+            params = sig.parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if "now_utc" in params or accepts_var_kw:
+                refresh_fn(now_utc=now)
+            else:
+                refresh_fn()
+        except Exception as exc:
+            logger.warning(f"[TradeManager] Ошибка предзагрузки календаря новостей: {exc}")
+
     def _check_news_filter(self, ticker: str, now: datetime) -> Tuple[bool, str]:
         """Вызывает news_filter.is_currency_blocked_by_news с учетом сигнатуры реализации."""
         if self.news_filter is None:
@@ -836,8 +892,10 @@ class TradeManager:
         if not signals:
             return []
 
+        now = _to_utc(now_utc)
+        self._prefetch_news_calendar(now)
+
         with self._lock:
-            now = _to_utc(now_utc)
             daily_reset_ok = self._maybe_reset_daily_state(now)
             events: List[Dict[str, Any]] = []
 
@@ -1297,18 +1355,50 @@ class TradeManager:
             meta = order.get("meta") or {}
 
             try:
-                # 1. Истечение срока жизни (TTL считается в торговых часах без выходных)
+                # 1. Истечение срока жизни (TTL считается в торговых часах без выходных и ночных пауз)
                 created_at = _parse_utc_datetime(order.get("created_at_utc"))
                 expires_at = _parse_utc_datetime(order.get("expires_at_utc"))
                 ttl_expired = False
                 if created_at is not None:
-                    ttl_expired = compute_trading_hours_between(created_at, now) + 1e-9 >= self.limit_order_ttl_hours
+                    ttl_expired = (
+                        compute_trading_hours_between(created_at, now, ticker=ticker) + 1e-9
+                        >= self.limit_order_ttl_hours
+                    )
                 elif expires_at is not None:
                     ttl_expired = now >= expires_at
 
                 if ttl_expired:
-                    cancelled = self.broker.cancel_order(order_id, "EXPIRED_TTL", now_utc=now)
+                    defer_key = ("EXPIRED_TTL", order_id)
+                    retry_until = self._deferred_market_closed.get(defer_key)
+                    if retry_until is not None and now < retry_until:
+                        continue
+
+                    tradable, closed_reason = self._is_instrument_tradable_now(ticker, now)
+                    if not tradable:
+                        if defer_key not in self._deferred_session_logged:
+                            logger.info(
+                                f"[EXPIRED_TTL:DEFERRED] Лимитка {direction} {symbol} (#{order_id}): "
+                                f"{closed_reason} — отмена отложена до открытия сессии."
+                            )
+                            self._deferred_session_logged.add(defer_key)
+                        continue
+
+                    try:
+                        cancelled = self.broker.cancel_order(order_id, "EXPIRED_TTL", now_utc=now)
+                    except Exception as cancel_exc:
+                        if self._is_market_closed_error(cancel_exc):
+                            next_try = now + timedelta(seconds=self.market_closed_retry_cooldown_sec)
+                            self._deferred_market_closed[defer_key] = next_try
+                            logger.info(
+                                f"[EXPIRED_TTL:DEFERRED] Лимитка {direction} {symbol} (#{order_id}): "
+                                f"рынок закрыт ({cancel_exc}) — повтор не ранее {next_try.strftime('%H:%M:%S UTC')}."
+                            )
+                            continue
+                        raise
+
                     if cancelled:
+                        self._deferred_market_closed.pop(defer_key, None)
+                        self._deferred_session_logged.discard(defer_key)
                         msg = f"[CANCEL] Лимитка {direction} {symbol} (#{order_id}) отменена: EXPIRED_TTL"
                         logger.info(msg)
                         events.append(
@@ -1327,7 +1417,49 @@ class TradeManager:
                                 },
                             )
                         )
+                    elif getattr(self.broker, "last_cancel_retcode", None) == 10018:
+                        next_try = now + timedelta(seconds=self.market_closed_retry_cooldown_sec)
+                        self._deferred_market_closed[defer_key] = next_try
+                        logger.info(
+                            f"[EXPIRED_TTL:DEFERRED] Лимитка {direction} {symbol} (#{order_id}): "
+                            f"10018 MARKET_CLOSED — повтор не ранее {next_try.strftime('%H:%M:%S UTC')}."
+                        )
                     continue
+
+                # 1.5. Повторная проверка новостного фильтра для активной лимитки (T23 / P1-7)
+                if self.news_filter is not None:
+                    news_blocked, news_reason = self._check_news_filter(ticker, now)
+                    if news_blocked:
+                        cancelled = self.broker.cancel_order(order_id, "NEWS_APPROACHING", now_utc=now)
+                        if cancelled:
+                            msg = (
+                                f"[CANCEL] Лимитка {direction} {symbol} (#{order_id}) отменена: "
+                                f"NEWS_APPROACHING ({news_reason})"
+                            )
+                            logger.info(msg)
+                            events.append(
+                                _make_event(
+                                    "ORDER_CANCELLED",
+                                    ticker,
+                                    symbol,
+                                    msg,
+                                    {
+                                        "order_id": order_id,
+                                        "order_type": "LIMIT",
+                                        "direction": direction,
+                                        "price": entry_price,
+                                        "entry_price": entry_price,
+                                        "reason": "NEWS_APPROACHING",
+                                        "news_reason": news_reason,
+                                    },
+                                )
+                            )
+                        else:
+                            logger.warning(
+                                f"[TradeManager] Не удалось отменить лимитку {direction} {symbol} (#{order_id}) "
+                                "по NEWS_APPROACHING (cancel_order=False; возможна гонка исполнения или сбой IPC)."
+                            )
+                        continue
 
                 quote = quotes.get(ticker)
                 if not quote:
@@ -1600,21 +1732,48 @@ class TradeManager:
                     else:
                         continue
 
-                # 2. Time-Exit (16 ТОРГОВЫХ часов по умолчанию — выходные исключаются!)
+                # 2. Time-Exit (16 ТОРГОВЫХ часов по умолчанию — выходные и ночные перерывы индексов исключаются!)
                 if opened_at is not None and allow_client_triggers:
-                    held_trading_hours = compute_trading_hours_between(opened_at, now)
+                    held_trading_hours = compute_trading_hours_between(opened_at, now, ticker=ticker)
                     if held_trading_hours + 1e-9 >= self.max_hold_hours:
+                        defer_key = ("TIME_EXIT", pos_id)
+                        retry_until = self._deferred_market_closed.get(defer_key)
+                        if retry_until is not None and now < retry_until:
+                            continue
+
+                        tradable, closed_reason = self._is_instrument_tradable_now(ticker, now)
+                        if not tradable:
+                            if defer_key not in self._deferred_session_logged:
+                                logger.info(
+                                    f"[TIME_EXIT:DEFERRED] Позиция {direction} {symbol} (#{pos_id}): "
+                                    f"{closed_reason} — закрытие отложено до открытия сессии."
+                                )
+                                self._deferred_session_logged.add(defer_key)
+                            continue
+
                         exit_price = self._get_market_exit_price(ticker, direction, quotes, fallback_price=mid)
                         if exit_price is not None:
-                            events.append(
-                                self._close_and_record(
+                            try:
+                                ev = self._close_and_record(
                                     pos,
                                     exit_price,
                                     "TIME_EXIT",
                                     now,
                                     extra_data={"held_hours": round(held_trading_hours, 2)},
                                 )
-                            )
+                            except Exception as close_exc:
+                                if self._is_market_closed_error(close_exc):
+                                    next_try = now + timedelta(seconds=self.market_closed_retry_cooldown_sec)
+                                    self._deferred_market_closed[defer_key] = next_try
+                                    logger.info(
+                                        f"[TIME_EXIT:DEFERRED] Позиция {direction} {symbol} (#{pos_id}): "
+                                        f"рынок закрыт ({close_exc}) — повтор не ранее {next_try.strftime('%H:%M:%S UTC')}."
+                                    )
+                                    continue
+                                raise
+                            self._deferred_market_closed.pop(defer_key, None)
+                            self._deferred_session_logged.discard(defer_key)
+                            events.append(ev)
                             continue
 
                 # 3. Перевод в безубыток (+1.0 R -> entry_price; заблокирован в окне ролловера)
@@ -1685,8 +1844,10 @@ class TradeManager:
         Один цикл сопровождения всех активных лимитных ордеров и открытых позиций (потокобезопасно).
         Учитывает выходные/ролловер, синхронизирует MT5 и проверяет Kill-Switch по плавающей просадке.
         """
+        now = _to_utc(now_utc)
+        self._prefetch_news_calendar(now)
+
         with self._lock:
-            now = _to_utc(now_utc)
             self._maybe_reset_daily_state(now)
             events: List[Dict[str, Any]] = []
 

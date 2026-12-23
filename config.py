@@ -171,12 +171,14 @@ LIMIT_ORDER_TTL_HOURS = 4.0      # Срок жизни отложенной ли
 LIMIT_CANCEL_PROGRESS_PCT = 0.50 # Отмена неисполненной лимитки, если цена прошла >50% к TP
 BREAKEVEN_TRIGGER_R = 1.0        # Перевод SL в безубыток при достижении +1.0 R
 MAX_HOLD_HOURS = 16.0            # Time-Exit: принудительное закрытие через 16 торговых часов
+MARKET_CLOSED_RETRY_COOLDOWN_SEC = 300.0  # Cooldown (сек) при отложенном TIME_EXIT / EXPIRED_TTL на закрытом рынке (10018)
 REVERSAL_CONSENSUS_THRESHOLD = 0.80  # Порог консенсуса Kronos-base для закрытия по развороту
 
 # Экономический календарь (блокировка валюты вокруг High-impact новостей)
 NEWS_BLOCK_BEFORE_HOURS = 3.0
 NEWS_BLOCK_AFTER_HOURS = 1.0
 NEWS_FAIL_CLOSED = True          # Fail-closed при недоступном/устаревшем календаре новостей
+NEWS_INCLUDE_USD_FOR_GLOBAL_INDICES = True  # Учитывать US High-impact новости (CPI/NFP/FOMC) для глобальных индексов
 
 # Расписание AI-контура (часы UTC, запуск в HH:00:15 UTC)
 # Отсечены шумные окна 07:00 (лондонский вынос), 10:00 (обед) и 12-16 (NY/макро-шипы)
