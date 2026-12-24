@@ -160,6 +160,7 @@ def simulate_signal_on_future(
     swap_r_per_day: float = 0.0,
     point: Optional[float] = None,
     return_unfilled: bool = False,
+    max_spread_to_sl_ratio: Optional[float] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Консервативная симуляция LONG / SHORT / WAIT_PULLBACK на будущих 15m Bid-свечах (>= t):
@@ -233,6 +234,9 @@ def simulate_signal_on_future(
     planned_risk = (planned_entry - sl) if is_long else (sl - planned_entry)
     if planned_risk <= 1e-12:
         return None
+    if max_spread_to_sl_ratio is not None and float(max_spread_to_sl_ratio) > 0.0:
+        if (entry_bar_spread / planned_risk) > float(max_spread_to_sl_ratio) + 1e-9:
+            return None
     if is_limit:
         if is_long and not (sl < limit_px < tp):
             return None
@@ -543,7 +547,19 @@ class BacktestPortfolioEngine:
             return "INVALID_GEOMETRY"
         if "ВАЛЮТ" in up or "КОРРЕЛЯЦ" in up or "CURRENCY_CORRELATION" in up or "CORRELAT" in up:
             return "CURRENCY_CORRELATION"
-        if up in ("MAX_OPEN_POSITIONS", "MAX_TOTAL_OPEN_RISK", "DAILY_MAX_LOSS", "MAX_CONSECUTIVE_LOSSES", "INVALID_GEOMETRY"):
+        if up in (
+            "MAX_OPEN_POSITIONS",
+            "MAX_TOTAL_OPEN_RISK",
+            "DAILY_MAX_LOSS",
+            "MAX_CONSECUTIVE_LOSSES",
+            "INVALID_GEOMETRY",
+            "ADX_TOO_HIGH",
+            "SL_ATR_TOO_TIGHT",
+            "SL_ATR_TOO_WIDE",
+            "SPREAD_TO_SL_TOO_HIGH",
+            "LIVE_SPREAD_TO_SL_TOO_HIGH",
+            "SCREENER_RANK_TOO_LOW",
+        ):
             return up
         return up
 
@@ -877,6 +893,59 @@ class BacktestPortfolioEngine:
                 return False, f"NEWS_BLOCKED: {news_reason}"
         return True, "OK"
 
+    @staticmethod
+    def _check_entry_spread_gate(
+        *,
+        signal: Dict[str, Any],
+        future_15m: pd.DataFrame,
+        spread_pips: float,
+        slippage_pips: float = 0.3,
+        point: Optional[float] = None,
+    ) -> Tuple[bool, str]:
+        """Паритет с живым pre-trade гейтом MT5Broker: live_spread / SL <= MAX_SPREAD_TO_SL_RATIO."""
+        max_spread_ratio = float(getattr(config, "MAX_SPREAD_TO_SL_RATIO", 0.15))
+        if max_spread_ratio <= 0.0 or future_15m is None or future_15m.empty:
+            return True, ""
+        sl_val = signal.get("stop_loss")
+        action_u = str(signal.get("action", "")).strip().upper()
+        entry_ref = (
+            signal.get("pullback_entry") or signal.get("entry_price")
+            if action_u == "WAIT_PULLBACK"
+            else signal.get("entry_price")
+        )
+        if sl_val is None or entry_ref is None:
+            return True, ""
+        sym = str(signal.get("ticker", ""))
+        pip_sz = DataProvider.get_pip_size(sym)
+        entry_sp_px = max(0.0, float(spread_pips)) * pip_sz
+        pt_val = 0.0
+        if point is not None:
+            try:
+                fpt = float(point)
+                if math.isfinite(fpt) and fpt > 0.0:
+                    pt_val = fpt
+            except (TypeError, ValueError):
+                pt_val = 0.0
+        if pt_val > 0.0 and "spread" in future_15m.columns:
+            raw_bar_sp = pd.to_numeric(future_15m["spread"].iloc[0], errors="coerce")
+            if pd.notna(raw_bar_sp) and math.isfinite(float(raw_bar_sp)) and float(raw_bar_sp) > 0.0:
+                entry_sp_px = float(raw_bar_sp) * pt_val
+        if action_u in ("LONG", "SHORT") and "open" in future_15m.columns:
+            first_open = float(future_15m["open"].iloc[0])
+            slip_px = max(0.0, float(slippage_pips)) * pip_sz
+            exec_est = (first_open + entry_sp_px + slip_px) if action_u == "LONG" else (first_open - slip_px)
+            sl_dist_est = (exec_est - float(sl_val)) if action_u == "LONG" else (float(sl_val) - exec_est)
+        else:
+            sl_dist_est = abs(float(entry_ref) - float(sl_val))
+        if sl_dist_est <= 1e-12 or (entry_sp_px / sl_dist_est) > max_spread_ratio + 1e-9:
+            ratio_val = (entry_sp_px / sl_dist_est) if sl_dist_est > 1e-12 else float("inf")
+            return (
+                False,
+                f"entry_spread={entry_sp_px:.6f}, sl_dist={sl_dist_est:.6f}, "
+                f"ratio={ratio_val:.4f} > {max_spread_ratio:.2f}",
+            )
+        return True, ""
+
     def submit_signal(
         self,
         signal: Dict[str, Any],
@@ -894,6 +963,42 @@ class BacktestPortfolioEngine:
         extra_fields: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         sym = signal["ticker"]
+
+        # Паритет с ScreenerRank <= MAX_SCREENER_RANK
+        max_rank = int(getattr(config, "MAX_SCREENER_RANK", 6))
+        raw_rank = signal.get("screener_rank", signal.get("rank"))
+        if max_rank > 0 and raw_rank is not None:
+            try:
+                if int(raw_rank) > max_rank:
+                    self.record_candidate_audit(
+                        signal=signal,
+                        decision_time_utc=decision_time_utc,
+                        decision="REJECTED",
+                        rejection_reason="SCREENER_RANK_TOO_LOW",
+                        detail=f"screener_rank={int(raw_rank)} > {max_rank}",
+                    )
+                    return {"accepted": False, "reason": "SCREENER_RANK_TOO_LOW", "trade": None}
+            except (TypeError, ValueError):
+                pass
+
+        # Паритет с живым pre-trade гейтом MT5Broker: live_spread / SL <= MAX_SPREAD_TO_SL_RATIO
+        sp_ok, detail_sp = self._check_entry_spread_gate(
+            signal=signal,
+            future_15m=future_15m,
+            spread_pips=spread_pips,
+            slippage_pips=slippage_pips,
+            point=point,
+        )
+        if not sp_ok:
+            self.record_candidate_audit(
+                signal=signal,
+                decision_time_utc=decision_time_utc,
+                decision="REJECTED",
+                rejection_reason="LIVE_SPREAD_TO_SL_TOO_HIGH",
+                detail=detail_sp,
+            )
+            return {"accepted": False, "reason": "LIVE_SPREAD_TO_SL_TOO_HIGH", "trade": None}
+
         ok, reason = self.can_open_trade(sym, decision_time_utc)
         if not ok:
             norm_reason = self._normalize_rejection_reason(reason)
@@ -1007,8 +1112,30 @@ def compute_run_signature(
     daily_max_loss_pct: float = config.DAILY_MAX_LOSS_PCT,
     max_consecutive_losses: int = config.MAX_CONSECUTIVE_LOSSES,
     reversal_consensus_threshold: float = config.REVERSAL_CONSENSUS_THRESHOLD,
+    max_screener_rank: Optional[int] = None,
+    max_adx_1h: Optional[float] = None,
+    max_spread_to_sl_ratio: Optional[float] = None,
+    min_sl_atr_1h: Optional[float] = None,
+    max_sl_atr_1h: Optional[float] = None,
 ) -> str:
     """Полная сигнатура прогона бэктеста: изменение любого влияющего параметра инвалидирует чекпоинт."""
+    eff_max_screener_rank = int(
+        getattr(config, "MAX_SCREENER_RANK", 6) if max_screener_rank is None else max_screener_rank
+    )
+    eff_max_adx_1h = float(
+        getattr(config, "MAX_ADX_1H", 30.0) if max_adx_1h is None else max_adx_1h
+    )
+    eff_max_spread_to_sl_ratio = float(
+        getattr(config, "MAX_SPREAD_TO_SL_RATIO", 0.15)
+        if max_spread_to_sl_ratio is None
+        else max_spread_to_sl_ratio
+    )
+    eff_min_sl_atr_1h = float(
+        getattr(config, "MIN_SL_ATR_1H", 0.55) if min_sl_atr_1h is None else min_sl_atr_1h
+    )
+    eff_max_sl_atr_1h = float(
+        getattr(config, "MAX_SL_ATR_1H", 1.30) if max_sl_atr_1h is None else max_sl_atr_1h
+    )
     payload = {
         "top_pct": float(top_pct),
         "scan_hours": sorted(int(h) for h in scan_hours),
@@ -1037,6 +1164,13 @@ def compute_run_signature(
             "daily_max_loss_pct": float(daily_max_loss_pct),
             "max_consecutive_losses": int(max_consecutive_losses),
             "reversal_consensus_threshold": float(reversal_consensus_threshold),
+        },
+        "strategy_gates": {
+            "max_screener_rank": eff_max_screener_rank,
+            "max_adx_1h": eff_max_adx_1h,
+            "max_spread_to_sl_ratio": eff_max_spread_to_sl_ratio,
+            "min_sl_atr_1h": eff_min_sl_atr_1h,
+            "max_sl_atr_1h": eff_max_sl_atr_1h,
         },
         "min_r2": float(config.MIN_MACRO_R2),
         "min_vol_pct": float(getattr(config, "MIN_VOLATILITY_PERCENTILE", 0.0)),
@@ -1181,6 +1315,11 @@ def build_run_metadata(
     mock_model: bool = False,
     device: str = "auto",
     git_commit: Optional[str] = None,
+    max_screener_rank: Optional[int] = None,
+    max_adx_1h: Optional[float] = None,
+    max_spread_to_sl_ratio: Optional[float] = None,
+    min_sl_atr_1h: Optional[float] = None,
+    max_sl_atr_1h: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Собирает полный воспроизводимый блок метаданных прогона бэктеста (T33)."""
     started_iso = started_at_utc or datetime.now(timezone.utc).isoformat()
@@ -1188,6 +1327,32 @@ def build_run_metadata(
     resolved_small = config.SMALL_MODEL_PATH if small_model_path is None else small_model_path
     resolved_base = config.BASE_MODEL_PATH if base_model_path is None else base_model_path
     resolved_tok = config.TOKENIZER_PATH if tokenizer_path is None else tokenizer_path
+
+    eff_max_screener_rank = int(
+        getattr(config, "MAX_SCREENER_RANK", 6) if max_screener_rank is None else max_screener_rank
+    )
+    eff_max_adx_1h = float(
+        getattr(config, "MAX_ADX_1H", 30.0) if max_adx_1h is None else max_adx_1h
+    )
+    eff_max_spread_to_sl_ratio = float(
+        getattr(config, "MAX_SPREAD_TO_SL_RATIO", 0.15)
+        if max_spread_to_sl_ratio is None
+        else max_spread_to_sl_ratio
+    )
+    eff_min_sl_atr_1h = float(
+        getattr(config, "MIN_SL_ATR_1H", 0.55) if min_sl_atr_1h is None else min_sl_atr_1h
+    )
+    eff_max_sl_atr_1h = float(
+        getattr(config, "MAX_SL_ATR_1H", 1.30) if max_sl_atr_1h is None else max_sl_atr_1h
+    )
+
+    strategy_gates = {
+        "max_screener_rank": eff_max_screener_rank,
+        "max_adx_1h": eff_max_adx_1h,
+        "max_spread_to_sl_ratio": eff_max_spread_to_sl_ratio,
+        "min_sl_atr_1h": eff_min_sl_atr_1h,
+        "max_sl_atr_1h": eff_max_sl_atr_1h,
+    }
 
     params = {
         "commission_r": float(commission_r),
@@ -1211,6 +1376,11 @@ def build_run_metadata(
         "max_open_positions": int(max_open_positions),
         "max_consecutive_losses": int(max_consecutive_losses),
         "reversal_consensus_threshold": float(reversal_consensus_threshold),
+        "max_screener_rank": eff_max_screener_rank,
+        "max_adx_1h": eff_max_adx_1h,
+        "max_spread_to_sl_ratio": eff_max_spread_to_sl_ratio,
+        "min_sl_atr_1h": eff_min_sl_atr_1h,
+        "max_sl_atr_1h": eff_max_sl_atr_1h,
         "scan_hours_utc": sorted(int(h) for h in scan_hours_utc),
         "started_at_utc": started_iso,
         "mock_model": bool(mock_model),
@@ -1227,6 +1397,7 @@ def build_run_metadata(
             "kronos_base": describe_model_weights(resolved_base),
             "tokenizer": describe_model_weights(resolved_tok),
         },
+        "strategy_gates": strategy_gates,
         "params": params,
     })
 
@@ -1679,6 +1850,9 @@ def run_gpu_backtest(
                 continue
 
             top_n = max(1, int(round(len(slice_1h) * top_pct)))
+            max_rank = int(getattr(config, "MAX_SCREENER_RANK", 6))
+            if max_rank > 0:
+                top_n = min(top_n, max_rank)
 
             with amp_ctx:
                 top_candidates = screener.screen_pairs(pairs_data_1h=slice_1h, top_n=top_n)
@@ -1686,8 +1860,9 @@ def run_gpu_backtest(
                     done_slots.add(t_str)
                     continue
 
-                # 2. СТРОГИЙ КАУЗАЛЬНЫЙ СРЕЗ 15m (< t_dec) + свежесть 15m
+                # 2. СТРОГИЙ КАУЗАЛЬНЫЙ СРЕЗ 15m (< t_dec) + свежесть 15m + каузальный спред
                 slice_15m: Dict[str, pd.DataFrame] = {}
+                causal_spread_pips_map: Dict[str, float] = {}
                 for cand in top_candidates:
                     sym = cand["ticker"]
                     df15 = data_15m.get(sym)
@@ -1700,11 +1875,20 @@ def run_gpu_backtest(
                         is_fresh_15m, _ = DataProvider.check_data_freshness(sub15, "15m", now_utc=t_utc)
                         if is_fresh_15m:
                             slice_15m[sym] = sub15
+                            sym_meta_c = meta_by_sym.get(sym, {})
+                            sp_c = resolve_instrument_spread_pips(sym, sym_meta_c)
+                            pt_c = float(sym_meta_c.get("point") or 0.0)
+                            if pt_c > 0.0 and "spread" in sub15.columns:
+                                raw_sp_last = pd.to_numeric(sub15["spread"].iloc[-1], errors="coerce")
+                                if pd.notna(raw_sp_last) and math.isfinite(float(raw_sp_last)) and float(raw_sp_last) > 0.0:
+                                    sp_c = (float(raw_sp_last) * pt_c) / DataProvider.get_pip_size(sym)
+                            causal_spread_pips_map[sym] = sp_c
 
                 signals = analyzer.analyze_candidates(
                     top_candidates=top_candidates,
                     pairs_data_1h=slice_1h,
                     pairs_data_5m=slice_15m,
+                    spread_pips_map=causal_spread_pips_map,
                 )
 
             # 3. Симуляция сделок на СТРОГО будущих 15m свечах (>= t_dec)
@@ -1726,14 +1910,31 @@ def run_gpu_backtest(
                     all_trades.extend(reversed_step)
 
             rank_by_ticker = {
-                str(c.get("ticker", "")): idx
+                str(c.get("ticker", "")): int(c.get("screener_rank", c.get("rank", idx)))
                 for idx, c in enumerate(top_candidates, 1)
             }
+            strategy_gate_codes = frozenset({
+                "ADX_TOO_HIGH",
+                "SL_ATR_TOO_TIGHT",
+                "SL_ATR_TOO_WIDE",
+                "SPREAD_TO_SL_TOO_HIGH",
+            })
             for sig in signals:
-                if sig["action"] not in ("LONG", "SHORT", "WAIT_PULLBACK"):
-                    continue
                 if sig.get("rank") is None and sig.get("screener_rank") is None:
                     sig["rank"] = rank_by_ticker.get(str(sig.get("ticker", "")))
+                if sig["action"] not in ("LONG", "SHORT", "WAIT_PULLBACK"):
+                    rej_code = str(sig.get("rejection_code") or "").strip().upper()
+                    if rej_code in strategy_gate_codes:
+                        audit_rec = portfolio_engine.record_candidate_audit(
+                            signal=sig,
+                            decision_time_utc=t_utc,
+                            decision="REJECTED",
+                            rejection_reason=rej_code,
+                            detail=str(sig.get("reason") or ""),
+                        )
+                        if unconstrained:
+                            unconstrained_candidate_audit.append(audit_rec)
+                    continue
                 sym = sig["ticker"]
                 df15 = data_15m.get(sym)
                 if df15 is None:
@@ -1750,6 +1951,25 @@ def run_gpu_backtest(
                 extra_fields = {**regime, "asset_class": sym_meta.get("asset_class", "UNKNOWN")}
 
                 if unconstrained:
+                    sp_ok, detail_sp = portfolio_engine._check_entry_spread_gate(
+                        signal=sig,
+                        future_15m=fut_15m,
+                        spread_pips=sp_pips,
+                        slippage_pips=slippage_pips,
+                        point=sym_meta.get("point"),
+                    )
+                    if not sp_ok:
+                        unconstrained_candidate_audit.append(
+                            portfolio_engine.record_candidate_audit(
+                                signal=sig,
+                                decision_time_utc=t_utc,
+                                decision="REJECTED",
+                                rejection_reason="LIVE_SPREAD_TO_SL_TOO_HIGH",
+                                detail=detail_sp,
+                            )
+                        )
+                        continue
+                    max_sp_ratio = float(getattr(config, "MAX_SPREAD_TO_SL_RATIO", 0.15))
                     trade = simulate_signal_on_future(
                         signal=sig,
                         future_15m=fut_15m,
@@ -1760,6 +1980,7 @@ def run_gpu_backtest(
                         breakeven_trigger_r=(9999.0 if disable_breakeven else config.BREAKEVEN_TRIGGER_R),
                         swap_r_per_day=swap_r_per_day,
                         point=sym_meta.get("point"),
+                        max_spread_to_sl_ratio=max_sp_ratio if max_sp_ratio > 0.0 else None,
                     )
                     if trade is not None:
                         trade.update(extra_fields)

@@ -956,6 +956,22 @@ class MT5Broker(BaseBroker):
         except ValueError as geo_exc:
             raise _OrderPrecheckRejected(str(geo_exc)) from geo_exc
 
+        # 1.5. Обязательный живой pre-trade гейт: live_spread / actual_sl_dist <= config.MAX_SPREAD_TO_SL_RATIO
+        live_spread = ask - bid
+        actual_sl_dist = abs(exec_price - sl_price)
+        max_spread_ratio = float(getattr(config, "MAX_SPREAD_TO_SL_RATIO", 0.15))
+        if actual_sl_dist <= 0.0 or not math.isfinite(actual_sl_dist):
+            raise _OrderPrecheckRejected(
+                f"LIVE_SPREAD_TO_SL_TOO_HIGH: некорректная дистанция до SL для {sym} "
+                f"(exec_price={exec_price}, sl_price={sl_price})"
+            )
+        if max_spread_ratio > 0.0 and (live_spread / actual_sl_dist) > max_spread_ratio + 1e-9:
+            raise _OrderPrecheckRejected(
+                f"LIVE_SPREAD_TO_SL_TOO_HIGH: живой спред {sym} превышает порог "
+                f"(live_spread={live_spread:.6f}, sl_dist={actual_sl_dist:.6f}, "
+                f"ratio={live_spread / actual_sl_dist:.4f} > {max_spread_ratio:.2f})"
+            )
+
         # 2. Точный расчёт фактического денежного риска по новой живой цене открытия
         candidate_vol = float(max_vol)
         actual_loss = self._calc_exact_loss_locked(
@@ -2727,21 +2743,7 @@ class MT5Broker(BaseBroker):
             sl_price = _round_to_tick(float(stop_loss), sym_info)
             tp_price = _round_to_tick(float(take_profit), sym_info)
             risk_budget = float(risk_amount)
-
-            exec_price, vol, actual_risk_amount, exec_bid, exec_ask = self._revalidate_market_attempt_locked(
-                sym=sym,
-                sym_info=sym_info,
-                order_type=order_type,
-                direction=direction.upper(),
-                sl_price=sl_price,
-                tp_price=tp_price,
-                max_vol=initial_vol,
-                risk_budget=risk_budget,
-            )
-            self._assert_account_identity()
-
             pip_sz = _pip_size(ticker)
-            initial_actual_spread_pips = round(max(0.0, float(exec_ask) - float(exec_bid)) / pip_sz, 4)
             planned_risk_usd = round(float(risk_amount), 2)
 
             intent_id, intent_comment = self._make_intent_id_and_comment("MARKET")
@@ -2749,16 +2751,15 @@ class MT5Broker(BaseBroker):
                 "ticker": ticker,
                 "symbol": symbol,
                 "broker_symbol": sym,
-                "entry_price": exec_price,
+                "entry_price": float(entry_price),
                 "signal_entry_price": float(entry_price),
                 "stop_loss": sl_price,
                 "take_profit": tp_price,
-                "lot_size": vol,
-                "risk_amount": actual_risk_amount,
+                "lot_size": initial_vol,
+                "risk_amount": risk_budget,
                 "planned_risk_usd": planned_risk_usd,
                 "risk_pips": float(risk_pips),
                 "spread_pips": float(spread_pips),
-                "actual_spread_pips": initial_actual_spread_pips,
                 "caller_meta": dict(meta or {}),
             }
             self.db.create_order_intent(
@@ -2767,11 +2768,35 @@ class MT5Broker(BaseBroker):
                 direction=direction.upper(),
                 order_kind="MARKET",
                 status="PREPARED",
-                reserved_risk=float(actual_risk_amount),
+                reserved_risk=float(risk_budget),
                 comment=intent_comment,
                 created_at=now,
                 meta=intent_meta,
             )
+
+            try:
+                exec_price, vol, actual_risk_amount, exec_bid, exec_ask = self._revalidate_market_attempt_locked(
+                    sym=sym,
+                    sym_info=sym_info,
+                    order_type=order_type,
+                    direction=direction.upper(),
+                    sl_price=sl_price,
+                    tp_price=tp_price,
+                    max_vol=initial_vol,
+                    risk_budget=risk_budget,
+                )
+            except _OrderPrecheckRejected as pre_exc:
+                intent_meta["error"] = str(pre_exc)
+                self.db.update_order_intent(intent_id, status="FAILED", updated_at=now, meta=intent_meta)
+                raise RuntimeError(f"MT5 market order отклонён при ревалидации {sym}: {pre_exc}") from pre_exc
+
+            self._assert_account_identity()
+
+            initial_actual_spread_pips = round(max(0.0, float(exec_ask) - float(exec_bid)) / pip_sz, 4)
+            intent_meta["entry_price"] = exec_price
+            intent_meta["lot_size"] = vol
+            intent_meta["risk_amount"] = actual_risk_amount
+            intent_meta["actual_spread_pips"] = initial_actual_spread_pips
 
             request = {
                 "action": self._mt5.TRADE_ACTION_DEAL,
@@ -2826,7 +2851,13 @@ class MT5Broker(BaseBroker):
                 updated["volume"] = new_vol
                 return updated
 
-            self.db.update_order_intent(intent_id, status="SUBMITTED", updated_at=now)
+            self.db.update_order_intent(
+                intent_id,
+                status="SUBMITTED",
+                reserved_risk=float(actual_risk_amount),
+                updated_at=now,
+                meta=intent_meta,
+            )
             done_codes = (self._mt5.TRADE_RETCODE_DONE, getattr(self._mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010))
             ambiguous_reason: Optional[str] = None
             result = None
@@ -3062,27 +3093,7 @@ class MT5Broker(BaseBroker):
             lim_price = _round_to_tick(float(limit_price), sym_info)
             sl_price = _round_to_tick(float(stop_loss), sym_info)
             tp_price = _round_to_tick(float(take_profit), sym_info)
-
-            # Проверка, что лимитка находится с правильной стороны от текущего рынка
-            if is_long and lim_price >= float(tick.ask):
-                raise RuntimeError(f"BUY LIMIT {sym} ({lim_price}) >= текущего Ask ({tick.ask})")
-            if (not is_long) and lim_price <= float(tick.bid):
-                raise RuntimeError(f"SELL LIMIT {sym} ({lim_price}) <= текущего Bid ({tick.bid})")
-
-            self._validate_stops_and_margin(
-                sym,
-                sym_info,
-                order_type,
-                is_long,
-                lim_price,
-                sl_price,
-                tp_price,
-                vol,
-                bid=float(tick.bid),
-                ask=float(tick.ask),
-                is_pending=True,
-            )
-            self._assert_account_identity()
+            pip_sz = _pip_size(ticker)
 
             intent_id, intent_comment = self._make_intent_id_and_comment("LIMIT")
             intent_meta: Dict[str, Any] = {
@@ -3110,6 +3121,68 @@ class MT5Broker(BaseBroker):
                 meta=intent_meta,
             )
 
+            latest_limit_tick: Dict[str, float] = {"bid": float(tick.bid), "ask": float(tick.ask)}
+
+            def _validate_limit_live_tick(cur_tick: Any) -> Tuple[float, float]:
+                if cur_tick is None:
+                    raise _OrderPrecheckRejected(f"Нет живой котировки MT5 для лимитного ордера {sym}")
+                cur_bid = float(getattr(cur_tick, "bid", 0.0) or 0.0)
+                cur_ask = float(getattr(cur_tick, "ask", 0.0) or 0.0)
+                if not (math.isfinite(cur_bid) and math.isfinite(cur_ask) and cur_bid > 0.0 and cur_ask > 0.0 and cur_ask >= cur_bid):
+                    raise _OrderPrecheckRejected(
+                        f"Невалидные Bid/Ask MT5 для лимитного ордера {sym}: bid={cur_bid}, ask={cur_ask}"
+                    )
+                if is_long and lim_price >= cur_ask:
+                    raise _OrderPrecheckRejected(f"BUY LIMIT {sym} ({lim_price}) >= текущего Ask ({cur_ask})")
+                if (not is_long) and lim_price <= cur_bid:
+                    raise _OrderPrecheckRejected(f"SELL LIMIT {sym} ({lim_price}) <= текущего Bid ({cur_bid})")
+
+                try:
+                    self._validate_stops_and_margin(
+                        sym,
+                        sym_info,
+                        order_type,
+                        is_long,
+                        lim_price,
+                        sl_price,
+                        tp_price,
+                        vol,
+                        bid=cur_bid,
+                        ask=cur_ask,
+                        is_pending=True,
+                    )
+                except ValueError as val_exc:
+                    raise _OrderPrecheckRejected(str(val_exc)) from val_exc
+
+                # Обязательный живой pre-trade гейт для лимиток: live_spread / |limit_price - sl_price| <= MAX_SPREAD_TO_SL_RATIO
+                live_spread = cur_ask - cur_bid
+                actual_sl_dist = abs(lim_price - sl_price)
+                max_spread_ratio = float(getattr(config, "MAX_SPREAD_TO_SL_RATIO", 0.15))
+                if actual_sl_dist <= 0.0 or not math.isfinite(actual_sl_dist):
+                    raise _OrderPrecheckRejected(
+                        f"LIVE_SPREAD_TO_SL_TOO_HIGH: некорректная дистанция до SL лимитки {sym} "
+                        f"(limit_price={lim_price}, sl_price={sl_price})"
+                    )
+                if max_spread_ratio > 0.0 and (live_spread / actual_sl_dist) > max_spread_ratio + 1e-9:
+                    raise _OrderPrecheckRejected(
+                        f"LIVE_SPREAD_TO_SL_TOO_HIGH: живой спред {sym} превышает порог для лимитки "
+                        f"(live_spread={live_spread:.6f}, sl_dist={actual_sl_dist:.6f}, "
+                        f"ratio={live_spread / actual_sl_dist:.4f} > {max_spread_ratio:.2f})"
+                    )
+                latest_limit_tick["bid"] = cur_bid
+                latest_limit_tick["ask"] = cur_ask
+                intent_meta["actual_spread_pips"] = round(max(0.0, live_spread) / pip_sz, 4)
+                return cur_bid, cur_ask
+
+            try:
+                _validate_limit_live_tick(tick)
+            except _OrderPrecheckRejected as pre_exc:
+                intent_meta["error"] = str(pre_exc)
+                self.db.update_order_intent(intent_id, status="FAILED", updated_at=now, meta=intent_meta)
+                raise RuntimeError(f"MT5 limit order отклонён при ревалидации {sym}: {pre_exc}") from pre_exc
+
+            self._assert_account_identity()
+
             # Переводим UTC expiration в серверное время брокера MT5 и проверяем поддержку SYMBOL_EXPIRATION_SPECIFIED
             exp_mode = int(getattr(sym_info, "expiration_mode", 0) or 0)
             supports_specified = bool(exp_mode & getattr(self._mt5, "SYMBOL_EXPIRATION_SPECIFIED", 4))
@@ -3130,7 +3203,13 @@ class MT5Broker(BaseBroker):
             if supports_specified:
                 request["expiration"] = server_exp_epoch
 
-            self.db.update_order_intent(intent_id, status="SUBMITTED", updated_at=now)
+            def _refresh_limit_request(req_to_update: Dict[str, Any]) -> Dict[str, Any]:
+                fresh_tick = self._mt5.symbol_info_tick(sym)
+                _validate_limit_live_tick(fresh_tick)
+                self.db.update_order_intent(intent_id, updated_at=now, meta=intent_meta)
+                return dict(req_to_update)
+
+            self.db.update_order_intent(intent_id, status="SUBMITTED", updated_at=now, meta=intent_meta)
             placed_codes = (
                 self._mt5.TRADE_RETCODE_DONE,
                 getattr(self._mt5, "TRADE_RETCODE_PLACED", 10008),
@@ -3138,7 +3217,16 @@ class MT5Broker(BaseBroker):
             ambiguous_reason: Optional[str] = None
             result = None
             try:
-                result = self._send_with_retries(request, sym_info, is_pending=True)
+                result = self._send_with_retries(
+                    request,
+                    sym_info,
+                    is_pending=True,
+                    refresh_request_fn=_refresh_limit_request,
+                )
+            except _OrderPrecheckRejected as pre_exc:
+                intent_meta["error"] = str(pre_exc)
+                self.db.update_order_intent(intent_id, status="FAILED", updated_at=now, meta=intent_meta)
+                raise RuntimeError(f"MT5 limit order отклонён при ревалидации {sym}: {pre_exc}") from pre_exc
             except Exception as send_exc:
                 ambiguous_reason = f"исключение при отправке ({type(send_exc).__name__}: {send_exc})"
                 intent_meta["error"] = str(send_exc)
@@ -3181,7 +3269,7 @@ class MT5Broker(BaseBroker):
                 "Intent переведён в UNKNOWN; повтор заблокирован до завершения сверки."
             )
 
-        placed_spread_pips = round(max(0.0, float(tick.ask) - float(tick.bid)) / _pip_size(ticker), 4)
+        placed_spread_pips = round(max(0.0, latest_limit_tick["ask"] - latest_limit_tick["bid"]) / pip_sz, 4)
         full_meta = dict(meta or {})
         full_meta.update({
             "mt5_order_ticket": mt5_order_ticket,

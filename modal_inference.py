@@ -283,6 +283,9 @@ class KronosInferenceService:
             top_n = max(1, min(int(top_n_override), len(pairs_1h)))
         else:
             top_n = max(1, int(round(len(pairs_1h) * max(0.05, min(top_pct, 1.0)))))
+        max_rank = int(getattr(config, "MAX_SCREENER_RANK", 6))
+        if max_rank > 0:
+            top_n = min(top_n, max_rank)
 
         use_bf16 = self.device.startswith("cuda") and torch.cuda.is_bf16_supported()
         amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if use_bf16 else _nullcontext()

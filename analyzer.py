@@ -86,6 +86,40 @@ class Analyzer:
         return atr if math.isfinite(atr) and atr > 0 else 0.0
 
     @staticmethod
+    def _compute_adx(df_1h: pd.DataFrame, period: int = 14) -> float:
+        """
+        Классический Wilder ADX(14) на 1h (единый паритет с gpu_backtest.compute_adx_1h).
+        При недостатке или невалидности данных возвращает NaN (fail-closed для гейта ADX).
+        """
+        if df_1h is None or len(df_1h) < period * 2 or not all(c in df_1h.columns for c in ("high", "low", "close")):
+            return float("nan")
+        high = pd.to_numeric(df_1h["high"], errors="coerce").astype(np.float64)
+        low = pd.to_numeric(df_1h["low"], errors="coerce").astype(np.float64)
+        close = pd.to_numeric(df_1h["close"], errors="coerce").astype(np.float64)
+        if not (
+            np.all(np.isfinite(high.to_numpy()))
+            and np.all(np.isfinite(low.to_numpy()))
+            and np.all(np.isfinite(close.to_numpy()))
+        ):
+            return float("nan")
+
+        up_move = high.diff()
+        down_move = -low.diff()
+        plus_dm = up_move.where((up_move > down_move) & (up_move > 0), 0.0)
+        minus_dm = down_move.where((down_move > up_move) & (down_move > 0), 0.0)
+
+        prev_close = close.shift(1)
+        tr = pd.concat([high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1).max(axis=1)
+
+        alpha = 1.0 / float(period)
+        atr = tr.ewm(alpha=alpha, adjust=False).mean()
+        plus_di = 100.0 * (plus_dm.ewm(alpha=alpha, adjust=False).mean() / (atr + 1e-12))
+        minus_di = 100.0 * (minus_dm.ewm(alpha=alpha, adjust=False).mean() / (atr + 1e-12))
+        dx = 100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di + 1e-12)
+        adx = float(dx.ewm(alpha=alpha, adjust=False).mean().iloc[-1])
+        return adx if math.isfinite(adx) else float("nan")
+
+    @staticmethod
     def _compute_adr(df_1h: pd.DataFrame, days: int = config.ADR_LOOKBACK_DAYS) -> float:
         """
         Расчет среднего дневного диапазона (Average Daily Range) за последние N ЗАВЕРШЁННЫХ торговых дней.
@@ -168,6 +202,7 @@ class Analyzer:
         df_5m: pd.DataFrame,
         df_1h: pd.DataFrame,
         pred_5m: Optional[pd.DataFrame] = None,
+        spread_pips_override: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Расчет адаптивного Stop-Loss по структуре 5m (масштабированного по ATR),
@@ -182,8 +217,12 @@ class Analyzer:
             atr_5m = (atr_1h / 2.0) if atr_1h > 0 else float(current_price * 0.0008)
 
         pip_size = DataProvider.get_pip_size(ticker)
-        spread_pips = get_spread_pips(ticker)
-        spread_price = get_spread_price(ticker, pip_size)
+        if spread_pips_override is not None and math.isfinite(float(spread_pips_override)) and float(spread_pips_override) > 0.0:
+            spread_pips = float(spread_pips_override)
+            spread_price = spread_pips * pip_size
+        else:
+            spread_pips = get_spread_pips(ticker)
+            spread_price = get_spread_price(ticker, pip_size)
 
         # Масштабируем стоп под реальный микро-таймфрейм (15m vs 5m) и строго соблюдаем MAX_SL_ATR_1H_MULT
         micro_bar_minutes = max(int(DataProvider._get_timeframe_delta(config.MICRO_TIMEFRAME).total_seconds() // 60), 1)
@@ -248,6 +287,7 @@ class Analyzer:
                 "pullback_valid": False,
                 "raw_risk_reward_ratio": 0.0,
                 "spread_pips": spread_pips,
+                "spread_price": spread_price,
                 "adr_pips": adr_pips,
                 "atr_5m_pips": DataProvider.calc_pips(ticker, atr_5m),
                 "atr_5m": atr_5m,
@@ -325,6 +365,7 @@ class Analyzer:
             "pullback_rrr": pullback_rrr,
             "raw_risk_reward_ratio": raw_rrr,
             "spread_pips": spread_pips,
+            "spread_price": spread_price,
             "adr_pips": adr_pips,
             "atr_5m_pips": DataProvider.calc_pips(ticker, atr_5m),
             "atr_5m": atr_5m,
@@ -338,28 +379,47 @@ class Analyzer:
         self,
         top_candidates: List[Dict[str, Any]],
         pairs_data_1h: Dict[str, pd.DataFrame],
-        pairs_data_5m: Dict[str, pd.DataFrame]
+        pairs_data_5m: Dict[str, pd.DataFrame],
+        spread_pips_map: Optional[Dict[str, float]] = None,
     ) -> List[Dict[str, Any]]:
         """
         Полный каскадный анализ отобранных пар:
-        1. Ансамблевая 1h макро-валидация на Kronos-base (MACRO_LOOKBACK -> MACRO_PRED_LEN, multi-sample).
-        2. Проверка консенсуса, IQR/ATR, R² и MAE/ATR на 1h (с ранним отсевом до запуска 15m инференса).
-        3. Ансамблевый микро-снайпер по полному OHLC (stop-hit, pullback_entry, spread-adjusted R:R).
-        4. Калиброванная уверенность и строгие фильтры по порогам config.py (включая WAIT_PULLBACK).
+        1. Строгий срез по ScreenerRank <= config.MAX_SCREENER_RANK (без добора #7+).
+        2. Ансамблевая 1h макро-валидация на Kronos-base (MACRO_LOOKBACK -> MACRO_PRED_LEN, multi-sample).
+        3. Проверка консенсуса, IQR/ATR, R², MAE/ATR и B-soft гейтов качества сетапа
+           (ADX_1h < MAX_ADX_1H, MIN_SL_ATR_1H <= SL/ATR_1h <= MAX_SL_ATR_1H, spread/SL <= MAX_SPREAD_TO_SL_RATIO).
+        4. Ансамблевый микро-снайпер по полному OHLC (stop-hit, pullback_entry, spread-adjusted R:R).
+        5. Калиброванная уверенность и строгие фильтры по порогам config.py (включая WAIT_PULLBACK).
         """
         final_signals = []
+        max_rank = int(getattr(config, "MAX_SCREENER_RANK", 6))
+        max_adx_1h = float(getattr(config, "MAX_ADX_1H", 30.0))
+        min_sl_atr_1h = float(getattr(config, "MIN_SL_ATR_1H", 0.55))
+        max_sl_atr_1h = float(getattr(config, "MAX_SL_ATR_1H", 1.30))
+        max_spread_to_sl = float(getattr(config, "MAX_SPREAD_TO_SL_RATIO", 0.15))
+        eps = 1e-9
+
+        eligible_candidates: List[tuple] = []
+        for pos_idx, candidate in enumerate(top_candidates, 1):
+            raw_rank = candidate.get("screener_rank", candidate.get("rank", pos_idx))
+            screener_rank = int(raw_rank) if raw_rank is not None else pos_idx
+            if max_rank > 0 and screener_rank > max_rank:
+                continue
+            eligible_candidates.append((screener_rank, candidate))
+
         logger.info(
-            f"[Analyzer] Глубокий ансамблевый анализ ({config.MACRO_TIMEFRAME} + {config.MICRO_TIMEFRAME}) для {len(top_candidates)} пар "
-            f"(samples={config.ANALYZER_SAMPLE_COUNT})..."
+            f"[Analyzer] Глубокий ансамблевый анализ ({config.MACRO_TIMEFRAME} + {config.MICRO_TIMEFRAME}) для {len(eligible_candidates)} пар "
+            f"(samples={config.ANALYZER_SAMPLE_COUNT}, max_rank={max_rank})..."
         )
 
         with torch.no_grad():
-            for idx, candidate in enumerate(top_candidates, 1):
+            for idx, candidate in eligible_candidates:
                 ticker = candidate["ticker"]
                 display_name = candidate["display_name"]
                 decimals = DataProvider.get_price_decimals(ticker)
                 df_1h = pairs_data_1h.get(ticker)
                 df_5m = pairs_data_5m.get(ticker)
+                sp_override = spread_pips_map.get(ticker) if isinstance(spread_pips_map, dict) else None
 
                 if df_1h is None or len(df_1h) < config.MACRO_LOOKBACK:
                     logger.warning(f"[Analyzer] Недостаточно {config.MACRO_TIMEFRAME} данных для {ticker}, пропускаем.")
@@ -384,16 +444,41 @@ class Analyzer:
                 vol_pct_1h = compute_vol_percentile_1h(df_1h, period=24)
                 min_vol_pct = float(getattr(config, "MIN_VOLATILITY_PERCENTILE", 0.0))
 
-                if (excluded_classes and asset_cls in excluded_classes) or (min_vol_pct > 0.0 and vol_pct_1h < min_vol_pct):
-                    neutral_levels = self.calculate_micro_levels(ticker, curr_price_5m, "NEUTRAL", curr_price_5m, df_5m, df_1h)
-                    rsi_5m = self._compute_wilder_rsi(df_5m["close"], period=14)
-                    reason = (
-                        f"Исключённый класс актива ({asset_cls})"
-                        if (excluded_classes and asset_cls in excluded_classes)
-                        else f"Низкая волатильность 1h (LOW_VOL: {vol_pct_1h:.1f}% < {min_vol_pct:.1f}%)"
+                raw_adx_1h = self._compute_adx(df_1h, period=14)
+                adx_1h = float(raw_adx_1h) if (raw_adx_1h is not None and math.isfinite(float(raw_adx_1h))) else float("nan")
+                adx_invalid = (not math.isfinite(adx_1h)) or (adx_1h < 0.0)
+                adx_too_high = (max_adx_1h > 0.0) and (adx_invalid or adx_1h >= max_adx_1h)
+
+                if (
+                    (excluded_classes and asset_cls in excluded_classes)
+                    or (min_vol_pct > 0.0 and vol_pct_1h < min_vol_pct)
+                    or adx_too_high
+                ):
+                    neutral_levels = self.calculate_micro_levels(
+                        ticker,
+                        curr_price_5m,
+                        "NEUTRAL",
+                        curr_price_5m,
+                        df_5m,
+                        df_1h,
+                        spread_pips_override=sp_override,
                     )
+                    rsi_5m = self._compute_wilder_rsi(df_5m["close"], period=14)
+                    if excluded_classes and asset_cls in excluded_classes:
+                        rejection_code = "EXCLUDED_ASSET_CLASS"
+                        reason = f"Исключённый класс актива ({asset_cls})"
+                    elif min_vol_pct > 0.0 and vol_pct_1h < min_vol_pct:
+                        rejection_code = "LOW_VOL"
+                        reason = f"Низкая волатильность 1h (LOW_VOL: {vol_pct_1h:.1f}% < {min_vol_pct:.1f}%)"
+                    else:
+                        rejection_code = "ADX_TOO_HIGH"
+                        if adx_invalid:
+                            reason = f"ADX_TOO_HIGH: невалидное значение ADX 1h ({raw_adx_1h})"
+                        else:
+                            reason = f"ADX_TOO_HIGH: перегретый тренд 1h (ADX {adx_1h:.2f} >= {max_adx_1h:.1f})"
                     final_signals.append({
                         "rank": idx,
+                        "screener_rank": idx,
                         "ticker": ticker,
                         "symbol": display_name,
                         "action": "NEUTRAL",
@@ -423,6 +508,11 @@ class Analyzer:
                         "predicted_stop_hit": False,
                         "rsi_5m": round(float(rsi_5m), 1),
                         "vol_percentile_1h": round(float(vol_pct_1h), 1),
+                        "adx_1h": round(adx_1h, 2) if math.isfinite(adx_1h) else None,
+                        "atr_1h": round(float(atr_1h), 8) if math.isfinite(atr_1h) else 0.0,
+                        "sl_atr_ratio": None,
+                        "spread_to_sl_ratio": None,
+                        "rejection_code": rejection_code,
                         "reason": reason,
                     })
                     continue
@@ -496,7 +586,18 @@ class Analyzer:
 
                 # Wilder EMA RSI(14) на микро-таймфрейме
                 rsi_5m = self._compute_wilder_rsi(df_5m["close"], period=14)
-                neutral_levels = self.calculate_micro_levels(ticker, curr_price_5m, "NEUTRAL", curr_price_5m, df_5m, df_1h)
+                neutral_levels = self.calculate_micro_levels(
+                    ticker,
+                    curr_price_5m,
+                    "NEUTRAL",
+                    curr_price_5m,
+                    df_5m,
+                    df_1h,
+                    spread_pips_override=sp_override,
+                )
+                rejection_code = ""
+                sl_atr_ratio: Optional[float] = None
+                spread_to_sl_ratio: Optional[float] = None
 
                 # Ранний отсев по 1h-гейтам ДО тяжёлого запуска 15m ансамбля Kronos-base
                 macro_gate_failed = False
@@ -573,6 +674,7 @@ class Analyzer:
                         df_5m=df_5m,
                         df_1h=df_1h,
                         pred_5m=pred_5m,
+                        spread_pips_override=sp_override,
                     )
 
                     confidence = compute_calibrated_confidence(
@@ -677,13 +779,76 @@ class Analyzer:
                     # Гейт уверенности применяется и к рыночным входам, и к боевым лимиткам WAIT_PULLBACK
                     if action in ("LONG", "SHORT", "WAIT_PULLBACK") and confidence < config.MIN_CONFIDENCE_SCORE:
                         action = "NEUTRAL"
+                        rejection_code = "LOW_CONFIDENCE"
                         reason = f"Низкая калиброванная уверенность ({confidence:.1f}%, минимум {config.MIN_CONFIDENCE_SCORE:.0f}%)"
+
+                    # B-soft гейты качества сетапа до финального выпуска LONG / SHORT / WAIT_PULLBACK:
+                    # 2) Коридор стопа к ATR_1h: MIN_SL_ATR_1H <= sl_dist / atr_1h <= MAX_SL_ATR_1H
+                    # 3) Налог спреда: spread_price / sl_dist <= MAX_SPREAD_TO_SL_RATIO
+                    if action in ("LONG", "SHORT", "WAIT_PULLBACK"):
+                        actual_entry_px = levels.get("pullback_entry") if action == "WAIT_PULLBACK" else levels.get("entry_price")
+                        sl_px = levels.get("stop_loss")
+                        if actual_entry_px is None or sl_px is None:
+                            sl_dist = 0.0
+                        else:
+                            sl_dist = abs(float(actual_entry_px) - float(sl_px))
+
+                        pip_size = DataProvider.get_pip_size(ticker)
+                        if levels.get("spread_price") is not None:
+                            spread_price = float(levels["spread_price"])
+                        elif levels.get("spread_pips") is not None:
+                            spread_price = float(levels["spread_pips"]) * pip_size
+                        else:
+                            spread_price = get_spread_price(ticker, pip_size)
+
+                        if atr_1h <= 0.0 or not math.isfinite(atr_1h) or sl_dist <= 0.0 or not math.isfinite(sl_dist):
+                            action = "NEUTRAL"
+                            rejection_code = "SL_ATR_TOO_TIGHT"
+                            reason = (
+                                f"SL_ATR_TOO_TIGHT: некорректная дистанция стопа или ATR_1h "
+                                f"(sl_dist={sl_dist:.6f}, atr_1h={atr_1h:.6f})"
+                            )
+                        else:
+                            sl_atr_ratio = sl_dist / atr_1h
+                            if min_sl_atr_1h > 0.0 and sl_atr_ratio < min_sl_atr_1h - eps:
+                                action = "NEUTRAL"
+                                rejection_code = "SL_ATR_TOO_TIGHT"
+                                reason = (
+                                    f"SL_ATR_TOO_TIGHT: стоп слишком узкий "
+                                    f"(SL/ATR_1h={sl_atr_ratio:.3f} < {min_sl_atr_1h:.2f})"
+                                )
+                            elif max_sl_atr_1h > 0.0 and sl_atr_ratio > max_sl_atr_1h + eps:
+                                action = "NEUTRAL"
+                                rejection_code = "SL_ATR_TOO_WIDE"
+                                reason = (
+                                    f"SL_ATR_TOO_WIDE: стоп слишком широкий "
+                                    f"(SL/ATR_1h={sl_atr_ratio:.3f} > {max_sl_atr_1h:.2f})"
+                                )
+
+                        if action in ("LONG", "SHORT", "WAIT_PULLBACK"):
+                            if not math.isfinite(spread_price) or spread_price < 0.0 or sl_dist <= 0.0:
+                                action = "NEUTRAL"
+                                rejection_code = "SPREAD_TO_SL_TOO_HIGH"
+                                reason = (
+                                    f"SPREAD_TO_SL_TOO_HIGH: некорректный спред/стоп "
+                                    f"(spread={spread_price}, sl_dist={sl_dist})"
+                                )
+                            else:
+                                spread_to_sl_ratio = spread_price / sl_dist
+                                if max_spread_to_sl > 0.0 and spread_to_sl_ratio > max_spread_to_sl + eps:
+                                    action = "NEUTRAL"
+                                    rejection_code = "SPREAD_TO_SL_TOO_HIGH"
+                                    reason = (
+                                        f"SPREAD_TO_SL_TOO_HIGH: высокий налог спреда "
+                                        f"(spread/SL={spread_to_sl_ratio:.3f} > {max_spread_to_sl:.2f})"
+                                    )
 
                     if action == "NEUTRAL":
                         levels = neutral_levels
 
                 signal_summary = {
                     "rank": idx,
+                    "screener_rank": idx,
                     "ticker": ticker,
                     "symbol": display_name,
                     "action": action,
@@ -712,6 +877,11 @@ class Analyzer:
                     "micro_slope_atr": levels["micro_slope_atr"],
                     "predicted_stop_hit": levels["predicted_stop_hit"],
                     "rsi_5m": round(float(rsi_5m), 1),
+                    "adx_1h": round(adx_1h, 2) if math.isfinite(adx_1h) else None,
+                    "atr_1h": round(float(atr_1h), 8) if math.isfinite(atr_1h) else 0.0,
+                    "sl_atr_ratio": round(float(sl_atr_ratio), 4) if sl_atr_ratio is not None else None,
+                    "spread_to_sl_ratio": round(float(spread_to_sl_ratio), 4) if spread_to_sl_ratio is not None else None,
+                    "rejection_code": rejection_code,
                     "reason": reason
                 }
                 final_signals.append(signal_summary)

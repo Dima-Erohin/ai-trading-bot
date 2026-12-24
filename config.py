@@ -146,6 +146,13 @@ MIN_MACRO_R2 = 0.65              # Минимальный R^2 линейност
 MIN_VOLATILITY_PERCENTILE = 33.3 # Отсечение мёртвого флэта LOW_VOL (<33.3% перцентиль ATR_1h)
 EXCLUDE_ASSET_CLASSES = ("FOREX_CROSS",)  # Исключаем убыточные кроссы Forex (высокий спред + шум)
 
+# Пакет фильтров качества сетапа B-soft + ScreenerRank <= 6 (паритет Live и gpu_backtest.py)
+MAX_SCREENER_RANK = 6            # Максимальный ранг Kronos-small, передаваемый в Kronos-base (без добора #7+)
+MAX_ADX_1H = 30.0                # Строгий порог перегретого тренда: допускается только adx_1h < MAX_ADX_1H
+MAX_SPREAD_TO_SL_RATIO = 0.15    # Максимальный налог спреда: spread_price / sl_dist <= 0.15
+MIN_SL_ATR_1H = 0.55             # Нижняя граница коридора стопа к ATR_1h (sl_dist / atr_1h >= 0.55)
+MAX_SL_ATR_1H = 1.30             # Верхняя граница коридора стопа к ATR_1h (sl_dist / atr_1h <= 1.30)
+
 # Фильтры рыночного режима и качества данных
 BLOCK_WEEKEND = True             # Блокировать торговлю в выходные (Пт 22:00 — Вс 22:00 UTC)
 BLOCK_ROLLOVER = True            # Блокировать торговлю в окно ролловера (21:00–23:00 UTC)

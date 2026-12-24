@@ -329,9 +329,17 @@ class Screener:
         neutral.sort(key=lambda x: x["quality_score"], reverse=True)
 
         ranked = strong_dir + weak_dir + neutral
-        top_candidates = ranked[:top_n]
+        max_rank = int(getattr(config, "MAX_SCREENER_RANK", 6))
+        effective_top_n = min(int(top_n), max_rank) if max_rank > 0 else int(top_n)
+        top_candidates = ranked[:effective_top_n]
+        for idx, c in enumerate(top_candidates, 1):
+            c["screener_rank"] = idx
+            c["rank"] = idx
 
-        logger.info(f"[Screener] Скрининг 1h завершен. Отобраны ТОП-{len(top_candidates)} валютных пар:")
+        logger.info(
+            f"[Screener] Скрининг 1h завершен. Отобраны ТОП-{len(top_candidates)} валютных пар "
+            f"(срез ScreenerRank <= {max_rank if max_rank > 0 else top_n}):"
+        )
         for idx, c in enumerate(top_candidates, 1):
             logger.info(
                 f"  #{idx} {c['display_name']:<9} {c['direction']:<7} "

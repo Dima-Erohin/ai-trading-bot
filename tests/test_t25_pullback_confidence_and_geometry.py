@@ -86,7 +86,7 @@ def test_wait_pullback_uses_pullback_rrr_and_exact_limit_risk(monkeypatch, tmp_p
     # Часть 1: WAIT_PULLBACK должен считать confidence по pullback_rrr (2.60), а не по рыночному RRR (1.35)
     # ------------------------------------------------------------------
     ticker = "EURUSD=X"
-    df_1h = _make_ohlc_df(max(config.MACRO_LOOKBACK, 120), 1.1000, freq="1h", step=0.0002, spread_range=0.0010)
+    df_1h = _make_ohlc_df(max(config.MACRO_LOOKBACK, 120), 1.1000, freq="1h", step=0.0002, spread_range=0.0014)
     df_5m = _make_ohlc_df(max(config.MICRO_LOOKBACK, 120), float(df_1h["close"].iloc[-1]), freq="15min", step=0.00005, spread_range=0.0004)
     curr_1h = float(df_1h["close"].iloc[-1])
     curr_5m = float(df_5m["close"].iloc[-1])
@@ -136,6 +136,7 @@ def test_wait_pullback_uses_pullback_rrr_and_exact_limit_risk(monkeypatch, tmp_p
 
     monkeypatch.setattr(analyzer_mod, "predict_ensemble", fake_predict_ensemble)
     monkeypatch.setattr(analyzer_mod, "compute_vol_percentile_1h", lambda df, period=24: 75.0)
+    monkeypatch.setattr(analyzer_mod.Analyzer, "_compute_adx", staticmethod(lambda df, period=14: 20.0))
     monkeypatch.setattr(config, "MIN_RISK_REWARD_RATIO", 2.0)
     monkeypatch.setattr(config, "MIN_CONFIDENCE_SCORE", 55.0)
 
@@ -155,7 +156,7 @@ def test_wait_pullback_uses_pullback_rrr_and_exact_limit_risk(monkeypatch, tmp_p
         "risk_reward_ratio": 1.35,
         "pullback_rrr": 2.60,
         "raw_risk_reward_ratio": 1.50,
-        "spread_pips": 5.0,
+        "spread_pips": 3.0,
         "adr_pips": 100.0,
         "atr_5m_pips": 10.0,
         "atr_5m": 0.0010,

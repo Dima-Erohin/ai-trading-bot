@@ -183,9 +183,25 @@ def _normalize_signal_rejection_reason(raw_reason: Optional[str]) -> str:
         "LOT_SIZE_ZERO",
         "ORDER_ERROR",
         "PAUSED",
+        "ADX_TOO_HIGH",
+        "SL_ATR_TOO_TIGHT",
+        "SL_ATR_TOO_WIDE",
+        "SPREAD_TO_SL_TOO_HIGH",
+        "LIVE_SPREAD_TO_SL_TOO_HIGH",
+        "SCREENER_RANK_TOO_LOW",
     )
     if up in known_codes:
         return up
+    if "LIVE_SPREAD_TO_SL_TOO_HIGH" in up:
+        return "LIVE_SPREAD_TO_SL_TOO_HIGH"
+    if "SPREAD_TO_SL_TOO_HIGH" in up:
+        return "SPREAD_TO_SL_TOO_HIGH"
+    if "ADX_TOO_HIGH" in up:
+        return "ADX_TOO_HIGH"
+    if "SL_ATR_TOO_TIGHT" in up:
+        return "SL_ATR_TOO_TIGHT"
+    if "SL_ATR_TOO_WIDE" in up:
+        return "SL_ATR_TOO_WIDE"
     if "KILL-SWITCH" in up or "KILL_SWITCH" in up or "EQUITY" in up:
         return "EQUITY_KILL_SWITCH"
     if "ВАЛЮТ" in up or "КОРРЕЛЯЦ" in up or "CORRELAT" in up:
@@ -1696,6 +1712,11 @@ class TradeManager:
                 except Exception as exc:
                     err_msg = f"[ERROR] Ошибка выставления {action} {symbol}: {exc}"
                     logger.error(err_msg)
+                    exc_reason_code = (
+                        "LIVE_SPREAD_TO_SL_TOO_HIGH"
+                        if "LIVE_SPREAD_TO_SL_TOO_HIGH" in str(exc).upper()
+                        else "ORDER_ERROR"
+                    )
                     self._record_signal_audit(
                         now=now,
                         sig=sig,
@@ -1704,7 +1725,7 @@ class TradeManager:
                         action=action,
                         direction=direction,
                         decision="REJECTED",
-                        rejection_reason="ORDER_ERROR",
+                        rejection_reason=exc_reason_code,
                         detail=str(exc),
                     )
                     events.append(
