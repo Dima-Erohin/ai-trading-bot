@@ -321,8 +321,10 @@ class MT5Broker(BaseBroker):
                 term = self._mt5.terminal_info() if self._mt5 is not None else None
                 acc = self._mt5.account_info() if term is not None else None
             except Exception as exc:
+                self._connected = False
                 logger.warning("[MT5Broker] Ошибка проверки соединения MT5 (%s) — сброс моста...", exc)
                 if is_mt5_bridge_mode(bridge_host=self.bridge_host):
+                    self._mt5 = None
                     reset_mt5_bridge(bridge_host=self.bridge_host, bridge_port=self.bridge_port)
                     self._mt5 = get_mt5_module(bridge_host=self.bridge_host, bridge_port=self.bridge_port)
                 term = None

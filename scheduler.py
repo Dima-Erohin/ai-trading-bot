@@ -1436,12 +1436,21 @@ class AutonomousRunner:
                     parse_mode="HTML",
                 )
 
+            if self.modal_endpoint_url:
+                from urllib.parse import urlparse
+                modal_host = urlparse(self.modal_endpoint_url).hostname or "configured"
+                ai_backend = f"Modal L4 ({modal_host})"
+            elif self.kronos_api_url:
+                ai_backend = self.kronos_api_url
+            else:
+                ai_backend = "LOCAL"
+
             logger.info(
                 "AutonomousRunner daemon started (tick=%ds, scan_hours=%s, broker=%s, api_url=%s)",
                 self.tick_interval_sec,
                 self.scheduler.scan_hours,
                 self.broker_type,
-                self.kronos_api_url or "LOCAL",
+                ai_backend,
             )
 
             while not self._stop_event.is_set():

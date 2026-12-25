@@ -38,7 +38,7 @@ def is_mt5_bridge_mode(bridge_host: Optional[str] = None) -> bool:
 
 
 def get_bridge_timeout_sec(timeout_sec: Optional[float] = None) -> float:
-    """Возвращает сетевой таймаут RPyC-моста MT5 (env MT5_BRIDGE_TIMEOUT_SEC, дефолт 20с)."""
+    """Возвращает сетевой таймаут RPyC-моста MT5 (env MT5_BRIDGE_TIMEOUT_SEC, дефолт 45с)."""
     if timeout_sec is not None:
         return max(1.0, float(timeout_sec))
     raw = os.getenv("MT5_BRIDGE_TIMEOUT_SEC", "").strip()
@@ -47,7 +47,7 @@ def get_bridge_timeout_sec(timeout_sec: Optional[float] = None) -> float:
             return max(1.0, float(raw))
         except ValueError:
             logger.warning("[MT5Bridge] Некорректный MT5_BRIDGE_TIMEOUT_SEC=%r, используем дефолт.", raw)
-    return max(1.0, float(getattr(config, "MT5_BRIDGE_TIMEOUT_SEC", 20.0)))
+    return max(1.0, float(getattr(config, "MT5_BRIDGE_TIMEOUT_SEC", 45.0)))
 
 
 def get_mt5_lock(

@@ -10,7 +10,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
     MT5_PIP_SPECS="MetaTrader5==5.0.45 rpyc==5.3.1 numpy==1.26.4" \
     MT5_NO_DEPS_PIP_SPECS="mt5linux==0.1.9"
 
-# Установка Wine (64+32 bit для установщика MT5), Xvfb и базовых утилит без GUI-оболочки
+# Установка WineHQ Devel 11.10 (64+32 bit для MT5 + Python 3.11), Xvfb и базовых утилит без GUI-оболочки.
+# Примечание: wine-8.0 (Debian) и wine-11.0 (winehq-stable) триггерят антиотладчик MT5
+# ("A debugger has been found running in your system"); ветка winehq-devel >= 11.6 лишена этого бага.
+ARG WINE_BRANCH=devel
+ARG WINE_VERSION=11.10~bookworm-1
 RUN dpkg --add-architecture i386 && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
@@ -25,9 +29,15 @@ RUN dpkg --add-architecture i386 && \
         python3-rpyc \
         cabextract \
         winbind \
-        wine \
-        wine64 \
-        wine32 \
+    && mkdir -pm755 /etc/apt/keyrings \
+    && curl -fsSL "https://dl.winehq.org/wine-builds/winehq.key" | gpg --dearmor -o /etc/apt/keyrings/winehq-archive.key \
+    && curl -fsSL "https://dl.winehq.org/wine-builds/debian/dists/bookworm/winehq-bookworm.sources" -o /etc/apt/sources.list.d/winehq-bookworm.sources \
+    && apt-get update \
+    && apt-get install -y --install-recommends \
+        winehq-${WINE_BRANCH}=${WINE_VERSION} \
+        wine-${WINE_BRANCH}=${WINE_VERSION} \
+        wine-${WINE_BRANCH}-amd64=${WINE_VERSION} \
+        wine-${WINE_BRANCH}-i386:i386=${WINE_VERSION} \
     && rm -rf /var/lib/apt/lists/*
 
 # Кэшируем официальные установщики (Windows Python 3.11 + MetaTrader 5) на этапе сборки

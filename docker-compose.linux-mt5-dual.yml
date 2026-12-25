@@ -17,7 +17,7 @@ services:
     shm_size: 512m
     mem_limit: 1800m
     volumes:
-      - ./mt5_data_1pct:/mt5
+      - mt5_data_1pct:/mt5
     environment:
       - TZ=UTC
       - MT5_LOGIN=${MT5_LOGIN_1PCT:-}
@@ -36,11 +36,14 @@ services:
 
   mt5-wine-2pct:
     image: kronos-mt5-wine:latest
+    build:
+      context: .
+      dockerfile: docker/mt5-wine/Dockerfile
     container_name: kronos-mt5-wine-2pct
     shm_size: 512m
     mem_limit: 1800m
     volumes:
-      - ./mt5_data_2pct:/mt5
+      - mt5_data_2pct:/mt5
     environment:
       - TZ=UTC
       - MT5_LOGIN=${MT5_LOGIN_2PCT:-}
@@ -91,3 +94,7 @@ services:
 networks:
   kronos-dual-net:
     driver: bridge
+
+volumes:
+  mt5_data_1pct:
+  mt5_data_2pct:

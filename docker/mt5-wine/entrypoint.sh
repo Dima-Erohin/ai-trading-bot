@@ -6,12 +6,13 @@ export WINEDEBUG=-all
 export WINEARCH=win64
 export WINEPREFIX=/mt5/wineprefix
 
-MT5_DIR="/mt5/terminal"
+MT5_DIR="$WINEPREFIX/drive_c/Program Files/MetaTrader 5"
 WINE_PY="$WINEPREFIX/drive_c/Python311/python.exe"
 TERM_EXE="$MT5_DIR/terminal64.exe"
 BRIDGE_PORT="${MT5_BRIDGE_PORT:-18812}"
 
-mkdir -p "$WINEPREFIX" "$MT5_DIR"
+mkdir -p "$WINEPREFIX"
+chown -R "$(id -u):$(id -g)" "$WINEPREFIX" 2>/dev/null || true
 
 echo "[mt5-wine] Запуск виртуального дисплея Xvfb ($DISPLAY)..."
 rm -f /tmp/.X99-lock
@@ -21,8 +22,10 @@ sleep 2
 
 # 1. Первичная инициализация Wine prefix и установка Windows Python 3.11 + MetaTrader5 (сохраняется в volume /mt5)
 if [ ! -f "$WINE_PY" ]; then
-    echo "[mt5-wine] Первый запуск: инициализация Wine prefix..."
-    wineboot --init
+    echo "[mt5-wine] Первый запуск: инициализация Wine prefix (Windows 10)..."
+    WINEDLLOVERRIDES="mscoree,mshtml=" wineboot --init
+    wineserver -w || true
+    WINEDLLOVERRIDES="mscoree,mshtml=" winecfg -v win10
     wineserver -w || true
 
     echo "[mt5-wine] Установка Windows Python 3.11.9 внутри Wine..."
@@ -35,18 +38,19 @@ if [ ! -f "$WINE_PY" ]; then
     wine "$WINE_PY" -m pip install --no-cache-dir --no-deps mt5linux==0.1.9
 fi
 
-# 2. Первичная установка MetaTrader 5 (если ещё не установлен в volume /mt5/terminal)
+# 2. Первичная установка MetaTrader 5 (если ещё не установлен в volume /mt5/wineprefix)
 if [ ! -f "$TERM_EXE" ]; then
     echo "[mt5-wine] Первый запуск: тихая установка MetaTrader 5..."
     wine /opt/installers/mt5setup.exe /auto &
     INSTALL_PID=$!
     # Ждём появления terminal64.exe (до 180 сек)
     for _ in $(seq 1 90); do
-        FOUND=$(find "$WINEPREFIX/drive_c/Program Files" "$MT5_DIR" -maxdepth 3 -name "terminal64.exe" 2>/dev/null | head -n 1 || true)
+        FOUND=$(find "$WINEPREFIX/drive_c/Program Files" -maxdepth 3 -name "terminal64.exe" 2>/dev/null | head -n 1 || true)
         if [ -n "$FOUND" ]; then
             echo "[mt5-wine] Найден terminal64.exe: $FOUND"
             sleep 5
             if [ "$FOUND" != "$TERM_EXE" ]; then
+                mkdir -p "$MT5_DIR"
                 SRC_DIR="$(dirname "$FOUND")"
                 cp -a "$SRC_DIR/." "$MT5_DIR/"
             fi
@@ -64,8 +68,8 @@ if [ ! -f "$TERM_EXE" ]; then
     exit 1
 fi
 
-# 3. Генерация startup.ini с автологином и включённым AlgoTrading (без необходимости GUI-клика!)
-STARTUP_INI="$MT5_DIR/startup.ini"
+# 3. Генерация startup.ini с автологином и включённым AlgoTrading (без пробелов в пути — иначе MT5 портит кавычки!)
+STARTUP_INI="/mt5/startup.ini"
 {
     echo "[Common]"
     if [ -n "${MT5_LOGIN:-}" ]; then echo "Login=${MT5_LOGIN}"; fi
@@ -81,10 +85,10 @@ STARTUP_INI="$MT5_DIR/startup.ini"
 } > "$STARTUP_INI"
 chmod 600 "$STARTUP_INI"
 
-# 4. Запуск terminal64.exe в headless-режиме /portable
+# 4. Запуск terminal64.exe в headless-режиме /portable из штатного пути внутри Wine prefix
 start_terminal() {
     echo "[mt5-wine] Запуск terminal64.exe /portable..."
-    wine "$TERM_EXE" /portable /config:"Z:${STARTUP_INI//\//\\}" >/tmp/mt5_terminal.log 2>&1 &
+    wine "C:\\Program Files\\MetaTrader 5\\terminal64.exe" /portable /config:Z:\\mt5\\startup.ini >/tmp/mt5_terminal.log 2>&1 &
     TERM_PID=$!
 }
 

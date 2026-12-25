@@ -97,6 +97,9 @@ python3 -m modal deploy modal_inference.py
    - **Не вырезать целиком `INDEX` или `HIGH_VOL`** (на каузальном реплее при замещении слотов оба фильтра ухудшили результат).
 4. **Технические грабли:**
    - **`pandas 3.x` resolution:** `.astype("int64")` возвращает микросекунды (`us`), а не наносекунды (`ns`). Для epoch-секунд всегда использовать `int(t.timestamp())`.
+   - **`mt5linux==0.1.9` только через `--no-deps`:** в `Dockerfile.trader`, `docker/mt5-wine/entrypoint.sh` и `requirements.txt` пакет `mt5linux==0.1.9` обязан ставиться отдельным шагом с `--no-deps` поверх закреплённых `rpyc==5.3.1` / `numpy` / `requests` (его устаревшие `requires_dist` ломают общий `pip install` с `ResolutionImpossible`).
+   - **Окончания строк `LF` в `docker/mt5-wine/entrypoint.sh`:** скрипт начинается с `#!/usr/bin/env bash` и `set -euo pipefail` — при `CRLF` ломается в Linux/WSL (несмотря на build-time страховку `sed -i 's/\r$//'` в `docker/mt5-wine/Dockerfile`, в репозитории всегда сохранять `LF`).
+   - **WineHQ Devel `11.10~bookworm-1` в `docker/mt5-wine/Dockerfile`:** не откатывать на Debian `wine 8.0` или `winehq-stable` (`11.0`), т.к. оба ловят антиотладчик MT5 (`A debugger has been found`).
    - В `modal_inference.py` не добавлять `from __future__ import annotations` (ломает FastAPI `Request` injection).
    - Не плодить лишние `.md`-отчёты в корне репозитория; для одноразовых скриптов/экспериментов не мусорить в рабочей директории.
    - После любых изменений кода обязательно прогонять `pytest`.

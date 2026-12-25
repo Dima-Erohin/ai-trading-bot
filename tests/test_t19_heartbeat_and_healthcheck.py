@@ -212,3 +212,134 @@ def test_heartbeat_written_per_account_and_detects_stale_or_disconnected(tmp_pat
         timeout_sec=5.0,
         _connector=_boom,
     ) is False
+
+
+def test_ensure_connected_bridge_drop_marks_disconnected_and_degrades_heartbeat(tmp_path, monkeypatch):
+    """
+    Регрессия Smoke 4 (T19): при обрыве Wine-моста terminal_info() кидает EOFError,
+    а последующий get_mt5_module() кидает socket.gaierror ([Errno -5]).
+    MT5Broker._ensure_connected() обязан сбросить _connected=False и _mt5=None ДО get_mt5_module(),
+    иначе TradeManager.tick() проглатывает warning, а .heartbeat ложно держит mt5_connected=True.
+    """
+    import pytest
+    import mt5_broker
+    from mt5_broker import MT5Broker
+    from storage import TradeDatabase
+
+    hb_path = tmp_path / "reports" / ".heartbeat"
+    monkeypatch.setenv("TRADER_HEARTBEAT_PATH", str(hb_path))
+
+    class _DeadProxy:
+        def terminal_info(self):
+            raise EOFError("stream has been closed")
+
+        def account_info(self):
+            raise EOFError("stream has been closed")
+
+    def _make_connected_broker(db_name: str, host: str) -> MT5Broker:
+        db = TradeDatabase(str(tmp_path / db_name))
+        broker = object.__new__(MT5Broker)
+        broker.db = db
+        broker.bridge_host = host
+        broker.bridge_port = 18812
+        broker.allow_live = False
+        broker.dual_demo = True
+        broker.login = None
+        broker.password = None
+        broker.server = None
+        broker._bound_account = None
+        broker._ipc_lock = mt5_broker.get_mt5_lock(host, 18812)
+        broker._mt5 = _DeadProxy()
+        broker._connected = True
+        return broker
+
+    b1 = _make_connected_broker("demo1.db", "mt5-wine-1pct")
+    b2 = _make_connected_broker("demo2.db", "mt5-wine-2pct")
+
+    monkeypatch.setattr(mt5_broker, "reset_mt5_bridge", lambda **kw: None)
+
+    def _fail_get_mt5_module(bridge_host=None, bridge_port=None):
+        raise OSError("[Errno -5] No address associated with hostname")
+
+    monkeypatch.setattr(mt5_broker, "get_mt5_module", _fail_get_mt5_module)
+
+    # 1. Прямой вызов _ensure_connected() на упавшем мосту обязан сбросить _connected и _mt5
+    with pytest.raises(OSError):
+        b1._ensure_connected()
+    assert b1._connected is False
+    assert b1._mt5 is None
+
+    # 2. В Dual-Demo TradeManager.tick() перехватывает сетевой warning, но heartbeat видит degraded/False
+    class _GracefulTM:
+        def __init__(self, broker: MT5Broker, fail_bridge: bool):
+            self._broker = broker
+            self._fail_bridge = fail_bridge
+
+        def tick(self):
+            if self._fail_bridge:
+                try:
+                    self._broker._ensure_connected()
+                except Exception:
+                    pass
+            return []
+
+    b1._connected = True
+    b1._mt5 = _DeadProxy()
+    b2._connected = True
+
+    runner = AutonomousRunner(broker_type="mt5", dual_demo=True, tick_interval_sec=10)
+    runner._account_runtimes = [
+        {
+            "name": "demo_1pct",
+            "label": "DEMO 1%",
+            "risk_pct": 1.0,
+            "profile": AccountProfile(name="demo_1pct", label="DEMO 1%"),
+            "db": b1.db,
+            "broker": b1,
+            "risk_manager": None,
+            "trade_manager": _GracefulTM(b1, fail_bridge=True),
+            "status": "available",
+            "available": True,
+            "last_error": None,
+        },
+        {
+            "name": "demo_2pct",
+            "label": "DEMO 2%",
+            "risk_pct": 2.0,
+            "profile": AccountProfile(name="demo_2pct", label="DEMO 2%"),
+            "db": b2.db,
+            "broker": b2,
+            "risk_manager": None,
+            "trade_manager": _GracefulTM(b2, fail_bridge=False),
+            "status": "available",
+            "available": True,
+            "last_error": None,
+        },
+    ]
+    runner._telegram = SimpleNamespace(
+        send_event_alert=lambda *a, **kw: True,
+        send_error_alert=lambda *a, **kw: True,
+        stop_polling=lambda: None,
+    )
+
+    try:
+        # Упал только 1-й мост -> demo_1pct=degraded/False, demo_2pct=ok/True, heartbeat=True
+        runner.run_tick()
+        hb1 = json.loads(hb_path.read_text(encoding="utf-8"))
+        assert hb1["accounts"]["demo_1pct"]["mt5_connected"] is False
+        assert hb1["accounts"]["demo_1pct"]["status"] == "degraded"
+        assert hb1["accounts"]["demo_2pct"]["mt5_connected"] is True
+        assert hb1["accounts"]["demo_2pct"]["status"] == "ok"
+        assert scheduler.check_trader_heartbeat(str(hb_path), max_age_sec=180) is True
+
+        # Упали оба моста -> оба degraded/False, check_trader_heartbeat()=False
+        runner._account_runtimes[1]["trade_manager"] = _GracefulTM(b2, fail_bridge=True)
+        runner.run_tick()
+        hb2 = json.loads(hb_path.read_text(encoding="utf-8"))
+        assert hb2["accounts"]["demo_1pct"]["mt5_connected"] is False
+        assert hb2["accounts"]["demo_1pct"]["status"] == "degraded"
+        assert hb2["accounts"]["demo_2pct"]["mt5_connected"] is False
+        assert hb2["accounts"]["demo_2pct"]["status"] == "degraded"
+        assert scheduler.check_trader_heartbeat(str(hb_path), max_age_sec=180) is False
+    finally:
+        runner.close()
