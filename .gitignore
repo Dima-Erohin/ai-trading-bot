@@ -26,6 +26,7 @@ reports/oos_*/
 weights/
 weights_finetuned/
 data_history/
+data_history_*/
 mt5_data/
 mt5_data_*/
 _chunks/

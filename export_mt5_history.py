@@ -20,7 +20,7 @@ import pandas as pd
 
 import config
 from data_provider import DataProvider
-from market_regime import get_spread_pips
+from market_regime import get_forex_ny_close_hour_utc, get_spread_pips
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("MT5HistoryExporter")
@@ -57,9 +57,118 @@ def classify_asset(symbol: str) -> str:
     return "FOREX_EXOTIC"
 
 
-def build_default_universe() -> List[str]:
+def build_default_universe(active_only: bool = False) -> List[str]:
+    if active_only:
+        raw = config.get_active_trading_universe(include_metals_and_indices=True)
+        return [p.replace("=X", "") for p in raw]
     forex_clean = [p.replace("=X", "") for p in config.FOREX_PAIRS]
     return forex_clean + METALS_UNIVERSE + INDICES_UNIVERSE
+
+
+def detect_weekly_utc_offset_schedule(
+    ref_rates_1h: Any,
+    fallback_offset_hours: float,
+) -> Tuple[np.ndarray, np.ndarray, List[Dict[str, Any]]]:
+    """
+    Определяет точное смещение сервера MT5 -> UTC отдельно для каждой торговой недели
+    по последнему пятничному H1-бару ликвидного FX-эталона (EURUSD/GBPUSD/USDJPY)
+    относительно закрытия Нью-Йорка (17:00 NY = 21:00 UTC летом / 22:00 UTC зимой).
+
+    Корректно обрабатывает US DST, EU DST, переходные недели марта/октября,
+    фиксированный UTC и ранние праздничные закрытия (защита |offset - fallback| <= 1h).
+    Возвращает (weekend_mid_bounds_srv, week_offset_secs, summary_segments), где
+    len(week_offset_secs) == len(weekend_mid_bounds_srv) + 1 (последний элемент — для текущей незавершённой недели).
+    """
+    fb_h = float(fallback_offset_hours)
+    fb_sec = int(round(fb_h * 3600))
+    if ref_rates_1h is None or len(ref_rates_1h) < 48:
+        return np.empty(0, dtype=np.int64), np.array([fb_sec], dtype=np.int64), []
+
+    df_ref = pd.DataFrame(ref_rates_1h)
+    if "time" not in df_ref.columns or df_ref.empty:
+        return np.empty(0, dtype=np.int64), np.array([fb_sec], dtype=np.int64), []
+
+    times = np.unique(df_ref["time"].astype(np.int64).to_numpy())
+    if len(times) < 48:
+        return np.empty(0, dtype=np.int64), np.array([fb_sec], dtype=np.int64), []
+
+    diffs = np.diff(times)
+    gap_indices = np.where(diffs >= 24 * 3600)[0]
+    if len(gap_indices) == 0:
+        return np.empty(0, dtype=np.int64), np.array([fb_sec], dtype=np.int64), []
+
+    bounds: List[int] = []
+    raw_offsets: List[Any] = []
+    fri_dates: List[str] = []
+
+    for idx in gap_indices:
+        last_srv = int(times[idx])
+        next_srv = int(times[idx + 1])
+        gap_mid = (last_srv + next_srv) // 2
+
+        approx_utc = datetime.fromtimestamp(last_srv - fb_sec, tz=timezone.utc)
+        # Пропускаем не-пятничные разрывы (например, единичный сбой истории в будни)
+        if approx_utc.weekday() != 4:
+            continue
+
+        ny_close_utc = get_forex_ny_close_hour_utc(
+            approx_utc.replace(hour=12, minute=0, second=0, microsecond=0)
+        )
+        expected_last_bar_utc_h = ny_close_utc - 1  # 20 летом (EDT), 21 зимой (EST)
+        srv_h = datetime.fromtimestamp(last_srv, tz=timezone.utc).hour
+        inferred_h = float(srv_h - expected_last_bar_utc_h)
+        if inferred_h > 14.0:
+            inferred_h -= 24.0
+        elif inferred_h <= -12.0:
+            inferred_h += 24.0
+
+        # Защита от раннего праздничного закрытия (например, Сочельник / Страстная пятница):
+        # реальный DST-сдвиг сервера не превышает ±1 час относительно текущего смещения.
+        valid_h = inferred_h if abs(inferred_h - fb_h) <= 1.0 + 1e-9 else None
+        bounds.append(gap_mid)
+        raw_offsets.append(valid_h)
+        fri_dates.append(approx_utc.strftime("%Y-%m-%d"))
+
+    if not bounds:
+        return np.empty(0, dtype=np.int64), np.array([fb_sec], dtype=np.int64), []
+
+    # Заполняем отбракованные праздничные недели от ближайшей валидной соседней недели
+    resolved_h: List[float] = []
+    for i, val in enumerate(raw_offsets):
+        if val is not None:
+            resolved_h.append(float(val))
+            continue
+        neighbor = None
+        for step in range(1, len(raw_offsets)):
+            if i - step >= 0 and raw_offsets[i - step] is not None:
+                neighbor = float(raw_offsets[i - step])
+                break
+            if i + step < len(raw_offsets) and raw_offsets[i + step] is not None:
+                neighbor = float(raw_offsets[i + step])
+                break
+        resolved_h.append(neighbor if neighbor is not None else fb_h)
+
+    # Для текущей незавершённой недели после последней пятницы используем живой fallback_offset_hours
+    resolved_h.append(fb_h)
+    offset_secs = np.array([int(round(h * 3600)) for h in resolved_h], dtype=np.int64)
+    bounds_arr = np.array(bounds, dtype=np.int64)
+
+    # Компактная сводка интервалов смещения для манифеста и логов
+    segments: List[Dict[str, Any]] = []
+    for i, h in enumerate(resolved_h):
+        label = fri_dates[i] if i < len(fri_dates) else "current"
+        if segments and abs(segments[-1]["offset_hours"] - h) < 1e-9:
+            segments[-1]["to_week"] = label
+            segments[-1]["weeks"] += 1
+        else:
+            segments.append({
+                "from_week": label,
+                "to_week": label,
+                "offset_hours": h,
+                "weeks": 1,
+            })
+
+    return bounds_arr, offset_secs, segments
 
 
 def _clean_rates(
@@ -68,12 +177,25 @@ def _clean_rates(
     now_naive_utc: datetime,
     offset_sec: int = 0,
     drop_last_live: bool = True,
+    weekly_bounds: Any = None,
+    weekly_offsets: Any = None,
 ) -> pd.DataFrame:
     if rates is None or len(rates) == 0:
         return pd.DataFrame()
     df = pd.DataFrame(rates)
-    utc_epoch = df["time"].astype(np.int64) - int(offset_sec)
-    df["timestamps"] = pd.to_datetime(utc_epoch, unit="s", utc=True).dt.tz_localize(None)
+    srv_epoch = df["time"].astype(np.int64).to_numpy()
+    if (
+        weekly_bounds is not None
+        and weekly_offsets is not None
+        and len(weekly_offsets) == len(weekly_bounds) + 1
+        and len(weekly_bounds) > 0
+    ):
+        bucket_idx = np.searchsorted(weekly_bounds, srv_epoch, side="left")
+        per_bar_offset = weekly_offsets[bucket_idx]
+        utc_epoch = srv_epoch - per_bar_offset
+    else:
+        utc_epoch = srv_epoch - int(offset_sec)
+    df["timestamps"] = pd.to_datetime(utc_epoch, unit="s", utc=True).tz_localize(None)
     keep_cols = ["timestamps", "open", "high", "low", "close"]
     if "spread" in df.columns:
         keep_cols.append("spread")
@@ -102,6 +224,9 @@ def export_history(
     terminal_path: str = config.MT5_TERMINAL_PATH,
     symbols: List[str] = None,
     utc_offset_hours: float = None,
+    start_date: str = None,
+    lookback_buffer_days: int = 35,
+    active_only: bool = False,
 ) -> Dict[str, Any]:
     try:
         import MetaTrader5 as mt5
@@ -117,22 +242,57 @@ def export_history(
         dp = DataProvider(source="mt5")
         if utc_offset_hours is None:
             offset_h = dp.detect_mt5_server_utc_offset_hours(mt5)
+            auto_weekly_dst = True
         else:
             offset_h = float(utc_offset_hours)
+            auto_weekly_dst = False
         offset_sec = int(round(offset_h * 3600))
-        logger.info(f"Используется смещение сервера MT5 -> UTC: {offset_h:+.0f}h ({offset_sec:+d}s)")
+        logger.info(
+            f"Текущее смещение сервера MT5 -> UTC: {offset_h:+.0f}h ({offset_sec:+d}s) | "
+            f"режим DST: {'понедельный авто-DST' if auto_weekly_dst else 'фиксированный (--utc-offset)'}"
+        )
 
         all_mt5_syms = [s.name for s in (mt5.symbols_get() or [])]
         mt5_lookup = {s.upper(): s for s in all_mt5_syms}
         trade_mode_disabled = getattr(mt5, "SYMBOL_TRADE_MODE_DISABLED", 0)
 
-        target_symbols = symbols or build_default_universe()
+        target_symbols = symbols or build_default_universe(active_only=active_only)
         now_utc = datetime.now(timezone.utc)
         now_naive_utc = now_utc.replace(tzinfo=None)
-        start_utc = now_utc - timedelta(days=int(months * 31))
-        # copy_rates_range принимает серверное время MT5
-        start_srv = start_utc + timedelta(seconds=offset_sec)
-        end_srv = now_utc + timedelta(seconds=offset_sec)
+        if start_date:
+            parsed_start = pd.Timestamp(start_date)
+            if parsed_start.tzinfo is None:
+                parsed_start = parsed_start.tz_localize("UTC")
+            else:
+                parsed_start = parsed_start.tz_convert("UTC")
+            start_utc = parsed_start.to_pydatetime() - timedelta(days=max(0, int(lookback_buffer_days)))
+        else:
+            start_utc = now_utc - timedelta(days=int(months * 31))
+        # copy_rates_range принимает серверное время MT5 (берём с запасом ±1 день под смену DST)
+        start_srv = start_utc + timedelta(seconds=offset_sec) - timedelta(hours=3)
+        end_srv = now_utc + timedelta(seconds=offset_sec) + timedelta(hours=3)
+
+        weekly_bounds = np.empty(0, dtype=np.int64)
+        weekly_offsets = np.array([offset_sec], dtype=np.int64)
+        dst_segments: List[Dict[str, Any]] = []
+        if auto_weekly_dst:
+            ref_start_srv = start_srv - timedelta(days=7)
+            for ref_key in ("EURUSD", "GBPUSD", "USDJPY"):
+                ref_sym = mt5_lookup.get(ref_key)
+                if not ref_sym:
+                    ref_cands = [n for n in all_mt5_syms if n.upper().startswith(ref_key) and len(n) <= len(ref_key) + 5]
+                    ref_sym = sorted(ref_cands, key=len)[0] if ref_cands else None
+                if not ref_sym:
+                    continue
+                mt5.symbol_select(ref_sym, True)
+                ref_rates = mt5.copy_rates_range(ref_sym, mt5.TIMEFRAME_H1, ref_start_srv, end_srv)
+                wb, wo, segs = detect_weekly_utc_offset_schedule(ref_rates, fallback_offset_hours=offset_h)
+                if len(wb) > 0:
+                    weekly_bounds, weekly_offsets, dst_segments = wb, wo, segs
+                    logger.info(
+                        f"Авто-DST определён по эталону {ref_sym} ({len(wb)} недель): {dst_segments}"
+                    )
+                    break
 
         dir_1h = out_dir / "1h"
         dir_15m = out_dir / "15m"
@@ -179,16 +339,32 @@ def export_history(
             df_15m = pd.DataFrame()
             align_ok = False
             align_reason = "нет данных"
-            max_export_retries = 3
+            max_export_retries = 4
             for attempt in range(max_export_retries):
                 if attempt > 0 or not was_visible:
-                    time.sleep(0.5)
+                    time.sleep(0.8)
                     mt5.symbol_select(broker_sym, True)
                 rates_1h = mt5.copy_rates_range(broker_sym, mt5.TIMEFRAME_H1, start_srv, end_srv)
                 rates_15m = mt5.copy_rates_range(broker_sym, mt5.TIMEFRAME_M15, start_srv, end_srv)
 
-                df_1h = _clean_rates(rates_1h, pd.Timedelta(hours=1), now_naive_utc, offset_sec=offset_sec, drop_last_live=True)
-                df_15m = _clean_rates(rates_15m, pd.Timedelta(minutes=15), now_naive_utc, offset_sec=offset_sec, drop_last_live=True)
+                df_1h = _clean_rates(
+                    rates_1h,
+                    pd.Timedelta(hours=1),
+                    now_naive_utc,
+                    offset_sec=offset_sec,
+                    drop_last_live=True,
+                    weekly_bounds=weekly_bounds,
+                    weekly_offsets=weekly_offsets,
+                )
+                df_15m = _clean_rates(
+                    rates_15m,
+                    pd.Timedelta(minutes=15),
+                    now_naive_utc,
+                    offset_sec=offset_sec,
+                    drop_last_live=True,
+                    weekly_bounds=weekly_bounds,
+                    weekly_offsets=weekly_offsets,
+                )
 
                 align_ok, align_reason = DataProvider.validate_h1_m15_alignment(
                     df_1h,
@@ -198,6 +374,18 @@ def export_history(
                     max_trading_lag_hours=6.0,
                 )
                 if align_ok:
+                    # Дополнительно проверяем, что MT5 успел докачать хвост истории до сегодня
+                    # (а не отдал старый локальный кэш недельной давности одинаково для 1h и 15m).
+                    fresh_1h, age_h = DataProvider.check_data_freshness(df_1h, "1h", now_utc=now_utc)
+                    fresh_15m, _ = DataProvider.check_data_freshness(df_15m, "15m", now_utc=now_utc)
+                    if fresh_1h and fresh_15m:
+                        break
+                    if attempt + 1 < max_export_retries:
+                        logger.info(
+                            f"  [RETRY {attempt + 1}/{max_export_retries}] {broker_sym}: "
+                            f"устаревший локальный кэш MT5 (end_1h={df_1h['timestamps'].iloc[-1]}, age={age_h:.1f}ч) — докачиваем..."
+                        )
+                        continue
                     break
                 if attempt + 1 < max_export_retries:
                     logger.info(
@@ -282,6 +470,11 @@ def export_history(
             "exported_at_utc": now_utc.strftime("%Y-%m-%d %H:%M:%S UTC"),
             "timestamps_tz": "UTC",
             "server_utc_offset_hours": offset_h,
+            "dst_mode": "weekly_auto_ny_close" if auto_weekly_dst and len(weekly_bounds) > 0 else "fixed",
+            "dst_segments": dst_segments,
+            "start_date_requested": start_date,
+            "lookback_buffer_days": lookback_buffer_days if start_date else None,
+            "active_only": bool(active_only),
             "months_requested": months,
             "total_instruments": len(manifest_items),
             "by_asset_class": {
@@ -304,9 +497,12 @@ def export_history(
 def main():
     parser = argparse.ArgumentParser(description="Export MT5 1h+15m history (true UTC) for GPU Walk-Forward Backtest")
     parser.add_argument("--months", type=int, default=12, help="Глубина выгрузки в месяцах (по умолчанию 12)")
+    parser.add_argument("--start-date", type=str, default=None, help="Дата начала бэктеста YYYY-MM-DD (автоматически добавляется буфер lookback)")
+    parser.add_argument("--lookback-buffer-days", type=int, default=35, help="Запас календарных дней ДО --start-date под MACRO_LOOKBACK (по умолчанию 35)")
+    parser.add_argument("--active-only", action="store_true", help="Выгружать только активную боевую вселенную (55 инструментов без EXCLUDE_ASSET_CLASSES)")
     parser.add_argument("--out-dir", type=str, default=str(config.BASE_DIR / "data_history"), help="Папка вывода")
     parser.add_argument("--mt5-path", type=str, default=config.MT5_TERMINAL_PATH, help="Путь к terminal64.exe")
-    parser.add_argument("--utc-offset", type=float, default=None, help="Явное смещение сервера MT5 в часах (по умолчанию авто)")
+    parser.add_argument("--utc-offset", type=float, default=None, help="Явное фиксированное смещение сервера MT5 в часах (по умолчанию понедельный авто-DST)")
     args = parser.parse_args()
 
     export_history(
@@ -314,6 +510,9 @@ def main():
         months=args.months,
         terminal_path=args.mt5_path,
         utc_offset_hours=args.utc_offset,
+        start_date=args.start_date,
+        lookback_buffer_days=args.lookback_buffer_days,
+        active_only=args.active_only,
     )
 
 
