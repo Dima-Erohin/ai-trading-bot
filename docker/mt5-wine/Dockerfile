@@ -47,6 +47,7 @@ RUN mkdir -p /opt/installers /mt5 && \
 
 COPY docker/mt5-wine/mt5_rpyc_server.py /opt/mt5_rpyc_server.py
 COPY docker/mt5-wine/healthcheck.py /opt/healthcheck.py
+COPY docker/mt5-wine/servers.dat /opt/mt5-servers.dat
 COPY docker/mt5-wine/entrypoint.sh /usr/local/bin/mt5-entrypoint.sh
 RUN sed -i 's/\r$//' /usr/local/bin/mt5-entrypoint.sh && chmod +x /usr/local/bin/mt5-entrypoint.sh
 

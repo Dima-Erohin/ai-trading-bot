@@ -68,6 +68,47 @@ if [ ! -f "$TERM_EXE" ]; then
     exit 1
 fi
 
+# 2b. Подсеивание брокерского каталога серверов (servers.dat) — только публичные точки доступа (без accounts.dat!)
+if [ -f "/opt/mt5-servers.dat" ]; then
+    mkdir -p "$MT5_DIR/Config"
+    cp -f "/opt/mt5-servers.dat" "$MT5_DIR/Config/servers.dat"
+    echo "[mt5-wine] Скопирован каталог серверов MT5: $MT5_DIR/Config/servers.dat"
+fi
+
+# 2c. Очистка устаревших Login=/Server= в Config/common.ini при смене MT5_SERVER (UTF-16LE / UTF-8 safe)
+COMMON_INI="$MT5_DIR/Config/common.ini"
+if [ -n "${MT5_SERVER:-}" ] && [ -f "$COMMON_INI" ]; then
+    python3 - "$COMMON_INI" "${MT5_SERVER}" <<'PY'
+import sys
+from pathlib import Path
+
+ini_path = Path(sys.argv[1])
+target_server = sys.argv[2].strip()
+raw = ini_path.read_bytes()
+is_utf16 = raw.startswith((b"\xff\xfe", b"\xfe\xff")) or (b"\x00" in raw[:64])
+enc = "utf-16" if is_utf16 else "utf-8"
+text = raw.decode(enc, errors="replace")
+eol = "\r\n" if "\r\n" in text else "\n"
+lines = text.splitlines()
+
+existing_server = None
+for line in lines:
+    stripped = line.strip()
+    if stripped.lower().startswith("server="):
+        existing_server = stripped.split("=", 1)[1].strip()
+        break
+
+if existing_server is not None and existing_server.lower() != target_server.lower():
+    cleaned = [
+        l for l in lines
+        if not l.strip().lower().startswith(("login=", "server="))
+    ]
+    out_text = eol.join(cleaned) + (eol if text.endswith(("\n", "\r")) else "")
+    ini_path.write_bytes(out_text.encode(enc))
+    print(f"[mt5-wine] Очищены устаревшие Login/Server ({existing_server!r}) из common.ini перед входом на {target_server!r}")
+PY
+fi
+
 # 3. Генерация startup.ini с автологином и включённым AlgoTrading (без пробелов в пути — иначе MT5 портит кавычки!)
 STARTUP_INI="/mt5/startup.ini"
 {
@@ -77,7 +118,7 @@ STARTUP_INI="/mt5/startup.ini"
     if [ -n "${MT5_SERVER:-}" ]; then echo "Server=${MT5_SERVER}"; fi
     echo "KeepPrivate=1"
     echo "NewsEnable=0"
-    echo "AutoConfiguration=0"
+    echo "AutoConfiguration=1"
     echo "[Experts]"
     echo "AllowLiveTrading=1"
     echo "AllowDllImport=0"

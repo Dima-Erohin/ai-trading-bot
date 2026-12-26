@@ -40,7 +40,7 @@ def check_mt5_rpyc_health(
         mt5 = conn.modules.MetaTrader5
         term = mt5.terminal_info()
         if term is None and callable(getattr(mt5, "initialize", None)):
-            if mt5.initialize():
+            if mt5.initialize(timeout=3000):
                 term = mt5.terminal_info()
         if term is None or not bool(getattr(term, "connected", False)):
             return False

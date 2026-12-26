@@ -9,6 +9,7 @@ import yfinance as yf
 
 import config
 from market_regime import (
+    BROKER_SYMBOL_ALIASES,
     KNOWN_INDICES,
     KNOWN_METALS,
     compute_trading_hours_between,
@@ -302,6 +303,23 @@ class DataProvider:
                     ok_mode, _, was_visible = _is_usable(name)
                     if ok_mode and mt5.symbol_select(name, True):
                         return name, (not was_visible)
+
+            # Строгое точное совпадение (case-insensitive) по таблице брокерских алиасов
+            aliases = BROKER_SYMBOL_ALIASES.get(base, ())
+            if aliases:
+                alias_scored: List[Tuple[int, int, str, bool]] = []
+                for alias_idx, alias in enumerate(aliases):
+                    alias_upper = alias.upper()
+                    for name in self._mt5_symbol_cache:
+                        if name.upper() == alias_upper:
+                            ok_mode, prio, was_visible = _is_usable(name)
+                            if ok_mode:
+                                alias_scored.append((-prio, alias_idx, name, was_visible))
+                if alias_scored:
+                    alias_scored.sort()
+                    for _, _, cand, was_visible in alias_scored:
+                        if mt5.symbol_select(cand, True):
+                            return cand, (not was_visible)
 
             # Только допустимые брокерские суффиксы (разделитель или короткий буквенный суффикс, исключая US30 -> US300)
             scored: List[Tuple[int, int, str, bool]] = []

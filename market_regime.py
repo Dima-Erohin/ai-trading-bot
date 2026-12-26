@@ -138,6 +138,41 @@ _YAHOO_ALIAS_MAP: Dict[str, str] = {
     "CL=F": "USOIL",
     "BZ=F": "UKOIL",
 }
+
+# Единый источник правды брокерских алиасов (канонический базовый тикер -> кортеж брокерских имён).
+# Используется для строгого точного (case-insensitive) резолва в MT5Broker / DataProvider
+# и обратной нормализации брокерских символов в канонические тикеры Kronos.
+BROKER_SYMBOL_ALIASES: Dict[str, Tuple[str, ...]] = {
+    # Индексы
+    "USTEC": ("NAS100", "#USNDAQ100"),
+    "DE40": ("GER40", "#Germany40"),
+    "ESP35": ("SPA35", "#Spain35"),
+    "US500": ("#USSPX500",),
+    "US30": ("#US30",),
+    "US2000": ("#US2000",),
+    "UK100": ("#UK100",),
+    "EUSTX50": ("#Euro50",),
+    "FRA40": ("#France40",),
+    "JPN225": ("#Japan225",),
+    "HK50": ("#HongKong50",),
+    "AUS200": ("#AUS200",),
+    "SWI20": ("#Swiss20",),
+    "NETH25": ("#Holland25",),
+    # Металлы
+    "XAUUSD": ("GOLD",),
+    "XAUEUR": ("GOLDEURO",),
+    "XAGUSD": ("SILVER",),
+    "XAGEUR": ("SILVEREURO",),
+    "XPTUSD": ("PLATINUM",),
+    "XPDUSD": ("PALLADIUM",),
+}
+
+BROKER_ALIAS_TO_CANONICAL: Dict[str, str] = {
+    alias.strip().upper(): canonical
+    for canonical, aliases in BROKER_SYMBOL_ALIASES.items()
+    for alias in aliases
+}
+
 _INDEX_LIST_BY_LEN = sorted(KNOWN_INDICES, key=len, reverse=True)
 
 # Индивидуальные внутридневные торговые сессии (Пн–Пт, UTC) для не-круглосуточных индексов:
@@ -155,9 +190,11 @@ INSTRUMENT_TRADING_SESSIONS_UTC: Dict[
 
 def strip_broker_suffix(ticker: str) -> str:
     """
-    Нормализует тикер к чистому базовому коду без брокерских суффиксов:
+    Нормализует тикер к чистому базовому каноническому коду без брокерских суффиксов и алиасов:
     'EURUSD=X' -> 'EURUSD', 'EUR/USD' -> 'EURUSD', 'EURUSDm' -> 'EURUSD',
-    'EURUSD.1' -> 'EURUSD', 'XAUUSD_raw' -> 'XAUUSD', 'US500.cash' -> 'US500'.
+    'EURUSD.1' -> 'EURUSD', 'XAUUSD_raw' -> 'XAUUSD', 'US500.cash' -> 'US500',
+    'GOLD' / 'GOLD.a' -> 'XAUUSD', 'NAS100' / '#USNDAQ100' -> 'USTEC',
+    'GER40.r' / '#Germany40' -> 'DE40', '#USSPX500' -> 'US500'.
     """
     raw = str(ticker or "").strip().upper()
     if not raw:
@@ -169,10 +206,26 @@ def strip_broker_suffix(ticker: str) -> str:
     if clean.endswith("=X"):
         clean = clean[:-2]
 
+    # Точное совпадение с брокерским алиасом (GOLD, NAS100, GER40, #Germany40, #USSPX500 и т.д.)
+    if clean in BROKER_ALIAS_TO_CANONICAL:
+        return BROKER_ALIAS_TO_CANONICAL[clean]
+
+    # Символы с ведущим '#' (например, '#Germany40.r', '#US30.cash'): сохраняем ведущий '#' при отрезании суффикса,
+    # чтобы фьючерсы вроде '#GER40_H27' или '#US100_H27' не нормализовались в спотовые каноны.
+    if clean.startswith("#"):
+        body = clean[1:]
+        base_hash = re.split(r"[._\-#+]", body, maxsplit=1)[0]
+        if base_hash and f"#{base_hash}" in BROKER_ALIAS_TO_CANONICAL:
+            return BROKER_ALIAS_TO_CANONICAL[f"#{base_hash}"]
+        return clean
+
     # Отрезаем разделительные суффиксы брокера: EURUSD.m, EURUSD.1, XAUUSD_raw, US500-cash, EURUSD#
     base = re.split(r"[._\-#+]", clean, maxsplit=1)[0]
     if not base:
         base = clean
+
+    if base in BROKER_ALIAS_TO_CANONICAL:
+        return BROKER_ALIAS_TO_CANONICAL[base]
 
     if base in KNOWN_INDICES:
         return base
@@ -186,12 +239,12 @@ def strip_broker_suffix(ticker: str) -> str:
             if not tail or (len(tail) <= 6 and (tail.isalnum())):
                 return head6
 
-    # Проверка на индекс со слитным суффиксом (US500M, DE40CASH, USTECM)
+    # Проверка на индекс со слитным суффиксом (US500M, DE40CASH, USTECM, GER40M)
     for idx_name in _INDEX_LIST_BY_LEN:
         if base.startswith(idx_name):
             tail = base[len(idx_name):]
             if not tail or (len(tail) <= 6 and tail.isalpha()):
-                return idx_name
+                return BROKER_ALIAS_TO_CANONICAL.get(idx_name, idx_name)
 
     return base
 

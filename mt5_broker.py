@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 import config
 from broker import BaseBroker
 from data_provider import DataProvider
-from market_regime import is_instrument_session_open, strip_broker_suffix
+from market_regime import BROKER_SYMBOL_ALIASES, is_instrument_session_open, strip_broker_suffix
 from storage import TradeDatabase
 
 logger = logging.getLogger("MT5Broker")
@@ -558,7 +558,25 @@ class MT5Broker(BaseBroker):
                         self._symbol_map[base] = name
                         return name, (not was_visible)
 
-            # 2. Совпадение с суффиксом брокера (исключая коллизию цифр вроде US30 -> US300)
+            # 2. Строгое точное совпадение (case-insensitive) по таблице брокерских алиасов
+            aliases = BROKER_SYMBOL_ALIASES.get(base, ())
+            if aliases:
+                alias_scored: List[Tuple[int, int, str, bool]] = []
+                for alias_idx, alias in enumerate(aliases):
+                    alias_upper = alias.upper()
+                    for name in self._all_broker_symbols:
+                        if name.upper() == alias_upper:
+                            prio, was_visible = _trade_priority(name)
+                            if prio > 0:
+                                alias_scored.append((-prio, alias_idx, name, was_visible))
+                if alias_scored:
+                    alias_scored.sort()
+                    for _, _, chosen, was_visible in alias_scored:
+                        if self._mt5.symbol_select(chosen, True):
+                            self._symbol_map[base] = chosen
+                            return chosen, (not was_visible)
+
+            # 3. Совпадение с суффиксом брокера (исключая коллизию цифр вроде US30 -> US300)
             scored: List[Tuple[int, int, str, bool]] = []
             for name in self._all_broker_symbols:
                 nu = name.upper()
