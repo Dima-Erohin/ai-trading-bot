@@ -230,6 +230,8 @@ class MT5Broker(BaseBroker):
         self._cached_unrealized_pnl_by_pos_id: Dict[int, float] = {}
         self._cached_unrealized_pnl_by_ident: Dict[int, float] = {}
         self._cached_unrealized_pnl_by_ticket: Dict[int, float] = {}
+        self._cached_account_info: Optional[Dict[str, Any]] = None
+        self._cached_live_positions: Dict[int, Dict[str, Any]] = {}
         self._data_helper = DataProvider(
             source="mt5",
             mt5_broker=self,
@@ -1510,6 +1512,47 @@ class MT5Broker(BaseBroker):
         self._server_utc_offset_hours = self._data_helper.detect_mt5_server_utc_offset_hours(self._mt5)
         return int(round(float(self._server_utc_offset_hours or 0.0) * 3600))
 
+    def get_cached_account_info(self) -> Optional[Dict[str, Any]]:
+        """Возвращает последний закешированный снимок счёта без дополнительных RPyC-вызовов."""
+        cached = getattr(self, "_cached_account_info", None)
+        return dict(cached) if isinstance(cached, dict) else None
+
+    def get_cached_live_positions(self) -> Dict[int, Dict[str, Any]]:
+        """Возвращает последний закешированный снимок живых позиций MT5 (ticket/ident -> dict) без RPyC."""
+        cached = getattr(self, "_cached_live_positions", None)
+        return {k: dict(v) for k, v in cached.items()} if isinstance(cached, dict) else {}
+
+    @staticmethod
+    def _safe_float_attr(obj: Any, attr: str, default: Optional[float] = None) -> Optional[float]:
+        raw = getattr(obj, attr, None)
+        if raw is None or isinstance(raw, bool):
+            return default
+        if type(raw).__module__.startswith("unittest.mock"):
+            return default
+        try:
+            val = float(raw)
+            return val if math.isfinite(val) else default
+        except (TypeError, ValueError):
+            return default
+
+    def _build_live_position_cache_entry(self, lp: Any) -> Dict[str, Any]:
+        lp_ticket = int(getattr(lp, "ticket", 0) or 0)
+        lp_ident = self._extract_position_identifier(lp)
+        upnl = self._compute_live_position_unrealized_pnl(lp)
+        cur_px = self._safe_float_attr(lp, "price_current", None)
+        swap = self._safe_float_attr(lp, "swap", 0.0) or 0.0
+        commission = self._safe_float_attr(lp, "commission", 0.0) or 0.0
+        broker_sym = str(getattr(lp, "symbol", "") or "")
+        return {
+            "ticket": lp_ticket,
+            "identifier": lp_ident,
+            "broker_symbol": broker_sym,
+            "current_price": cur_px,
+            "floating_pnl_usd": round(upnl, 2) if upnl is not None else None,
+            "swap": round(swap, 2),
+            "commission": round(commission, 2),
+        }
+
     def get_account_info(self) -> Dict[str, Any]:
         self._ensure_connected()
         with self._ipc_lock:
@@ -1518,15 +1561,30 @@ class MT5Broker(BaseBroker):
         if acc is not None:
             balance = float(acc.balance)
             equity = float(acc.equity)
+            floating_pnl = round(equity - balance, 2)
+            margin_free = self._safe_float_attr(acc, "margin_free", None)
             self.db.update_account_state(balance=balance)
             state["balance"] = balance
             state["equity"] = equity
-            state["currency"] = acc.currency
-            state["login"] = acc.login
-            state["server"] = acc.server
+            state["floating_pnl"] = floating_pnl
+            state["margin_free"] = round(margin_free, 2) if margin_free is not None else None
+            state["currency"] = getattr(acc, "currency", None)
+            state["login"] = getattr(acc, "login", None)
+            state["server"] = getattr(acc, "server", None)
             state["is_demo"] = (acc.trade_mode == self._mt5.ACCOUNT_TRADE_MODE_DEMO)
+            self._cached_account_info = {
+                "balance": balance,
+                "equity": equity,
+                "floating_pnl": floating_pnl,
+                "margin_free": state["margin_free"],
+                "currency": state["currency"],
+                "login": state["login"],
+                "server": state["server"],
+            }
         else:
             state["equity"] = None
+            state["floating_pnl"] = None
+            state["margin_free"] = None
         return state
 
     def get_quotes(self, tickers: List[str]) -> Dict[str, Dict[str, Any]]:
@@ -1610,15 +1668,23 @@ class MT5Broker(BaseBroker):
                 for p in live_our_positions
                 if self._extract_position_identifier(p) > 0
             }
-            # Обновляем кеш плавающего PnL живых позиций для RiskManager (S2 / T13)
+            # Обновляем кеш плавающего PnL живых позиций для RiskManager (S2 / T13) и live_state
             self._cached_unrealized_pnl_by_ticket.clear()
             self._cached_unrealized_pnl_by_ident.clear()
+            if not hasattr(self, "_cached_live_positions") or not isinstance(self._cached_live_positions, dict):
+                self._cached_live_positions = {}
+            self._cached_live_positions.clear()
             for lp in live_our_positions:
+                lp_t = int(getattr(lp, "ticket", 0) or 0)
+                lp_i = self._extract_position_identifier(lp)
+                cache_entry = self._build_live_position_cache_entry(lp)
+                if lp_t > 0:
+                    self._cached_live_positions[lp_t] = cache_entry
+                if lp_i > 0:
+                    self._cached_live_positions[lp_i] = cache_entry
                 upnl_lp = self._compute_live_position_unrealized_pnl(lp)
                 if upnl_lp is None:
                     continue
-                lp_t = int(getattr(lp, "ticket", 0) or 0)
-                lp_i = self._extract_position_identifier(lp)
                 if lp_t > 0:
                     self._cached_unrealized_pnl_by_ticket[lp_t] = upnl_lp
                 if lp_i > 0:
@@ -1756,6 +1822,8 @@ class MT5Broker(BaseBroker):
                         pos_deals = self._get_deals_for_position(pos_ident, now=now) or deals
                         entry_px = float(getattr(pos_deals[0], "price", order["entry_price"]) or order["entry_price"])
                         exit_px = float(getattr(pos_deals[-1], "price", entry_px) or entry_px)
+                        total_commission = round(sum(float(getattr(d, "commission", 0.0) or 0.0) for d in pos_deals), 2)
+                        total_swap = round(sum(float(getattr(d, "swap", 0.0) or 0.0) for d in pos_deals), 2)
                         net_usd = round(sum(
                             float(getattr(d, "profit", 0.0) or 0.0)
                             + float(getattr(d, "commission", 0.0) or 0.0)
@@ -1795,6 +1863,8 @@ class MT5Broker(BaseBroker):
                                 pnl_pips=pnl_pips,
                                 pnl_r=pnl_r,
                                 pnl_usd=net_usd,
+                                commission=total_commission,
+                                swap=total_swap,
                                 closed_at_utc=now,
                             )
                             self._update_account_after_close_locked(net_usd, now)
@@ -1808,7 +1878,16 @@ class MT5Broker(BaseBroker):
                             "ticker": order["ticker"],
                             "symbol": order["symbol"],
                             "message": msg,
-                            "data": {"position_id": pos_id, "exit_price": exit_px, "exit_reason": "SERVER_CLOSED", "pnl": net_usd, "pnl_r": pnl_r},
+                            "data": {
+                                "position_id": pos_id,
+                                "exit_price": exit_px,
+                                "exit_reason": "SERVER_CLOSED",
+                                "pnl": net_usd,
+                                "pnl_usd": net_usd,
+                                "pnl_r": pnl_r,
+                                "commission": total_commission,
+                                "swap": total_swap,
+                            },
                         })
                     else:
                         # Ордер истёк или был отменён на сервере
@@ -2526,6 +2605,8 @@ class MT5Broker(BaseBroker):
                 ) or hist_deals
                 entry_px = float(getattr(pos_deals[0], "price", 0.0) or intent_meta.get("entry_price") or intent_meta.get("limit_price") or 0.0)
                 exit_px = float(getattr(pos_deals[-1], "price", entry_px) or entry_px)
+                total_commission = round(sum(float(getattr(d, "commission", 0.0) or 0.0) for d in pos_deals), 2)
+                total_swap = round(sum(float(getattr(d, "swap", 0.0) or 0.0) for d in pos_deals), 2)
                 net_usd = round(sum(
                     float(getattr(d, "profit", 0.0) or 0.0)
                     + float(getattr(d, "commission", 0.0) or 0.0)
@@ -2591,6 +2672,8 @@ class MT5Broker(BaseBroker):
                         pnl_pips=pnl_pips,
                         pnl_r=pnl_r,
                         pnl_usd=net_usd,
+                        commission=total_commission,
+                        swap=total_swap,
                         closed_at_utc=now,
                     )
                     self._update_account_after_close_locked(net_usd, now)
@@ -2620,7 +2703,10 @@ class MT5Broker(BaseBroker):
                         "exit_price": exit_px,
                         "exit_reason": "SERVER_CLOSED",
                         "pnl": net_usd,
+                        "pnl_usd": net_usd,
                         "pnl_r": pnl_r,
+                        "commission": total_commission,
+                        "swap": total_swap,
                     },
                 })
                 continue
@@ -2645,6 +2731,8 @@ class MT5Broker(BaseBroker):
     ) -> Dict[str, Any]:
         """Финализирует позицию в CLOSED по фактическим закрывающим сделкам MT5 (внутри MT5_IPC_LOCK)."""
         exit_px = float(out_deals[-1].price)
+        total_commission = round(sum(float(getattr(d, "commission", 0.0) or 0.0) for d in pos_deals), 2)
+        total_swap = round(sum(float(getattr(d, "swap", 0.0) or 0.0) for d in pos_deals), 2)
         net_usd = round(sum(
             float(getattr(d, "profit", 0.0) or 0.0)
             + float(getattr(d, "commission", 0.0) or 0.0)
@@ -2683,6 +2771,8 @@ class MT5Broker(BaseBroker):
                 pnl_pips=pnl_pips,
                 pnl_r=pnl_r,
                 pnl_usd=pnl_usd,
+                commission=total_commission,
+                swap=total_swap,
                 closed_at_utc=now,
             )
             self._update_account_after_close_locked(pnl_usd, now)
@@ -2705,6 +2795,9 @@ class MT5Broker(BaseBroker):
                 "pnl_pips": pnl_pips,
                 "pnl_r": pnl_r,
                 "pnl": pnl_usd,
+                "pnl_usd": pnl_usd,
+                "commission": total_commission,
+                "swap": total_swap,
             },
         }
 
@@ -3598,6 +3691,8 @@ class MT5Broker(BaseBroker):
 
         actual_exit = float(exit_price)
         real_net_usd: Optional[float] = None
+        total_commission = 0.0
+        total_swap = 0.0
 
         with self._ipc_lock:
             self._assert_account_identity()
@@ -3761,6 +3856,8 @@ class MT5Broker(BaseBroker):
                 out_deals = [d for d in deals if int(getattr(d, "entry", -1)) in (1, 2)]
                 if out_deals and not was_live:
                     actual_exit = float(out_deals[-1].price)
+                total_commission = round(sum(float(getattr(d, "commission", 0.0) or 0.0) for d in deals), 2)
+                total_swap = round(sum(float(getattr(d, "swap", 0.0) or 0.0) for d in deals), 2)
                 real_net_usd = round(sum(
                     float(getattr(d, "profit", 0.0) or 0.0)
                     + float(getattr(d, "commission", 0.0) or 0.0)
@@ -3795,6 +3892,8 @@ class MT5Broker(BaseBroker):
                     pnl_pips=pnl_pips,
                     pnl_r=pnl_r,
                     pnl_usd=pnl_usd,
+                    commission=total_commission,
+                    swap=total_swap,
                     closed_at_utc=now,
                 )
                 if not closed_ok:
@@ -3815,6 +3914,8 @@ class MT5Broker(BaseBroker):
             "pnl_pips": pnl_pips,
             "pnl_r": pnl_r,
             "pnl_usd": pnl_usd,
+            "commission": total_commission,
+            "swap": total_swap,
             "balance": updated_account["balance"],
             "daily_pnl": updated_account["daily_pnl"],
             "consecutive_losses": updated_account["consecutive_losses"],
@@ -3858,19 +3959,29 @@ class MT5Broker(BaseBroker):
 
         live_by_ident: Dict[int, float] = {}
         live_by_ticket: Dict[int, float] = {}
+        live_meta_by_key: Dict[int, Dict[str, Any]] = {}
         if self._connected and getattr(self, "_mt5", None) is not None:
             try:
                 with self._ipc_lock:
                     live_raw = self._mt5.positions_get()
                 if live_raw is not None:
+                    if not hasattr(self, "_cached_live_positions") or not isinstance(self._cached_live_positions, dict):
+                        self._cached_live_positions = {}
                     for lp in live_raw:
                         if int(getattr(lp, "magic", 0) or 0) != self.magic_number:
                             continue
+                        lp_ticket = int(getattr(lp, "ticket", 0) or 0)
+                        lp_ident = self._extract_position_identifier(lp)
+                        cache_entry = self._build_live_position_cache_entry(lp)
+                        if lp_ticket > 0:
+                            live_meta_by_key[lp_ticket] = cache_entry
+                            self._cached_live_positions[lp_ticket] = cache_entry
+                        if lp_ident > 0:
+                            live_meta_by_key[lp_ident] = cache_entry
+                            self._cached_live_positions[lp_ident] = cache_entry
                         upnl = self._compute_live_position_unrealized_pnl(lp)
                         if upnl is None:
                             continue
-                        lp_ticket = int(getattr(lp, "ticket", 0) or 0)
-                        lp_ident = self._extract_position_identifier(lp)
                         if lp_ticket > 0:
                             live_by_ticket[lp_ticket] = upnl
                         if lp_ident > 0:
@@ -3878,6 +3989,7 @@ class MT5Broker(BaseBroker):
             except Exception as exc:
                 logger.debug(f"[MT5Broker] get_open_positions: фолбэк на кешированный unrealized_pnl ({exc})")
 
+        cached_live_map = self.get_cached_live_positions()
         enriched: List[Dict[str, Any]] = []
         for pos in positions:
             item = dict(pos)
@@ -3904,6 +4016,20 @@ class MT5Broker(BaseBroker):
                 item["unrealized_pnl"] = upnl
                 if pos_id > 0:
                     self._cached_unrealized_pnl_by_pos_id[pos_id] = upnl
+
+            live_extra = (
+                live_meta_by_key.get(mt5_ident)
+                or live_meta_by_key.get(mt5_ticket)
+                or cached_live_map.get(mt5_ident)
+                or cached_live_map.get(mt5_ticket)
+            )
+            if isinstance(live_extra, dict):
+                if live_extra.get("current_price") is not None:
+                    item["current_price"] = live_extra["current_price"]
+                if live_extra.get("swap") is not None:
+                    item["swap"] = live_extra["swap"]
+                if live_extra.get("commission") is not None:
+                    item["commission"] = live_extra["commission"]
             enriched.append(item)
         return enriched
 

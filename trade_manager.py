@@ -2114,6 +2114,10 @@ class TradeManager:
                 data["pnl_r"] = close_res.get("pnl_r")
             if close_res.get("pnl_pips") is not None:
                 data["pnl_pips"] = close_res.get("pnl_pips")
+            if close_res.get("commission") is not None:
+                data["commission"] = close_res.get("commission")
+            if close_res.get("swap") is not None:
+                data["swap"] = close_res.get("swap")
         if extra_data:
             data.update(extra_data)
         return _make_event("POSITION_CLOSED", ticker, symbol, msg, data)

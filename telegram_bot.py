@@ -118,10 +118,11 @@ class TelegramController:
     """
 
     SUPPORTED_COMMANDS = (
-        ("/status", "Баланс, дневной PnL, сессия, Kill-Switch/пауза, следующий AI-скан"),
+        ("/status", "Статус мостов, свежесть тика, баланс, эквити, плавающий PnL и последний скан"),
+        ("/positions", "Открытые позиции (вход → текущая, SL/TP, PnL в $ и R) и лимитки"),
+        ("/history", "Последние N закрытых сделок (/history [N], по умолчанию 10, макс. 30)"),
+        ("/stats", "Сводная статистика и сравнение профилей (WR, R, $, PF, Max DD, спред/слиппедж)"),
         ("/health", "Состояние 24/7: MT5, Modal GPU, время последних тиков/сканов и ошибки"),
-        ("/positions", "Открытые позиции и отложенные лимитные ордера"),
-        ("/stats", "Статистика из БД: WinRate, Profit Factor, Total R, Max DD"),
         ("/pause", "Поставить на паузу открытие новых сделок"),
         ("/resume", "Снять паузу/Kill-Switch и возобновить торговлю"),
         ("/close_all", "Экстренно закрыть все позиции, отменить лимитки и поставить паузу"),
@@ -137,6 +138,8 @@ class TelegramController:
         accounts: Optional[List[Dict[str, Any]]] = None,
         get_next_scan_fn: Optional[Callable[[], Optional[datetime]]] = None,
         get_health_fn: Optional[Callable[[], Dict[str, Any]]] = None,
+        get_live_state_fn: Optional[Callable[[], Dict[str, Any]]] = None,
+        dashboard_url: Optional[str] = None,
         on_pause: Optional[Callable[[], Any]] = None,
         on_resume: Optional[Callable[[], Any]] = None,
         on_close_all: Optional[Callable[[], Any]] = None,
@@ -153,6 +156,8 @@ class TelegramController:
         self.bot_token: str = str(raw_token).strip()
         self.chat_id: str = str(raw_chat_id).strip()
         self.enabled: bool = bool(self.bot_token and self.chat_id)
+        raw_dash_url = dashboard_url if dashboard_url is not None else os.getenv("DASHBOARD_URL", "")
+        self.dashboard_url: str = str(raw_dash_url or "").strip()
 
         if allowed_user_ids is not None:
             self.allowed_user_ids: Set[str] = {str(u).strip() for u in allowed_user_ids if str(u).strip()}
@@ -169,6 +174,7 @@ class TelegramController:
             self.trade_manager = self.accounts[0].get("trade_manager")
         self.get_next_scan_fn = get_next_scan_fn
         self.get_health_fn = get_health_fn
+        self.get_live_state_fn = get_live_state_fn
         self.on_pause = on_pause
         self.on_resume = on_resume
         self.on_close_all = on_close_all
@@ -239,10 +245,34 @@ class TelegramController:
                 return False
         return True
 
-    def send_message(self, text: str, parse_mode: Optional[str] = "HTML") -> bool:
+    def get_command_reply_markup(self, text_or_command: str) -> Optional[Dict[str, Any]]:
+        """Возвращает inline-кнопку WebApp для /status и /start, если задан DASHBOARD_URL."""
+        url = (self.dashboard_url or os.getenv("DASHBOARD_URL", "")).strip()
+        if not url:
+            return None
+        cleaned = (text_or_command or "").strip()
+        if not cleaned:
+            return None
+        token = cleaned.split(maxsplit=1)[0]
+        cmd = token.split("@")[0].lower()
+        if cmd in ("/status", "/start"):
+            return {
+                "inline_keyboard": [
+                    [{"text": "📊 Открыть дашборд", "web_app": {"url": url}}]
+                ]
+            }
+        return None
+
+    def send_message(
+        self,
+        text: str,
+        parse_mode: Optional[str] = "HTML",
+        reply_markup: Optional[Dict[str, Any]] = None,
+    ) -> bool:
         """
         Thread-safe sendMessage with HTML tag balancing, 2 retries on 429/5xx,
-        secret redaction in logs, and automatic plain-text fallback on HTML 400 parse errors.
+        secret redaction in logs, optional inline reply_markup,
+        and automatic plain-text fallback on HTML 400 parse errors.
         """
         if not self.enabled:
             logger.debug("Telegram disabled (no-op). Message skipped: %s", str(text)[:120])
@@ -256,6 +286,8 @@ class TelegramController:
         }
         if parse_mode:
             payload["parse_mode"] = parse_mode
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
 
         url = self._api_url("sendMessage")
         max_attempts = 3
@@ -275,11 +307,13 @@ class TelegramController:
                             payload.get("parse_mode"),
                             self._mask_secrets(resp.text[:200]),
                         )
-                        plain_payload = {
+                        plain_payload: Dict[str, Any] = {
                             "chat_id": self.chat_id,
                             "text": _strip_html(safe_text)[:TELEGRAM_MAX_MESSAGE_LEN],
                             "disable_web_page_preview": True,
                         }
+                        if reply_markup is not None:
+                            plain_payload["reply_markup"] = reply_markup
                         fb = self._send_session.post(url, json=plain_payload, timeout=self.request_timeout)
                         if fb.ok:
                             return True
@@ -392,13 +426,15 @@ class TelegramController:
         symbol = _esc(raw_symbol)
         side = _esc(str(pick("side", "action", "direction", default="")).upper())
         order_type = _esc(str(pick("order_type", "kind", default="")).upper())
-        reason = _esc(pick("reason", "close_reason", "error", "message", "detail", default=""))
-        price = pick("price", "entry_price", "fill_price", "close_price", "limit_price")
+        reason = _esc(pick("exit_reason", "close_reason", "reason", "error", "message", "detail", default=""))
+        price = pick("exit_price", "close_price", "price", "entry_price", "fill_price", "limit_price")
         sl = pick("current_sl", "stop_loss", "sl", "new_sl")
         tp = pick("take_profit", "tp")
         lots = pick("lot_size", "lots", "volume", "size")
         pnl = pick("pnl_usd", "pnl", "realized_pnl", "daily_pnl")
         pnl_r = pick("pnl_r", "r_multiple", "r")
+        commission = pick("commission")
+        swap = pick("swap")
 
         if raw_type == "ORDER_PLACED":
             header = f"📝 <b>ORDER PLACED</b> | <b>{symbol}</b> {side}"
@@ -454,11 +490,15 @@ class TelegramController:
                 lines.append(f"💰 Close: <code>{_fmt_price(price, raw_symbol)}</code>")
             pnl_parts = []
             if pnl is not None:
-                pnl_parts.append(f"<b>{pnl_val:+.2f}</b>")
+                pnl_parts.append(f"<b>{pnl_val:+.2f}$</b>")
             if pnl_r is not None:
                 pnl_parts.append(f"(<b>{_as_float(pnl_r):+.2f}R</b>)")
             if pnl_parts:
                 lines.append("💵 PnL: " + " ".join(pnl_parts))
+            if commission is not None or swap is not None:
+                comm_v = _as_float(commission, 0.0)
+                swap_v = _as_float(swap, 0.0)
+                lines.append(f"💸 Комиссия: <code>{comm_v:+.2f}$</code> | Своп: <code>{swap_v:+.2f}$</code>")
             if reason:
                 lines.append(f"📝 Причина: <i>{reason}</i>")
             return "\n".join(lines)
@@ -593,9 +633,69 @@ class TelegramController:
 
         return snapshot
 
+    @staticmethod
+    def _format_age_str(iso_ts: Optional[str], now_utc: datetime) -> str:
+        if not iso_ts or not isinstance(iso_ts, str):
+            return "—"
+        raw = iso_ts.strip()
+        if not raw:
+            return "—"
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(raw)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            else:
+                dt = dt.astimezone(timezone.utc)
+            age_s = max(0, int((now_utc - dt).total_seconds()))
+            if age_s < 60:
+                return f"{age_s}с назад"
+            if age_s < 3600:
+                return f"{age_s // 60}м {age_s % 60}с назад"
+            return dt.strftime("%m-%d %H:%M UTC")
+        except ValueError:
+            return raw
+
+    def _get_live_state_safe(self) -> Dict[str, Any]:
+        if self.get_live_state_fn is not None:
+            try:
+                res = self.get_live_state_fn()
+                if isinstance(res, dict):
+                    return res
+            except Exception as exc:
+                logger.debug("get_live_state_fn failed: %s", exc)
+        return {}
+
+    def _get_last_scan_line(self, live_state: Dict[str, Any]) -> str:
+        last_scan = live_state.get("last_scan") if isinstance(live_state.get("last_scan"), dict) else None
+        if last_scan is None:
+            dbs_to_check = [a.get("db") for a in self.accounts] if self.accounts else [self.db]
+            for d in dbs_to_check:
+                if d is not None and callable(getattr(d, "get_latest_scan_run", None)):
+                    try:
+                        row = d.get_latest_scan_run()
+                        if isinstance(row, dict):
+                            last_scan = row
+                            break
+                    except Exception:
+                        pass
+        if not last_scan:
+            return "📡 Последний скан: <code>—</code>"
+        ts = str(last_scan.get("timestamp_utc") or "—")
+        if "T" in ts:
+            ts = ts.replace("T", " ")[:19] + " UTC"
+        src = str(last_scan.get("source") or "modal").upper()
+        st = str(last_scan.get("status") or "ok").lower()
+        st_icon = "✅" if st == "ok" else ("⏭" if st == "skipped" else "❌")
+        opened = int(last_scan.get("orders_opened") or 0)
+        return f"📡 Последний скан ({_esc(src)}): {st_icon} <b>{_esc(st)}</b> | <code>{_esc(ts)}</code> | ордеров: <b>{opened}</b>"
+
     def _cmd_status(self, arg: str = "") -> str:
         now_utc = datetime.now(timezone.utc)
         session_name = get_market_session(now_utc)
+        live_state = self._get_live_state_safe()
+        live_accounts = live_state.get("accounts") if isinstance(live_state.get("accounts"), dict) else {}
 
         next_scan_str = "N/A"
         if self.get_next_scan_fn is not None:
@@ -614,6 +714,8 @@ class TelegramController:
             except Exception as exc:
                 logger.warning("get_next_scan_fn failed: %s", exc)
 
+        last_scan_line = self._get_last_scan_line(live_state)
+
         if len(self.accounts) > 1:
             targets = self._select_target_accounts(arg)
             if not targets:
@@ -623,71 +725,109 @@ class TelegramController:
                 f"🌍 Сессия: <b>{_esc(session_name)}</b>",
             ]
             for acc in targets:
-                label = str(acc.get("label") or acc.get("name") or "ACCOUNT")
+                acc_name = str(acc.get("name") or "")
+                label = str(acc.get("label") or acc_name or "ACCOUNT")
                 risk_pct = acc.get("risk_pct")
-                snap = self._get_status_snapshot_for(acc.get("db"), acc.get("trade_manager"))
-                balance = snap.get("balance")
-                equity = snap.get("equity")
+                live_entry = live_accounts.get(acc_name) if isinstance(live_accounts.get(acc_name), dict) else {}
+                bridge_st = str(
+                    live_entry.get("status")
+                    or acc.get("tick_status")
+                    or ("ok" if acc.get("status", "available") == "available" else "degraded")
+                ).lower()
+                bridge_icon = "🟢" if bridge_st == "ok" else "⚠️"
+                last_tick_iso = live_entry.get("last_tick_utc") or acc.get("last_tick_utc")
+                tick_fresh = self._format_age_str(last_tick_iso, now_utc)
+
+                snap = (
+                    self._get_status_snapshot_for(acc.get("db"), acc.get("trade_manager"))
+                    if bridge_st == "ok" or not live_entry
+                    else {}
+                )
+                balance = live_entry.get("balance") if live_entry.get("balance") is not None else snap.get("balance")
+                equity = live_entry.get("equity") if live_entry.get("equity") is not None else snap.get("equity")
+                fpnl = live_entry.get("floating_pnl")
+                if fpnl is None and balance is not None and equity is not None:
+                    fpnl = _as_float(equity) - _as_float(balance)
                 daily_pnl = snap.get("daily_pnl")
                 paused = bool(snap.get("paused", snap.get("is_paused", False)))
                 kill_switch = bool(snap.get("kill_switch", snap.get("kill_switch_active", False)))
-                state_parts = []
+                state_parts = [f"{bridge_icon} {bridge_st}"]
                 if kill_switch:
                     state_parts.append("🚨 KILL-SWITCH")
-                if paused:
+                elif paused:
                     state_parts.append("⏸ PAUSED")
-                if not state_parts:
-                    state_parts.append("🟢 ACTIVE")
-                bal_s = f"{_as_float(balance):,.2f}" if balance is not None else "N/A"
-                eq_s = f" (Eq: {_as_float(equity):,.2f})" if equity is not None else ""
-                dpnl_s = f"{_as_float(daily_pnl):+.2f}" if daily_pnl is not None else "N/A"
-                open_cnt = int(snap.get("open_positions_count") or 0)
+                bal_s = f"${_as_float(balance):,.2f}" if balance is not None else "N/A"
+                eq_s = f"${_as_float(equity):,.2f}" if equity is not None else "N/A"
+                fpnl_s = f"{_as_float(fpnl):+.2f}$" if fpnl is not None else "—"
+                dpnl_s = f" | День: <code>{_as_float(daily_pnl):+.2f}$</code>" if daily_pnl is not None else ""
+                open_cnt = (
+                    len(live_entry.get("open_positions") or [])
+                    if "open_positions" in live_entry
+                    else int(snap.get("open_positions_count") or 0)
+                )
                 pend_cnt = int(snap.get("pending_orders_count") or 0)
-                risk_tag = f" | риск {float(risk_pct):.1f}%" if risk_pct is not None else ""
+                risk_tag = f" ({float(risk_pct):g}%)" if risk_pct is not None else ""
                 lines.append(
                     f"\n🏷 <b>[{_esc(label)}]</b>{_esc(risk_tag)} — <b>{_esc(' | '.join(state_parts))}</b>\n"
-                    f"  💰 Баланс: <code>{_esc(bal_s)}</code>{_esc(eq_s)} | День: <code>{_esc(dpnl_s)}</code>\n"
-                    f"  📊 Позиции: <b>{open_cnt}</b> | Лимитки: <b>{pend_cnt}</b>"
+                    f"  ⏱ Тик: <code>{_esc(tick_fresh)}</code> | Позиции: <b>{open_cnt}</b> | Лимитки: <b>{pend_cnt}</b>\n"
+                    f"  💰 Баланс: <code>{_esc(bal_s)}</code> | Эквити: <code>{_esc(eq_s)}</code>\n"
+                    f"  📊 Плавающий PnL: <b>{_esc(fpnl_s)}</b>{dpnl_s}"
                 )
-            lines.append(f"\n🕒 Следующий AI-скан: <code>{_esc(next_scan_str)}</code>")
+            lines.append(f"\n{last_scan_line}")
+            lines.append(f"🕒 Следующий AI-скан: <code>{_esc(next_scan_str)}</code>")
             return "\n".join(lines)
 
         snap = self._get_status_snapshot()
+        single_live: Dict[str, Any] = {}
+        if live_accounts:
+            single_live = next(iter(live_accounts.values()), {})
+        bridge_st = str(single_live.get("status") or "ok").lower()
+        bridge_icon = "🟢" if bridge_st == "ok" else "⚠️"
+        tick_fresh = self._format_age_str(single_live.get("last_tick_utc"), now_utc)
 
-        balance = snap.get("balance")
-        equity = snap.get("equity")
+        balance = single_live.get("balance") if single_live.get("balance") is not None else snap.get("balance")
+        equity = single_live.get("equity") if single_live.get("equity") is not None else snap.get("equity")
+        fpnl = single_live.get("floating_pnl")
+        if fpnl is None and balance is not None and equity is not None:
+            fpnl = _as_float(equity) - _as_float(balance)
         daily_pnl = snap.get("daily_pnl")
         paused = bool(snap.get("paused", snap.get("is_paused", False)))
         kill_switch = bool(snap.get("kill_switch", snap.get("kill_switch_active", False)))
         pause_reason = snap.get("pause_reason") or snap.get("kill_switch_reason")
-        open_cnt = snap.get("open_positions_count")
+        open_cnt = (
+            len(single_live.get("open_positions") or [])
+            if "open_positions" in single_live
+            else snap.get("open_positions_count")
+        )
         pend_cnt = snap.get("pending_orders_count")
 
-        balance_str = f"{_as_float(balance):,.2f}" if balance is not None else "N/A"
-        equity_str = f" (Equity: {_as_float(equity):,.2f})" if equity is not None else ""
-        daily_pnl_str = f"{_as_float(daily_pnl):+.2f}" if daily_pnl is not None else "N/A"
+        balance_str = f"${_as_float(balance):,.2f}" if balance is not None else "N/A"
+        equity_str = f" | Эквити: <code>${_as_float(equity):,.2f}</code>" if equity is not None else ""
+        fpnl_str = f"{_as_float(fpnl):+.2f}$" if fpnl is not None else "—"
+        daily_pnl_str = f"{_as_float(daily_pnl):+.2f}$" if daily_pnl is not None else "N/A"
 
-        state_parts = []
+        state_parts = [f"{bridge_icon} {bridge_st}"]
         if kill_switch:
             state_parts.append("🚨 KILL-SWITCH")
-        if paused:
+        elif paused:
             state_parts.append("⏸ PAUSED")
-        if not state_parts:
-            state_parts.append("🟢 ACTIVE")
+        else:
+            state_parts.append("ACTIVE")
 
         lines = [
             "🤖 <b>Kronos Autonomous Bot — Статус</b>",
-            f"⚙️ Режим: <b>{_esc(' | '.join(state_parts))}</b>",
+            f"⚙️ Мост/Режим: <b>{_esc(' | '.join(state_parts))}</b> | Тик: <code>{_esc(tick_fresh)}</code>",
         ]
         if pause_reason and (paused or kill_switch):
             lines.append(f"⚠️ Причина: <i>{_esc(pause_reason)}</i>")
         lines.extend([
             f"🌍 Сессия: <b>{_esc(session_name)}</b>",
-            f"💰 Баланс: <code>{_esc(balance_str)}</code>{_esc(equity_str)}",
-            f"📈 Дневной PnL: <code>{_esc(daily_pnl_str)}</code>",
+            f"💰 Баланс: <code>{_esc(balance_str)}</code>{equity_str}",
+            f"📊 Плавающий PnL: <b>{_esc(fpnl_str)}</b> | Дневной PnL: <code>{_esc(daily_pnl_str)}</code>",
         ])
         if open_cnt is not None or pend_cnt is not None:
-            lines.append(f"📊 Позиции: <b>{int(open_cnt or 0)}</b> | Лимитки: <b>{int(pend_cnt or 0)}</b>")
+            lines.append(f"📂 Позиции: <b>{int(open_cnt or 0)}</b> | Лимитки: <b>{int(pend_cnt or 0)}</b>")
+        lines.append(last_scan_line)
         lines.append(f"🕒 Следующий AI-скан: <code>{_esc(next_scan_str)}</code>")
         return "\n".join(lines)
 
@@ -745,24 +885,29 @@ class TelegramController:
         open_positions: List[Any] = []
         pending_orders: List[Any] = []
 
-        if self.db is not None:
-            if hasattr(self.db, "get_open_positions"):
-                try:
-                    open_positions = list(self.db.get_open_positions() or [])
-                except Exception as exc:
-                    logger.warning("db.get_open_positions() failed: %s", exc)
-            if hasattr(self.db, "get_pending_orders"):
-                try:
-                    pending_orders = list(self.db.get_pending_orders() or [])
-                except Exception as exc:
-                    logger.warning("db.get_pending_orders() failed: %s", exc)
-        elif self.trade_manager is not None:
-            broker = getattr(self.trade_manager, "broker", None)
-            if broker is not None:
-                if hasattr(broker, "get_open_positions"):
-                    open_positions = list(broker.get_open_positions() or [])
-                if hasattr(broker, "get_pending_orders"):
-                    pending_orders = list(broker.get_pending_orders() or [])
+        # Приоритет: обогащённые позиции от брокера (содержат current_price и unrealized_pnl), затем БД
+        broker = getattr(self.trade_manager, "broker", None) if self.trade_manager is not None else None
+        if broker is not None and hasattr(broker, "get_open_positions"):
+            try:
+                open_positions = list(broker.get_open_positions() or [])
+            except Exception as exc:
+                logger.warning("broker.get_open_positions() failed: %s", exc)
+        if not open_positions and self.db is not None and hasattr(self.db, "get_open_positions"):
+            try:
+                open_positions = list(self.db.get_open_positions() or [])
+            except Exception as exc:
+                logger.warning("db.get_open_positions() failed: %s", exc)
+
+        if self.db is not None and hasattr(self.db, "get_pending_orders"):
+            try:
+                pending_orders = list(self.db.get_pending_orders() or [])
+            except Exception as exc:
+                logger.warning("db.get_pending_orders() failed: %s", exc)
+        elif broker is not None and hasattr(broker, "get_pending_orders"):
+            try:
+                pending_orders = list(broker.get_pending_orders() or [])
+            except Exception:
+                pass
 
         lines = ["📊 <b>Позиции и Ордера</b>"]
 
@@ -773,15 +918,28 @@ class TelegramController:
                 sym = _esc(raw_sym)
                 side = _esc(str(_extract_field(pos, "direction", "side", "action", default="")).upper())
                 entry = _extract_field(pos, "entry_price", "open_price", "price")
+                cur_px = _extract_field(pos, "current_price", "mark_price")
                 sl = _extract_field(pos, "current_sl", "stop_loss", "sl")
                 tp = _extract_field(pos, "take_profit", "tp")
                 lots = _as_float(_extract_field(pos, "lot_size", "lots", "volume", default=0.0))
-                upnl = _extract_field(pos, "unrealized_pnl", "floating_pnl", "pnl_usd", "pnl")
+                upnl = _extract_field(pos, "unrealized_pnl", "floating_pnl_usd", "floating_pnl", "pnl_usd", "pnl")
+                risk_amt = _as_float(_extract_field(pos, "risk_amount", default=0.0))
+                upnl_r = _extract_field(pos, "floating_pnl_r")
+                if upnl_r is None and upnl is not None and risk_amt > 1e-6:
+                    upnl_r = _as_float(upnl) / risk_amt
                 be_tag = " 🛡BE" if _extract_field(pos, "breakeven_moved", default=False) else ""
-                upnl_part = f" | PnL: <b>{_as_float(upnl):+.2f}</b>" if upnl is not None else ""
+                price_part = (
+                    f"<code>{_fmt_price(entry, raw_sym)}</code> → <code>{_fmt_price(cur_px, raw_sym)}</code>"
+                    if cur_px is not None
+                    else f"<code>{_fmt_price(entry, raw_sym)}</code>"
+                )
+                pnl_part = ""
+                if upnl is not None:
+                    r_sub = f" ({_as_float(upnl_r):+.2f}R)" if upnl_r is not None else ""
+                    pnl_part = f" | PnL: <b>{_as_float(upnl):+.2f}${_esc(r_sub)}</b>"
                 lines.append(
-                    f"• <b>{sym}</b> {side} ({lots:.2f} lot){be_tag} @ <code>{_fmt_price(entry, raw_sym)}</code> "
-                    f"| SL: <code>{_fmt_price(sl, raw_sym)}</code> | TP: <code>{_fmt_price(tp, raw_sym)}</code>{upnl_part}"
+                    f"• <b>{sym}</b> {side} ({lots:.2f} lot){be_tag} @ {price_part} "
+                    f"| SL: <code>{_fmt_price(sl, raw_sym)}</code> | TP: <code>{_fmt_price(tp, raw_sym)}</code>{pnl_part}"
                 )
         else:
             lines.append("\nОткрытых позиций нет.")
@@ -803,6 +961,82 @@ class TelegramController:
         else:
             lines.append("Отложенных ордеров нет.")
 
+        return "\n".join(lines)
+
+    def _cmd_history(self, arg: str = "") -> str:
+        """Последние N закрытых сделок (по умолчанию 10, максимум 30) с итогом выборки."""
+        limit = 10
+        filter_tokens: List[str] = []
+        for tok in str(arg or "").strip().split():
+            if tok.isdigit():
+                limit = max(1, min(30, int(tok)))
+            else:
+                filter_tokens.append(tok)
+        account_filter = " ".join(filter_tokens).strip()
+
+        rows: List[Dict[str, Any]] = []
+        is_multi = len(self.accounts) > 1
+        if is_multi:
+            targets = self._select_target_accounts(account_filter)
+            if not targets:
+                return f"❓ Аккаунт <code>{_esc(account_filter)}</code> не найден."
+            for acc in targets:
+                db_obj = acc.get("db")
+                if db_obj is None or not hasattr(db_obj, "get_closed_positions"):
+                    continue
+                lbl = str(acc.get("label") or acc.get("name") or "")
+                try:
+                    for p in db_obj.get_closed_positions(limit=limit) or []:
+                        item = dict(p)
+                        item["_account_label"] = lbl
+                        rows.append(item)
+                except Exception as exc:
+                    logger.warning("db.get_closed_positions() failed for %s: %s", lbl, exc)
+            rows.sort(key=lambda r: (str(r.get("closed_at_utc") or ""), int(r.get("id") or 0)), reverse=True)
+            rows = rows[:limit]
+        else:
+            if self.db is not None and hasattr(self.db, "get_closed_positions"):
+                try:
+                    rows = list(self.db.get_closed_positions(limit=limit) or [])
+                except Exception as exc:
+                    logger.warning("db.get_closed_positions() failed: %s", exc)
+
+        if not rows:
+            return "📜 <b>История сделок</b>\nЗакрытых сделок пока нет."
+
+        lines = [f"📜 <b>История сделок (последние {len(rows)})</b>"]
+        sum_usd = 0.0
+        sum_r = 0.0
+        wins = 0
+        losses = 0
+
+        for pos in rows:
+            sym = _esc(str(pos.get("symbol") or pos.get("ticker") or "?"))
+            side = _esc(str(pos.get("direction") or "").upper())
+            pnl_usd = _as_float(pos.get("pnl_usd"), 0.0)
+            pnl_r = _as_float(pos.get("pnl_r"), 0.0)
+            reason = _esc(str(pos.get("exit_reason") or pos.get("close_reason") or "CLOSED"))
+            closed_raw = str(pos.get("closed_at_utc") or "")
+            closed_short = closed_raw[5:16].replace("T", " ") if len(closed_raw) >= 16 else closed_raw
+            sum_usd += pnl_usd
+            sum_r += pnl_r
+            if pnl_r > 0.0 or (pnl_r == 0.0 and pnl_usd > 0.0):
+                icon = "✅"
+                wins += 1
+            elif pnl_r < 0.0 or (pnl_r == 0.0 and pnl_usd < 0.0):
+                icon = "❌"
+                losses += 1
+            else:
+                icon = "⚪"
+            acc_prefix = f"[{_esc(pos['_account_label'])}] " if is_multi and pos.get("_account_label") else ""
+            lines.append(
+                f"{icon} {acc_prefix}<b>{sym}</b> {side} | <b>{pnl_usd:+.2f}$</b> (<b>{pnl_r:+.2f}R</b>) "
+                f"| <i>{reason}</i> | <code>{_esc(closed_short)}</code>"
+            )
+
+        lines.append(
+            f"\n🧾 <b>Итого ({len(rows)}):</b> <b>{sum_usd:+.2f}$</b> (<b>{sum_r:+.2f}R</b>) | W:{wins} / L:{losses}"
+        )
         return "\n".join(lines)
 
     def _cmd_stats(self, arg: str = "") -> str:
@@ -843,31 +1077,37 @@ class TelegramController:
         win_rate = _as_float(_extract_field(stats, "win_rate_pct", "win_rate", "winrate", default=0.0))
         if 0.0 < win_rate <= 1.0 and "win_rate_pct" not in stats:
             win_rate *= 100.0
-        profit_factor = _as_float(_extract_field(stats, "profit_factor", "pf", default=0.0))
+        raw_pf = _extract_field(stats, "profit_factor", "pf", default=0.0)
+        pf_val = _as_float(raw_pf, 0.0)
+        pf_str = "∞" if pf_val == float("inf") else f"{pf_val:.2f}"
         total_r = _as_float(_extract_field(stats, "total_r", "net_r", "r_total", default=0.0))
 
-        # Поддерживаем оба формата Max DD: в R (storage.py: max_drawdown_r) и в %
+        # Поддерживаем оба формата Max DD: в R и в % (по equity_snapshots / кривой сделок)
         max_dd_r = _extract_field(stats, "max_drawdown_r", "max_dd_r")
         max_dd_pct = _extract_field(stats, "max_drawdown_pct", "max_dd_pct", "max_dd")
+        dd_parts: List[str] = []
         if max_dd_r is not None:
-            dd_str = f"{_as_float(max_dd_r):.2f}R"
-        elif max_dd_pct is not None:
-            dd_str = f"{_as_float(max_dd_pct):.2f}%"
-        else:
-            dd_str = "0.00R"
+            dd_parts.append(f"{_as_float(max_dd_r):.2f}R")
+        if max_dd_pct is not None:
+            dd_parts.append(f"{_as_float(max_dd_pct):.2f}%")
+        dd_str = " / ".join(dd_parts) if dd_parts else "0.00R"
 
         total_pnl = _extract_field(stats, "total_pnl_usd", "total_pnl", "net_pnl")
+        avg_spread = _extract_field(stats, "avg_spread_pips")
+        avg_slip = _extract_field(stats, "avg_slippage_pips")
 
         lines = [
             "📈 <b>Статистика торговли</b>",
-            f"🔢 Всего сделок: <b>{total_trades}</b>",
-            f"🎯 WinRate: <b>{win_rate:.1f}%</b>",
-            f"⚖️ Profit Factor: <b>{profit_factor:.2f}</b>",
-            f"📐 Total R: <b>{total_r:+.2f}R</b>",
+            f"🔢 Всего сделок: <b>{total_trades}</b> | 🎯 WinRate: <b>{win_rate:.1f}%</b>",
+            f"⚖️ Profit Factor: <b>{_esc(pf_str)}</b> | 📐 Total R: <b>{total_r:+.2f}R</b>",
             f"📉 Max DD: <b>{_esc(dd_str)}</b>",
         ]
         if total_pnl is not None:
-            lines.append(f"💵 Net PnL: <b>{_as_float(total_pnl):+.2f} USD</b>")
+            lines.append(f"💵 Total $: <b>{_as_float(total_pnl):+.2f} USD</b>")
+        if avg_spread is not None or avg_slip is not None:
+            sp_s = f"{_as_float(avg_spread):.2f}p" if avg_spread is not None else "—"
+            sl_s = f"{_as_float(avg_slip):+.2f}p" if avg_slip is not None else "—"
+            lines.append(f"📏 Ср. спред: <code>{_esc(sp_s)}</code> | Ср. проскальзывание: <code>{_esc(sl_s)}</code>")
         return "\n".join(lines)
 
     def _cmd_pause(self, arg: str = "") -> str:
@@ -1100,6 +1340,7 @@ class TelegramController:
             "/status": lambda: self._cmd_status(arg),
             "/health": self._cmd_health,
             "/positions": lambda: self._cmd_positions(arg),
+            "/history": lambda: self._cmd_history(arg),
             "/stats": lambda: self._cmd_stats(arg),
             "/pause": lambda: self._cmd_pause(arg),
             "/resume": lambda: self._cmd_resume(arg),
@@ -1214,7 +1455,8 @@ class TelegramController:
                         enforce_auth=True,
                     )
                     if reply:
-                        self.send_message(reply, parse_mode="HTML")
+                        markup = self.get_command_reply_markup(text)
+                        self.send_message(reply, parse_mode="HTML", reply_markup=markup)
 
             except requests.RequestException as exc:
                 if not self._stop_event.is_set():

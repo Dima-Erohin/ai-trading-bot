@@ -12,8 +12,8 @@ __pycache__/
 .env.*
 !.env.example
 reports/.heartbeat
+reports/.live_state.json
 reports/*.json
-reports/.heartbeat
 reports/*.jsonl
 reports/*.csv
 reports/*.tmp

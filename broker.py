@@ -221,6 +221,8 @@ class PaperBroker(BaseBroker):
             except Exception:
                 pass
         state["equity"] = round(balance + floating_pnl, 2)
+        state["floating_pnl"] = round(floating_pnl, 2)
+        state["margin_free"] = state["equity"]
         return state
 
     @staticmethod
@@ -797,6 +799,8 @@ class PaperBroker(BaseBroker):
                 pnl_pips=pnl_pips,
                 pnl_r=pnl_r,
                 pnl_usd=pnl_usd,
+                commission=0.0,
+                swap=0.0,
                 closed_at_utc=now_utc,
             )
             if not closed_ok:
@@ -855,6 +859,8 @@ class PaperBroker(BaseBroker):
             "pnl_pips": pnl_pips,
             "pnl_r": pnl_r,
             "pnl_usd": pnl_usd,
+            "commission": 0.0,
+            "swap": 0.0,
             "closed_at_utc": closed_pos["closed_at_utc"] if closed_pos else None,
             "balance": updated_account["balance"],
             "daily_pnl": updated_account["daily_pnl"],
@@ -878,9 +884,15 @@ class PaperBroker(BaseBroker):
         enriched: List[Dict[str, Any]] = []
         for pos in positions:
             item = dict(pos)
-            upnl = self._compute_position_unrealized_pnl(item, quotes.get(str(item.get("ticker", ""))))
+            q = quotes.get(str(item.get("ticker", "")))
+            upnl = self._compute_position_unrealized_pnl(item, q)
             if upnl is not None:
                 item["unrealized_pnl"] = upnl
+            if q:
+                is_long = str(item.get("direction", "")).upper() == "LONG"
+                cur_px = q.get("bid") if is_long else q.get("ask")
+                if cur_px is not None:
+                    item["current_price"] = float(cur_px)
             enriched.append(item)
         return enriched
 

@@ -207,6 +207,12 @@ MODAL_ENDPOINT_URL = os.getenv("MODAL_ENDPOINT_URL", "").strip().rstrip("/")
 MODAL_CONNECT_TIMEOUT_SEC = float(os.getenv("MODAL_CONNECT_TIMEOUT_SEC", "15.0"))
 MODAL_READ_TIMEOUT_SEC = float(os.getenv("MODAL_READ_TIMEOUT_SEC", "145.0"))
 
+# Отчётность, дашборд и внешний мониторинг (Этапы 1–2)
+EQUITY_SNAPSHOT_INTERVAL_MIN = float(os.getenv("EQUITY_SNAPSHOT_INTERVAL_MIN", "15") or "15")
+DAILY_REPORT_UTC_HOUR = int(os.getenv("DAILY_REPORT_UTC_HOUR", "21") or "21")
+DASHBOARD_URL = os.getenv("DASHBOARD_URL", "").strip()
+HEALTHCHECKS_PING_URL = os.getenv("HEALTHCHECKS_PING_URL", "").strip()
+
 
 def get_active_trading_universe(include_metals_and_indices: bool = True) -> list:
     """

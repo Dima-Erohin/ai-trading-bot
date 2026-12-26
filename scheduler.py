@@ -131,6 +131,16 @@ def get_heartbeat_path(path: Optional[str] = None) -> str:
     return str(config.REPORTS_DIR / ".heartbeat")
 
 
+def get_live_state_path(path: Optional[str] = None) -> str:
+    """Возвращает путь к файлу live-снимка (TRADER_LIVE_STATE_PATH или <REPORTS_DIR>/.live_state.json)."""
+    if path is not None and str(path).strip():
+        return str(path).strip()
+    env_path = os.getenv("TRADER_LIVE_STATE_PATH", "").strip()
+    if env_path:
+        return env_path
+    return str(config.REPORTS_DIR / ".live_state.json")
+
+
 def _parse_iso_utc(raw: Any) -> Optional[datetime]:
     if not raw or not isinstance(raw, str):
         return None
@@ -429,9 +439,33 @@ class AutonomousRunner:
         self._data_provider: Any = None
         self._active_data_runtime_name: Optional[str] = None
         self.heartbeat_path: Optional[str] = None
+        self.live_state_path: Optional[str] = None
         self.profile_reinit_cooldown_sec: float = float(
             os.getenv("PROFILE_REINIT_COOLDOWN_SEC", "30.0") or "30.0"
         )
+        raw_eq_min = os.getenv(
+            "EQUITY_SNAPSHOT_INTERVAL_MIN",
+            str(getattr(config, "EQUITY_SNAPSHOT_INTERVAL_MIN", 15)),
+        ).strip()
+        self.equity_snapshot_interval_sec: float = max(60.0, float(raw_eq_min or "15") * 60.0)
+        raw_daily_h = os.getenv(
+            "DAILY_REPORT_UTC_HOUR",
+            str(getattr(config, "DAILY_REPORT_UTC_HOUR", 21)),
+        ).strip()
+        try:
+            self.daily_report_utc_hour: int = max(0, min(23, int(raw_daily_h)))
+        except ValueError:
+            self.daily_report_utc_hour = 21
+        self.healthchecks_ping_url: Optional[str] = (
+            os.getenv("HEALTHCHECKS_PING_URL", str(getattr(config, "HEALTHCHECKS_PING_URL", ""))).strip() or None
+        )
+        self.healthchecks_ping_interval_sec: float = 300.0
+        self._last_healthchecks_ping_at: Optional[float] = None
+        self._healthchecks_lock = threading.Lock()
+        self._last_daily_report_date_utc: Optional[str] = None
+        self._last_scan_summary: Optional[Dict[str, Any]] = None
+        self._skipped_scan_slots_logged: set = set()
+        self._last_modal_symbols_loaded: int = 0
         self._tick_state_lock = threading.Lock()
         self._tick_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         default_wait = min(
@@ -469,6 +503,7 @@ class AutonomousRunner:
                 db_path=prof.db_path or self.db_path,
                 path=prof.db_path or self.db_path,
                 initial_balance=float(getattr(config, "INITIAL_BALANCE", 10000.0)),
+                account_profile=prof.name,
             )
 
         acc_rm = existing_rm
@@ -617,6 +652,7 @@ class AutonomousRunner:
                         db_path=prof.db_path or self.db_path,
                         path=prof.db_path or self.db_path,
                         initial_balance=float(getattr(config, "INITIAL_BALANCE", 10000.0)),
+                        account_profile=prof.name,
                     )
                     acc_rm = _instantiate_with_supported_kwargs(
                         RiskManager,
@@ -682,6 +718,7 @@ class AutonomousRunner:
                 accounts=tg_accounts,
                 get_next_scan_fn=self.scheduler.get_next_scan_utc,
                 get_health_fn=self.get_health_snapshot,
+                get_live_state_fn=self.get_live_state_snapshot,
             )
 
     def get_health_snapshot(self) -> Dict[str, Any]:
@@ -888,6 +925,7 @@ class AutonomousRunner:
             drop_incomplete_bar=config.DROP_INCOMPLETE_BAR,
             enforce_freshness=(not force_scan),
         )
+        self._last_modal_symbols_loaded = len(pairs_1h)
 
         # Для 15m загружаем только те символы, по которым есть свежие 1h бары
         symbols_15m = list(pairs_1h.keys())
@@ -1077,6 +1115,632 @@ class AutonomousRunner:
             return bool(getattr(broker, "_connected", False))
         return bool(getattr(broker, "_connected", True))
 
+    def _get_api_target(self) -> str:
+        if self.modal_endpoint_url:
+            return "modal"
+        if self.kronos_api_url:
+            return "api"
+        return "local"
+
+    def _get_scan_source(self) -> str:
+        return "modal" if self.modal_endpoint_url else "local"
+
+    def _compute_account_hb_status(self, acc: Dict[str, Any]) -> Tuple[str, bool]:
+        mt5_conn = self._is_account_mt5_connected(acc)
+        raw_tick_status = acc.get("tick_status")
+        if raw_tick_status in ("ok", "degraded", "error"):
+            hb_status = str(raw_tick_status)
+            if hb_status == "ok" and not mt5_conn:
+                hb_status = "degraded"
+        elif acc.get("status") == "degraded" or acc.get("trade_manager") is None:
+            hb_status = "degraded"
+        else:
+            hb_status = "ok" if mt5_conn else "degraded"
+        return hb_status, bool(mt5_conn)
+
+    def _collect_account_live_metrics(
+        self,
+        acc: Dict[str, Any],
+        mt5_conn: bool,
+        hb_status: str,
+    ) -> Dict[str, Any]:
+        """
+        Собирает метрики счёта и открытых позиций без зависания тика и без спама RPyC:
+        - при отвале моста использует только память/SQLite (0 RPyC-вызовов);
+        - при здоровом мосте предпочитает кеш, обновлённый в текущем тике.
+        """
+        broker = acc.get("broker")
+        db = acc.get("db")
+        prof = acc.get("profile")
+
+        acc_info: Dict[str, Any] = {}
+        is_healthy = bool(mt5_conn and hb_status == "ok" and broker is not None)
+
+        # 1. Account metrics (balance, equity, floating_pnl, margin_free, server)
+        cached_acc_fn = getattr(broker, "get_cached_account_info", None) if broker is not None else None
+        if callable(cached_acc_fn):
+            try:
+                cached = cached_acc_fn()
+                if isinstance(cached, dict) and cached:
+                    acc_info.update(cached)
+            except Exception:
+                pass
+
+        if not acc_info and is_healthy and not callable(cached_acc_fn):
+            get_info_fn = getattr(broker, "get_account_info", None)
+            if callable(get_info_fn):
+                try:
+                    live_info = get_info_fn()
+                    if isinstance(live_info, dict):
+                        acc_info.update(live_info)
+                except Exception as exc:
+                    logger.debug("Live state get_account_info fallback for %s: %s", acc.get("name"), exc)
+
+        if (not acc_info or acc_info.get("balance") is None) and db is not None and hasattr(db, "get_account_state"):
+            try:
+                db_state = db.get_account_state()
+                if isinstance(db_state, dict):
+                    acc_info.setdefault("balance", db_state.get("balance"))
+            except Exception:
+                pass
+
+        balance = acc_info.get("balance")
+        balance_f = round(float(balance), 2) if balance is not None else None
+        equity = acc_info.get("equity")
+        equity_f = round(float(equity), 2) if equity is not None else balance_f
+        raw_fpnl = acc_info.get("floating_pnl")
+        if raw_fpnl is not None:
+            floating_pnl_f: Optional[float] = round(float(raw_fpnl), 2)
+        elif balance_f is not None and equity_f is not None:
+            floating_pnl_f = round(equity_f - balance_f, 2)
+        else:
+            floating_pnl_f = None
+        margin_free = acc_info.get("margin_free")
+        margin_free_f = round(float(margin_free), 2) if margin_free is not None else None
+
+        server = (
+            acc_info.get("server")
+            or (getattr(broker, "server", None) if broker is not None else None)
+            or (getattr(prof, "server", None) if prof is not None else None)
+        )
+
+        # 2. Open positions (prefer DB + broker in-memory cache; never call live RPyC when degraded)
+        raw_positions: List[Dict[str, Any]] = []
+        cached_pos_map: Dict[int, Dict[str, Any]] = {}
+        cached_pos_fn = getattr(broker, "get_cached_live_positions", None) if broker is not None else None
+        if callable(cached_pos_fn):
+            try:
+                cmap = cached_pos_fn()
+                if isinstance(cmap, dict):
+                    cached_pos_map = cmap
+            except Exception:
+                pass
+
+        if db is not None and hasattr(db, "get_open_positions"):
+            try:
+                raw_positions = list(db.get_open_positions() or [])
+            except Exception:
+                raw_positions = []
+
+        # Для брокеров без get_cached_live_positions (например, PaperBroker) безопасно читаем живые котировки
+        if is_healthy and not callable(cached_pos_fn) and broker is not None and callable(getattr(broker, "get_open_positions", None)):
+            try:
+                broker_positions = list(broker.get_open_positions() or [])
+                if broker_positions:
+                    raw_positions = broker_positions
+            except Exception:
+                pass
+
+        open_positions_out: List[Dict[str, Any]] = []
+        for pos in raw_positions:
+            meta = pos.get("meta") if isinstance(pos.get("meta"), dict) else {}
+            pos_id = pos.get("id")
+            mt5_ticket = int(meta.get("mt5_ticket") or 0)
+            mt5_ident = int(meta.get("mt5_position_identifier") or 0)
+            live_extra = (
+                cached_pos_map.get(mt5_ident)
+                or cached_pos_map.get(mt5_ticket)
+                or {}
+            )
+
+            entry_px = float(pos.get("entry_price") or 0.0)
+            cur_px_raw = (
+                live_extra.get("current_price")
+                if live_extra.get("current_price") is not None
+                else pos.get("current_price")
+            )
+            cur_px = float(cur_px_raw) if cur_px_raw is not None else None
+
+            upnl_raw = (
+                live_extra.get("floating_pnl_usd")
+                if live_extra.get("floating_pnl_usd") is not None
+                else pos.get("unrealized_pnl")
+            )
+            upnl_usd = round(float(upnl_raw), 2) if upnl_raw is not None else None
+            risk_amt = float(pos.get("risk_amount") or 0.0)
+            if upnl_usd is not None and risk_amt > 1e-6:
+                upnl_r: Optional[float] = round(upnl_usd / risk_amt, 4)
+            else:
+                upnl_r = None
+
+            swap_val = float(
+                live_extra.get("swap")
+                if live_extra.get("swap") is not None
+                else (pos.get("swap") or 0.0)
+            )
+            comm_val = float(
+                live_extra.get("commission")
+                if live_extra.get("commission") is not None
+                else (pos.get("commission") or 0.0)
+            )
+            broker_sym = str(
+                live_extra.get("broker_symbol")
+                or pos.get("broker_symbol")
+                or meta.get("broker_symbol")
+                or pos.get("ticker")
+                or ""
+            )
+
+            open_positions_out.append({
+                "position_id": pos_id,
+                "ticket": mt5_ticket if mt5_ticket > 0 else pos_id,
+                "symbol": str(pos.get("symbol") or pos.get("ticker") or ""),
+                "broker_symbol": broker_sym,
+                "direction": str(pos.get("direction") or "").upper(),
+                "volume": float(pos.get("lot_size") or 0.0),
+                "entry_price": entry_px,
+                "current_price": cur_px,
+                "sl": float(pos.get("current_sl") if pos.get("current_sl") is not None else (pos.get("initial_sl") or 0.0)),
+                "tp": float(pos.get("take_profit") or 0.0),
+                "floating_pnl_usd": upnl_usd,
+                "floating_pnl_r": upnl_r,
+                "swap": round(swap_val, 2),
+                "commission": round(comm_val, 2),
+                "opened_at_utc": pos.get("opened_at_utc"),
+            })
+
+        return {
+            "label": str(acc.get("label") or acc.get("name") or "account"),
+            "server": server,
+            "status": hb_status,
+            "mt5_connected": bool(mt5_conn),
+            "last_error": acc.get("last_error"),
+            "last_tick_utc": acc.get("last_tick_utc"),
+            "balance": balance_f,
+            "equity": equity_f,
+            "floating_pnl": floating_pnl_f,
+            "margin_free": margin_free_f,
+            "open_positions": open_positions_out,
+        }
+
+    def _get_last_scan_payload(self) -> Optional[Dict[str, Any]]:
+        if self._last_scan_summary is not None:
+            return dict(self._last_scan_summary)
+        for acc in self._account_runtimes:
+            db = acc.get("db")
+            if db is not None and callable(getattr(db, "get_latest_scan_run", None)):
+                try:
+                    latest = db.get_latest_scan_run()
+                    if isinstance(latest, dict):
+                        return {
+                            "timestamp_utc": latest.get("timestamp_utc"),
+                            "source": latest.get("source"),
+                            "status": latest.get("status"),
+                            "duration_sec": latest.get("duration_sec"),
+                            "symbols_loaded": latest.get("symbols_loaded"),
+                            "candidates_total": latest.get("candidates_total"),
+                            "candidates_passed": latest.get("candidates_passed"),
+                            "orders_opened": latest.get("orders_opened"),
+                            "error_message": latest.get("error_message"),
+                        }
+                except Exception:
+                    pass
+        return None
+
+    def get_live_state_snapshot(self, now_utc: Optional[datetime] = None) -> Dict[str, Any]:
+        """Формирует актуальный JSON-контракт live-снимка без блокировки RPyC."""
+        now_iso = _normalize_utc(now_utc).isoformat()
+        accounts_payload: Dict[str, Dict[str, Any]] = {}
+        for idx, acc in enumerate(self._account_runtimes):
+            name = str(acc.get("name") or f"account_{idx + 1}")
+            hb_status, mt5_conn = self._compute_account_hb_status(acc)
+            accounts_payload[name] = self._collect_account_live_metrics(acc, mt5_conn, hb_status)
+
+        return {
+            "updated_at_utc": now_iso,
+            "broker_type": self.broker_type,
+            "api_target": self._get_api_target(),
+            "last_scan": self._get_last_scan_payload(),
+            "accounts": accounts_payload,
+        }
+
+    def _write_live_state(self, now_utc: Optional[datetime] = None) -> Dict[str, Any]:
+        """Атомарно записывает reports/.live_state.json (temp-файл + os.replace)."""
+        payload = self.get_live_state_snapshot(now_utc=now_utc)
+        target = get_live_state_path(self.live_state_path)
+        parent = os.path.dirname(os.path.abspath(target))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{target}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+            os.replace(tmp_path, target)
+        except Exception as exc:
+            logger.warning("Could not write live state to %s: %s", target, exc)
+            try:
+                if os.path.exists(tmp_path):
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+        return payload
+
+    def _maybe_record_equity_snapshots(
+        self,
+        acc_events_by_name: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+        now_utc: Optional[datetime] = None,
+        live_payload: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        """
+        Записывает equity_snapshots в SQLite:
+        - периодически раз в EQUITY_SNAPSHOT_INTERVAL_MIN (по умолчанию 15 мин);
+        - принудительно сразу при открытии/закрытии сделки (ORDER_FILLED / LIMIT_FILLED / POSITION_CLOSED / REVERSAL_CLOSE).
+        """
+        now = _normalize_utc(now_utc)
+        now_m = time.monotonic()
+        trade_trigger_types = {"ORDER_FILLED", "LIMIT_FILLED", "POSITION_CLOSED", "REVERSAL_CLOSE"}
+        accounts_map = (live_payload or {}).get("accounts", {}) if isinstance(live_payload, dict) else {}
+        written = 0
+
+        for idx, acc in enumerate(self._account_runtimes):
+            db = acc.get("db")
+            if db is None or not callable(getattr(db, "record_equity_snapshot", None)):
+                continue
+            name = str(acc.get("name") or f"account_{idx + 1}")
+            ev_list = (acc_events_by_name or {}).get(name, [])
+            forced = any(
+                isinstance(e, dict) and str(e.get("type", "")).upper() in trade_trigger_types
+                for e in ev_list
+            )
+            last_m = acc.get("last_equity_snapshot_monotonic")
+            due = (last_m is None) or ((now_m - float(last_m)) >= self.equity_snapshot_interval_sec)
+            if not forced and not due:
+                continue
+
+            entry = accounts_map.get(name)
+            if not isinstance(entry, dict):
+                hb_status, mt5_conn = self._compute_account_hb_status(acc)
+                entry = self._collect_account_live_metrics(acc, mt5_conn, hb_status)
+
+            bal = entry.get("balance")
+            eq = entry.get("equity")
+            if bal is None:
+                continue
+            if eq is None:
+                eq = bal
+            try:
+                db.record_equity_snapshot(
+                    balance=float(bal),
+                    equity=float(eq),
+                    floating_pnl=entry.get("floating_pnl"),
+                    margin_free=entry.get("margin_free"),
+                    open_positions_count=len(entry.get("open_positions") or []),
+                    timestamp_utc=now,
+                )
+                acc["last_equity_snapshot_monotonic"] = now_m
+                written += 1
+            except Exception as exc:
+                logger.warning("Could not record equity_snapshot for [%s]: %s", name, exc)
+        return written
+
+    def _record_scan_run_all_dbs(
+        self,
+        *,
+        source: str,
+        status: str,
+        duration_sec: Optional[float] = None,
+        symbols_loaded: int = 0,
+        candidates_total: int = 0,
+        candidates_passed: int = 0,
+        orders_opened_by_acc: Optional[Dict[str, int]] = None,
+        total_orders_opened: int = 0,
+        error_message: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> None:
+        now = _normalize_utc(now_utc)
+        self._last_scan_summary = {
+            "timestamp_utc": now.isoformat(),
+            "source": str(source).strip().lower(),
+            "status": str(status).strip().lower(),
+            "duration_sec": round(float(duration_sec), 3) if duration_sec is not None else None,
+            "symbols_loaded": int(symbols_loaded),
+            "candidates_total": int(candidates_total),
+            "candidates_passed": int(candidates_passed),
+            "orders_opened": int(total_orders_opened),
+            "error_message": error_message,
+        }
+        seen_dbs: set = set()
+        for idx, acc in enumerate(self._account_runtimes):
+            db = acc.get("db")
+            if db is None or id(db) in seen_dbs or not callable(getattr(db, "record_scan_run", None)):
+                continue
+            seen_dbs.add(id(db))
+            name = str(acc.get("name") or f"account_{idx + 1}")
+            acc_opened = (
+                int(orders_opened_by_acc.get(name, 0))
+                if orders_opened_by_acc is not None
+                else int(total_orders_opened)
+            )
+            try:
+                db.record_scan_run(
+                    source=source,
+                    status=status,
+                    duration_sec=duration_sec,
+                    symbols_loaded=symbols_loaded,
+                    candidates_total=candidates_total,
+                    candidates_passed=candidates_passed,
+                    orders_opened=acc_opened,
+                    error_message=error_message,
+                    details=details,
+                    timestamp_utc=now,
+                )
+            except Exception as exc:
+                logger.warning("Could not record scan_run for [%s]: %s", name, exc)
+
+    def _check_bridge_status_transitions(self, now_utc: Optional[datetime] = None) -> None:
+        """
+        Отслеживает переходы состояния моста каждого профиля (ok <-> degraded) с антиспамом:
+        алерт в Telegram уходит строго 1 раз при переходе, без дублей на следующих тиках.
+        """
+        now = _normalize_utc(now_utc)
+        send_fn = getattr(self._telegram, "send_message", None) if self._telegram is not None else None
+
+        for idx, acc in enumerate(self._account_runtimes):
+            hb_status, mt5_conn = self._compute_account_hb_status(acc)
+            cur_state = "ok" if (hb_status == "ok" and mt5_conn) else "degraded"
+            prev_state = acc.get("last_notified_bridge_state")
+            label = str(acc.get("label") or acc.get("name") or f"account_{idx + 1}")
+            db = acc.get("db")
+
+            if prev_state is None:
+                acc["last_notified_bridge_state"] = cur_state
+                if cur_state == "ok":
+                    continue
+                # Профиль стартовал сразу в degraded — фиксируем 1 алерт и инцидент
+                err_txt = str(acc.get("last_error") or "Потеря связи с MT5 мостом")
+                acc["bridge_outages_today"] = int(acc.get("bridge_outages_today") or 0) + 1
+                if db is not None and callable(getattr(db, "log_event", None)):
+                    try:
+                        db.log_event(
+                            event_type="BRIDGE_DEGRADED",
+                            message=f"[{label}] Мост недоступен (degraded): {err_txt}",
+                            payload={"status": hb_status, "mt5_connected": mt5_conn, "error": err_txt},
+                            timestamp_utc=now,
+                        )
+                    except Exception:
+                        pass
+                if callable(send_fn):
+                    send_fn(
+                        f"⚠️ <b>Алерт моста MT5</b> | 🏷 <b>[{html.escape(label)}]</b>\n"
+                        f"Статус: <b>DEGRADED</b> (<code>{html.escape(hb_status)}</code>)\n"
+                        f"❌ Причина: <code>{html.escape(err_txt[:300])}</code>\n"
+                        f"🕒 Время: <code>{now.strftime('%Y-%m-%d %H:%M:%S UTC')}</code>",
+                        parse_mode="HTML",
+                    )
+                continue
+
+            if prev_state == cur_state:
+                continue
+
+            acc["last_notified_bridge_state"] = cur_state
+            if cur_state == "degraded":
+                err_txt = str(acc.get("last_error") or "Потеря связи с MT5 мостом")
+                acc["bridge_outages_today"] = int(acc.get("bridge_outages_today") or 0) + 1
+                if db is not None and callable(getattr(db, "log_event", None)):
+                    try:
+                        db.log_event(
+                            event_type="BRIDGE_DEGRADED",
+                            message=f"[{label}] Переход ok -> degraded: {err_txt}",
+                            payload={"status": hb_status, "mt5_connected": mt5_conn, "error": err_txt},
+                            timestamp_utc=now,
+                        )
+                    except Exception:
+                        pass
+                if callable(send_fn):
+                    send_fn(
+                        f"⚠️ <b>Деградация моста MT5</b> | 🏷 <b>[{html.escape(label)}]</b>\n"
+                        f"Переход: <code>ok → degraded</code>\n"
+                        f"❌ Причина: <code>{html.escape(err_txt[:300])}</code>\n"
+                        f"🕒 Время: <code>{now.strftime('%Y-%m-%d %H:%M:%S UTC')}</code>",
+                        parse_mode="HTML",
+                    )
+            else:
+                if db is not None and callable(getattr(db, "log_event", None)):
+                    try:
+                        db.log_event(
+                            event_type="BRIDGE_RECOVERED",
+                            message=f"[{label}] Переход degraded -> ok",
+                            payload={"status": "ok", "mt5_connected": True},
+                            timestamp_utc=now,
+                        )
+                    except Exception:
+                        pass
+                if callable(send_fn):
+                    send_fn(
+                        f"✅ <b>Мост MT5 восстановлен</b> | 🏷 <b>[{html.escape(label)}]</b>\n"
+                        f"Переход: <code>degraded → ok</code>\n"
+                        f"🕒 Время: <code>{now.strftime('%Y-%m-%d %H:%M:%S UTC')}</code>",
+                        parse_mode="HTML",
+                    )
+
+    def maybe_send_daily_report(self, now_utc: Optional[datetime] = None) -> bool:
+        """
+        Отправляет ежедневную сводку в Telegram раз в UTC-сутки в час DAILY_REPORT_UTC_HOUR (по умолчанию 21 UTC).
+        Дата последней отправки сохраняется в SQLite (bot_state.last_daily_report_date_utc),
+        чтобы рестарт контейнера не слал дубликат.
+        """
+        now = _normalize_utc(now_utc)
+        if now.hour < self.daily_report_utc_hour:
+            return False
+
+        today_str = now.strftime("%Y-%m-%d")
+        if self._last_daily_report_date_utc == today_str:
+            return False
+
+        # Проверяем сохранённую дату в БД (защита от дубля после рестарта)
+        for acc in self._account_runtimes:
+            db = acc.get("db")
+            if db is not None and callable(getattr(db, "get_state", None)):
+                try:
+                    saved = db.get_state("last_daily_report_date_utc")
+                    if saved == today_str:
+                        self._last_daily_report_date_utc = today_str
+                        return False
+                except Exception:
+                    pass
+
+        send_fn = getattr(self._telegram, "send_message", None) if self._telegram is not None else None
+        if not callable(send_fn):
+            return False
+
+        day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        lines = [
+            f"📅 <b>Ежедневная сводка Kronos Bot — {html.escape(today_str)} UTC</b>",
+        ]
+
+        total_incidents_all = 0
+        for idx, acc in enumerate(self._account_runtimes):
+            label = str(acc.get("label") or acc.get("name") or f"ACCOUNT {idx + 1}")
+            db = acc.get("db")
+            hb_status, mt5_conn = self._compute_account_hb_status(acc)
+            metrics = self._collect_account_live_metrics(acc, mt5_conn, hb_status)
+
+            closed_today: List[Dict[str, Any]] = []
+            incidents_today = 0
+            if db is not None:
+                if callable(getattr(db, "get_closed_positions", None)):
+                    try:
+                        closed_today = db.get_closed_positions(limit=None, since_utc=day_start, until_utc=now)
+                    except TypeError:
+                        closed_today = [
+                            p for p in (db.get_closed_positions(limit=200) or [])
+                            if str(p.get("closed_at_utc") or "") >= day_start.isoformat()
+                        ]
+                    except Exception:
+                        closed_today = []
+                if callable(getattr(db, "get_events", None)):
+                    try:
+                        evs = db.get_events(limit=500, event_type="BRIDGE_DEGRADED", since_utc=day_start, until_utc=now)
+                        incidents_today = len(evs)
+                    except TypeError:
+                        evs = db.get_events(limit=200, event_type="BRIDGE_DEGRADED")
+                        incidents_today = sum(
+                            1 for e in evs if str(e.get("timestamp_utc") or "") >= day_start.isoformat()
+                        )
+                    except Exception:
+                        incidents_today = int(acc.get("bridge_outages_today") or 0)
+            else:
+                incidents_today = int(acc.get("bridge_outages_today") or 0)
+
+            total_incidents_all += incidents_today
+            day_usd = round(sum(float(p.get("pnl_usd") or 0.0) for p in closed_today), 2)
+            day_r = round(sum(float(p.get("pnl_r") or 0.0) for p in closed_today), 2)
+            wins = sum(1 for p in closed_today if float(p.get("pnl_r") or 0.0) > 0.0)
+            losses = sum(1 for p in closed_today if float(p.get("pnl_r") or 0.0) < 0.0)
+
+            bal = metrics.get("balance")
+            eq = metrics.get("equity")
+            fpnl = metrics.get("floating_pnl")
+            open_pos = metrics.get("open_positions") or []
+
+            bal_s = f"${bal:,.2f}" if bal is not None else "N/A"
+            eq_s = f"${eq:,.2f}" if eq is not None else "N/A"
+            fpnl_s = f"{fpnl:+.2f}$" if fpnl is not None else "—"
+            icon = "🟢" if day_usd >= 0 else "🔴"
+
+            block = [
+                f"\n🏷 <b>[{html.escape(label)}]</b> ({html.escape(hb_status)})",
+                f"  {icon} Итог дня: <b>{day_usd:+.2f}$</b> (<b>{day_r:+.2f}R</b>) | Сделок: <b>{len(closed_today)}</b> (W:{wins}/L:{losses})",
+                f"  💰 Баланс: <code>{html.escape(bal_s)}</code> | Эквити: <code>{html.escape(eq_s)}</code> | Плавающий: <code>{html.escape(fpnl_s)}</code>",
+                f"  🌙 На ночь открыто: <b>{len(open_pos)}</b> | ⚠️ Инцидентов моста: <b>{incidents_today}</b>",
+            ]
+            for op in open_pos[:5]:
+                op_sym = html.escape(str(op.get("symbol") or "?"))
+                op_dir = html.escape(str(op.get("direction") or ""))
+                op_pnl = op.get("floating_pnl_usd")
+                op_pnl_s = f" ({op_pnl:+.2f}$)" if op_pnl is not None else ""
+                block.append(f"    • <b>{op_sym}</b> {op_dir} ({float(op.get('volume') or 0.0):.2f} lot){op_pnl_s}")
+            lines.extend(block)
+
+        lines.append(f"\n🛡 Всего инцидентов мостов за сутки: <b>{total_incidents_all}</b>")
+        ok = bool(send_fn("\n".join(lines), parse_mode="HTML"))
+        if ok:
+            self._last_daily_report_date_utc = today_str
+            for acc in self._account_runtimes:
+                db = acc.get("db")
+                if db is not None and callable(getattr(db, "set_state", None)):
+                    try:
+                        db.set_state("last_daily_report_date_utc", today_str, now_utc=now)
+                    except Exception:
+                        pass
+        return ok
+
+    def _send_healthchecks_ping_request(self, url: str) -> bool:
+        try:
+            resp = requests.get(url, timeout=5.0)
+            if not getattr(resp, "ok", True):
+                logger.warning(
+                    "[Healthchecks] Dead Man's Switch ping returned HTTP %s",
+                    getattr(resp, "status_code", "?"),
+                )
+                return False
+            return True
+        except Exception as exc:
+            logger.warning("[Healthchecks] Dead Man's Switch ping failed: %s", exc)
+            return False
+
+    def maybe_ping_healthchecks(
+        self,
+        now_monotonic: Optional[float] = None,
+        now_utc: Optional[datetime] = None,
+        blocking: bool = False,
+    ) -> bool:
+        """
+        Внешний Dead Man's Switch (HEALTHCHECKS_PING_URL):
+        раз в 5 минут (300с), если check_trader_heartbeat() == True, выполняет неблокирующий HTTP GET (timeout=5s).
+        Сетевые ошибки/таймауты только логируются в WARNING и никогда не роняют тик.
+        """
+        url = (self.healthchecks_ping_url or "").strip()
+        if not url:
+            return False
+
+        now_m = time.monotonic() if now_monotonic is None else float(now_monotonic)
+        with self._healthchecks_lock:
+            if (
+                self._last_healthchecks_ping_at is not None
+                and (now_m - self._last_healthchecks_ping_at) < self.healthchecks_ping_interval_sec
+            ):
+                return False
+
+            if not check_trader_heartbeat(self.heartbeat_path, now_utc=now_utc):
+                return False
+
+            self._last_healthchecks_ping_at = now_m
+
+        if blocking:
+            return self._send_healthchecks_ping_request(url)
+
+        t = threading.Thread(
+            target=self._send_healthchecks_ping_request,
+            args=(url,),
+            name="HealthchecksPing",
+            daemon=True,
+        )
+        t.start()
+        return True
+
     def _write_heartbeat(self) -> None:
         """Атомарно записывает JSON heartbeat (temp-файл + os.replace) со статусом каждого профиля."""
         target = get_heartbeat_path(self.heartbeat_path)
@@ -1085,16 +1749,7 @@ class AutonomousRunner:
 
         for idx, acc in enumerate(self._account_runtimes):
             name = str(acc.get("name") or f"account_{idx + 1}")
-            mt5_conn = self._is_account_mt5_connected(acc)
-            raw_tick_status = acc.get("tick_status")
-            if raw_tick_status in ("ok", "degraded", "error"):
-                hb_status = raw_tick_status
-                if hb_status == "ok" and not mt5_conn:
-                    hb_status = "degraded"
-            elif acc.get("status") == "degraded" or acc.get("trade_manager") is None:
-                hb_status = "degraded"
-            else:
-                hb_status = "ok" if mt5_conn else "degraded"
+            hb_status, mt5_conn = self._compute_account_hb_status(acc)
 
             accounts_payload[name] = {
                 "label": str(acc.get("label") or name),
@@ -1170,15 +1825,18 @@ class AutonomousRunner:
         """Run a single Contour 2 execution tick across all configured accounts."""
         self._ensure_components()
         all_events: List[Dict[str, Any]] = []
+        acc_events_by_name: Dict[str, List[Dict[str, Any]]] = {}
         multi = len(self._account_runtimes) > 1
         any_ok = False
 
         try:
             if not multi:
-                for acc in self._account_runtimes:
+                for idx, acc in enumerate(self._account_runtimes):
+                    name = str(acc.get("name") or f"account_{idx + 1}")
                     ok, evs = self._execute_single_account_tick(acc, multi=False, tick_lock=None)
                     if ok:
                         any_ok = True
+                    acc_events_by_name[name] = evs
                     all_events.extend(evs)
             else:
                 executor = self._get_tick_executor(len(self._account_runtimes))
@@ -1210,13 +1868,15 @@ class AutonomousRunner:
                         timeout=timeout_sec,
                         return_when=concurrent.futures.ALL_COMPLETED,
                     )
-                    for acc, fut in submitted:
-                        lbl = acc.get("label") or acc.get("name") or "account"
+                    for idx, (acc, fut) in enumerate(submitted):
+                        name = str(acc.get("name") or f"account_{idx + 1}")
+                        lbl = acc.get("label") or name
                         if fut.done():
                             try:
                                 ok, evs = fut.result()
                                 if ok:
                                     any_ok = True
+                                acc_events_by_name[name] = evs
                                 all_events.extend(evs)
                             except Exception as exc:
                                 tag = f"Tick [{lbl}]"
@@ -1237,17 +1897,68 @@ class AutonomousRunner:
                 self._last_tick_ok_utc = datetime.now(timezone.utc)
             return all_events
         finally:
+            tick_now = datetime.now(timezone.utc)
             try:
                 self._write_heartbeat()
             except Exception as exc:
                 logger.debug("Heartbeat update skipped due to error: %s", exc)
+            live_payload = None
+            try:
+                live_payload = self._write_live_state(now_utc=tick_now)
+            except Exception as exc:
+                logger.debug("Live state update skipped due to error: %s", exc)
+            try:
+                self._maybe_record_equity_snapshots(
+                    acc_events_by_name=acc_events_by_name,
+                    now_utc=tick_now,
+                    live_payload=live_payload,
+                )
+            except Exception as exc:
+                logger.debug("Equity snapshot recording skipped due to error: %s", exc)
+            try:
+                self._check_bridge_status_transitions(now_utc=tick_now)
+            except Exception as exc:
+                logger.debug("Bridge status transition check skipped due to error: %s", exc)
+            try:
+                self.maybe_ping_healthchecks(now_utc=tick_now, blocking=False)
+            except Exception as exc:
+                logger.debug("Healthchecks ping skipped due to error: %s", exc)
 
     def run_scan(self, force_scan: bool = False) -> Dict[str, Any]:
         """Run ONE single Contour 1 AI scan and dispatch identical signals to all accounts (1% / 2%)."""
         self._ensure_components()
-        scan_result = self.fetch_ai_signals(force_scan=force_scan)
+        t0 = time.monotonic()
+        scan_source = self._get_scan_source()
+        self._last_modal_symbols_loaded = 0
+
+        try:
+            scan_result = self.fetch_ai_signals(force_scan=force_scan)
+        except Exception as exc:
+            dur = time.monotonic() - t0
+            self._record_scan_run_all_dbs(
+                source=scan_source,
+                status="error",
+                duration_sec=dur,
+                symbols_loaded=self._last_modal_symbols_loaded,
+                error_message=str(exc),
+                details={"force_scan": bool(force_scan)},
+            )
+            try:
+                self._write_live_state()
+            except Exception:
+                pass
+            raise
+
         self._last_scan_ok_utc = datetime.now(timezone.utc)
         signals = scan_result.get("signals", []) if isinstance(scan_result, dict) else []
+
+        is_skipped = bool(
+            isinstance(scan_result, dict)
+            and (
+                str(scan_result.get("status", "")).strip().lower() == "skipped"
+                or bool(scan_result.get("skipped", False))
+            )
+        )
 
         multi = len(self._account_runtimes) > 1
         logger.info(
@@ -1256,7 +1967,12 @@ class AutonomousRunner:
             len(self._account_runtimes),
         )
         all_trade_events: List[Dict[str, Any]] = []
-        for acc in self._account_runtimes:
+        acc_events_by_name: Dict[str, List[Dict[str, Any]]] = {}
+        orders_opened_by_acc: Dict[str, int] = {}
+        open_event_types = {"ORDER_PLACED", "ORDER_FILLED"}
+
+        for idx, acc in enumerate(self._account_runtimes):
+            name = str(acc.get("name") or f"account_{idx + 1}")
             lbl = acc["label"] if multi else None
             tm = acc.get("trade_manager")
             if tm is None:
@@ -1266,14 +1982,23 @@ class AutonomousRunner:
                     acc.get("status", "degraded"),
                     acc.get("last_error") or "unavailable",
                 )
+                orders_opened_by_acc[name] = 0
                 continue
             try:
                 ev = tm.process_ai_signals(signals)
                 self._emit_events(ev, account_label=lbl)
+                ev_list: List[Dict[str, Any]] = []
                 if isinstance(ev, list):
-                    all_trade_events.extend(ev)
+                    ev_list = ev
                 elif isinstance(ev, dict) and isinstance(ev.get("events"), list):
-                    all_trade_events.extend(ev["events"])
+                    ev_list = ev["events"]
+                acc_events_by_name[name] = ev_list
+                orders_opened_by_acc[name] = sum(
+                    1
+                    for e in ev_list
+                    if isinstance(e, dict) and str(e.get("type", "")).upper() in open_event_types
+                )
+                all_trade_events.extend(ev_list)
             except Exception as exc:
                 tag = f"AI-Dispatch [{lbl}]" if lbl else "AI-Dispatch"
                 self._last_error = f"[{tag}] {exc}"
@@ -1282,6 +2007,59 @@ class AutonomousRunner:
                     self._telegram.send_error_alert(component=tag, error=exc, cooldown_sec=120.0)
                 if not multi:
                     raise
+
+        dur = time.monotonic() - t0
+        symbols_loaded = int(
+            (scan_result.get("scanned_pairs_count") if isinstance(scan_result, dict) else 0)
+            or self._last_modal_symbols_loaded
+            or len(signals)
+        )
+        candidates_total = int(
+            (scan_result.get("candidates_total") if isinstance(scan_result, dict) else None)
+            if isinstance(scan_result, dict) and scan_result.get("candidates_total") is not None
+            else len(signals)
+        )
+        actionable_cnt = int(scan_result.get("actionable_signals_count", 0) or 0) if isinstance(scan_result, dict) else 0
+        waiting_cnt = int(scan_result.get("waiting_signals_count", 0) or 0) if isinstance(scan_result, dict) else 0
+        candidates_passed = actionable_cnt + waiting_cnt
+        if candidates_passed == 0 and signals:
+            candidates_passed = sum(
+                1
+                for s in signals
+                if isinstance(s, dict) and str(s.get("action", "")).upper() in ("LONG", "SHORT", "WAIT_PULLBACK")
+            )
+        total_orders_opened = sum(orders_opened_by_acc.values())
+        skip_reason = (
+            str(scan_result.get("reason") or scan_result.get("message") or "SKIPPED")
+            if is_skipped and isinstance(scan_result, dict)
+            else None
+        )
+        self._record_scan_run_all_dbs(
+            source=scan_source,
+            status="skipped" if is_skipped else "ok",
+            duration_sec=dur,
+            symbols_loaded=symbols_loaded,
+            candidates_total=candidates_total,
+            candidates_passed=candidates_passed,
+            orders_opened_by_acc=orders_opened_by_acc,
+            total_orders_opened=total_orders_opened,
+            error_message=skip_reason,
+            details={
+                "force_scan": bool(force_scan),
+                "gpu": scan_result.get("gpu") if isinstance(scan_result, dict) else None,
+                "actionable": actionable_cnt,
+                "waiting": waiting_cnt,
+                "orders_opened_by_account": orders_opened_by_acc,
+            },
+        )
+        try:
+            live_payload = self._write_live_state()
+            self._maybe_record_equity_snapshots(
+                acc_events_by_name=acc_events_by_name,
+                live_payload=live_payload,
+            )
+        except Exception:
+            pass
 
         # Отправляем краткую сводку скана на телефон (чтобы всегда видеть, что скан прошёл успешно)
         if self._telegram is not None and isinstance(scan_result, dict):
@@ -1486,8 +2264,37 @@ class AutonomousRunner:
                             self._scan_thread.start()
                         else:
                             logger.debug("AI scan already in progress; skipping duplicate launch for slot %s", slot)
+                    elif (
+                        not trigger
+                        and now_scan_utc.hour in self.scheduler.scan_hours
+                        and now_scan_utc.minute < AI_SCAN_WINDOW_MINUTES
+                        and (now_scan_utc.minute >= 1 or now_scan_utc.second >= AI_SCAN_SECOND_UTC)
+                        and self.scheduler.last_scan_slot != slot
+                        and slot not in self._skipped_scan_slots_logged
+                    ):
+                        allowed, sess_name, block_reason = is_tradable_session(
+                            now_utc=now_scan_utc,
+                            block_weekend=config.BLOCK_WEEKEND,
+                            block_rollover=config.BLOCK_ROLLOVER,
+                        )
+                        if not allowed:
+                            self._skipped_scan_slots_logged.add(slot)
+                            self._record_scan_run_all_dbs(
+                                source=self._get_scan_source(),
+                                status="skipped",
+                                duration_sec=0.0,
+                                error_message=str(block_reason or sess_name or "SESSION_BLOCKED"),
+                                details={"slot": slot, "session": sess_name},
+                                now_utc=now_scan_utc,
+                            )
                 except Exception as exc:
                     logger.error("Error scheduling Contour 1 AI scan: %s", exc, exc_info=True)
+
+                # Daily summary report (once per UTC day at DAILY_REPORT_UTC_HOUR)
+                try:
+                    self.maybe_send_daily_report(now_utc=datetime.now(timezone.utc))
+                except Exception as exc:
+                    logger.error("Error sending daily summary report: %s", exc, exc_info=True)
 
                 elapsed = time.monotonic() - loop_start
                 sleep_for = max(1.0, self.tick_interval_sec - elapsed)

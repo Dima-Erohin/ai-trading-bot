@@ -126,6 +126,7 @@ class TradeDatabase:
         self,
         db_path: Optional[Union[str, Path]] = None,
         initial_balance: float = DEFAULT_INITIAL_BALANCE,
+        account_profile: Optional[str] = None,
     ) -> None:
         if db_path is None:
             resolved = config.get_default_db_path("paper")
@@ -140,6 +141,9 @@ class TradeDatabase:
         self._initial_balance = float(initial_balance)
         if self._initial_balance <= 0.0:
             raise ValueError("initial_balance must be positive")
+        self.account_profile: Optional[str] = (
+            str(account_profile).strip() if account_profile and str(account_profile).strip() else None
+        )
 
         self._lock = threading.RLock()
         self._tx_depth = 0
@@ -155,7 +159,7 @@ class TradeDatabase:
     def _init_pragmas_and_schema(self) -> None:
         with self._lock:
             self._conn.execute("PRAGMA foreign_keys = ON;")
-            self._conn.execute("PRAGMA busy_timeout = 30000;")
+            self._conn.execute("PRAGMA busy_timeout = 5000;")
             if not self._is_memory:
                 self._conn.execute("PRAGMA journal_mode = WAL;")
                 self._conn.execute("PRAGMA synchronous = FULL;")
@@ -283,10 +287,41 @@ class TradeDatabase:
                 CREATE INDEX IF NOT EXISTS idx_signal_audit_timestamp ON signal_audit(timestamp_utc);
                 CREATE INDEX IF NOT EXISTS idx_signal_audit_symbol ON signal_audit(symbol);
                 CREATE INDEX IF NOT EXISTS idx_signal_audit_decision ON signal_audit(decision);
+
+                CREATE TABLE IF NOT EXISTS equity_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp_utc TEXT NOT NULL,
+                    balance REAL NOT NULL,
+                    equity REAL NOT NULL,
+                    floating_pnl REAL NOT NULL DEFAULT 0.0,
+                    margin_free REAL,
+                    open_positions_count INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_equity_snapshots_timestamp ON equity_snapshots(timestamp_utc);
+
+                CREATE TABLE IF NOT EXISTS scan_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp_utc TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    duration_sec REAL,
+                    symbols_loaded INTEGER NOT NULL DEFAULT 0,
+                    candidates_total INTEGER NOT NULL DEFAULT 0,
+                    candidates_passed INTEGER NOT NULL DEFAULT 0,
+                    orders_opened INTEGER NOT NULL DEFAULT 0,
+                    error_message TEXT,
+                    details_json TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_scan_runs_timestamp ON scan_runs(timestamp_utc);
+                CREATE INDEX IF NOT EXISTS idx_scan_runs_status ON scan_runs(status);
                 """
             )
             # Безопасная идемпотентная миграция старых БД для поддержки CLOSED_PENDING_HISTORY
             self._migrate_positions_status_check()
+            # Безопасная идемпотентная миграция новых колонок отчётности в positions
+            self._migrate_positions_columns()
 
             # Защита от дублирования позиции на один order_id (мягкая миграция для старых БД)
             try:
@@ -296,7 +331,7 @@ class TradeDatabase:
                 )
             except sqlite3.IntegrityError:
                 logger.warning("В существующей БД обнаружены дублирующиеся positions.order_id; уникальный индекс пропущен.")
-            self._conn.execute("PRAGMA user_version = 3;")
+            self._conn.execute("PRAGMA user_version = 4;")
 
             with self.transaction():
                 now_iso = _format_utc()
@@ -395,6 +430,33 @@ class TradeDatabase:
         finally:
             self._conn.execute("PRAGMA foreign_keys = ON;")
 
+    def _migrate_positions_columns(self) -> None:
+        """
+        Идемпотентная миграция новых колонок отчётности в positions для существующих БД:
+        account_profile, broker_symbol, commission, swap, slippage_pips.
+        """
+        existing_cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(positions)").fetchall()
+        }
+        migrations = (
+            ("account_profile", "TEXT"),
+            ("broker_symbol", "TEXT"),
+            ("commission", "REAL NOT NULL DEFAULT 0.0"),
+            ("swap", "REAL NOT NULL DEFAULT 0.0"),
+            ("slippage_pips", "REAL NOT NULL DEFAULT 0.0"),
+        )
+        added: List[str] = []
+        for col_name, col_ddl in migrations:
+            if col_name not in existing_cols:
+                self._conn.execute(f"ALTER TABLE positions ADD COLUMN {col_name} {col_ddl};")
+                added.append(col_name)
+        if added:
+            logger.info(
+                "[TradeDatabase] Мигрирована таблица positions: добавлены колонки %s.",
+                ", ".join(added),
+            )
+
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         """
@@ -463,11 +525,24 @@ class TradeDatabase:
         d["meta"] = _deserialize_json_field(d.get("meta_json"))
         return d
 
-    @staticmethod
-    def _position_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    def _position_row_to_dict(self, row: sqlite3.Row) -> Dict[str, Any]:
         d = dict(row)
         d["breakeven_moved"] = bool(d.get("breakeven_moved", 0))
-        d["meta"] = _deserialize_json_field(d.get("meta_json"))
+        meta = _deserialize_json_field(d.get("meta_json"))
+        d["meta"] = meta
+        meta_dict = meta if isinstance(meta, dict) else {}
+        if not d.get("account_profile"):
+            d["account_profile"] = meta_dict.get("account_profile") or self.account_profile
+        if not d.get("broker_symbol"):
+            d["broker_symbol"] = meta_dict.get("broker_symbol") or d.get("ticker")
+        d["commission"] = float(d.get("commission") or 0.0)
+        d["swap"] = float(d.get("swap") or 0.0)
+        raw_slip = d.get("slippage_pips")
+        if raw_slip is None or (float(raw_slip) == 0.0 and meta_dict.get("slippage_pips") is not None):
+            d["slippage_pips"] = float(meta_dict.get("slippage_pips") or 0.0)
+        else:
+            d["slippage_pips"] = float(raw_slip)
+        d["close_reason"] = d.get("exit_reason")
         return d
 
     @staticmethod
@@ -778,6 +853,11 @@ class TradeDatabase:
         opened_at_utc: Optional[Union[datetime, str]] = None,
         meta: Optional[Any] = None,
         meta_json: Optional[str] = None,
+        account_profile: Optional[str] = None,
+        broker_symbol: Optional[str] = None,
+        commission: Optional[float] = None,
+        swap: Optional[float] = None,
+        slippage_pips: Optional[float] = None,
     ) -> int:
         """Создает торговую позицию и возвращает ее ID."""
         norm_dir = _normalize_direction(direction)
@@ -785,6 +865,22 @@ class TradeDatabase:
         opened_iso = _format_utc(opened_at_utc)
         sl_curr = float(initial_sl) if current_sl is None else float(current_sl)
         meta_str = _serialize_json_field(meta, meta_json)
+        meta_parsed = _deserialize_json_field(meta_str)
+        meta_dict = meta_parsed if isinstance(meta_parsed, dict) else {}
+
+        eff_profile = (
+            str(account_profile).strip()
+            if account_profile and str(account_profile).strip()
+            else (meta_dict.get("account_profile") or self.account_profile)
+        )
+        eff_broker_sym = (
+            str(broker_symbol).strip()
+            if broker_symbol and str(broker_symbol).strip()
+            else str(meta_dict.get("broker_symbol") or ticker)
+        )
+        eff_commission = float(commission if commission is not None else (meta_dict.get("commission") or 0.0))
+        eff_swap = float(swap if swap is not None else (meta_dict.get("swap") or 0.0))
+        eff_slippage = float(slippage_pips if slippage_pips is not None else (meta_dict.get("slippage_pips") or 0.0))
 
         with self.transaction():
             cur = self._conn.execute(
@@ -793,8 +889,9 @@ class TradeDatabase:
                     order_id, ticker, symbol, direction, status,
                     entry_price, initial_sl, current_sl, take_profit,
                     lot_size, risk_amount, risk_pips, spread_pips,
-                    breakeven_moved, opened_at_utc, meta_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    breakeven_moved, opened_at_utc, meta_json,
+                    account_profile, broker_symbol, commission, swap, slippage_pips
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     None if order_id is None else int(order_id),
@@ -813,6 +910,11 @@ class TradeDatabase:
                     1 if bool(breakeven_moved) else 0,
                     opened_iso,
                     meta_str,
+                    eff_profile,
+                    eff_broker_sym,
+                    eff_commission,
+                    eff_swap,
+                    eff_slippage,
                 ),
             )
             return int(cur.lastrowid)
@@ -869,19 +971,36 @@ class TradeDatabase:
                 )
             return cur.rowcount > 0
 
-    def get_closed_positions(self, limit: Optional[int] = 100) -> List[Dict[str, Any]]:
-        """Возвращает закрытые позиции в обратном хронологическом порядке."""
+    def get_closed_positions(
+        self,
+        limit: Optional[int] = 100,
+        since_utc: Optional[Union[datetime, str]] = None,
+        until_utc: Optional[Union[datetime, str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Возвращает закрытые позиции в обратном хронологическом порядке с опциональным фильтром по времени."""
+        clauses = ["status = 'CLOSED'"]
+        params: List[Any] = []
+        if since_utc is not None:
+            clauses.append("closed_at_utc >= ?")
+            params.append(_format_utc(since_utc))
+        if until_utc is not None:
+            clauses.append("closed_at_utc <= ?")
+            params.append(_format_utc(until_utc))
+        where_sql = " AND ".join(clauses)
+
         with self._lock:
             if limit is None:
                 rows = self._conn.execute(
-                    "SELECT * FROM positions WHERE status = 'CLOSED' ORDER BY closed_at_utc DESC, id DESC"
+                    f"SELECT * FROM positions WHERE {where_sql} ORDER BY closed_at_utc DESC, id DESC",
+                    params,
                 ).fetchall()
             elif int(limit) <= 0:
                 return []
             else:
+                params.append(int(limit))
                 rows = self._conn.execute(
-                    "SELECT * FROM positions WHERE status = 'CLOSED' ORDER BY closed_at_utc DESC, id DESC LIMIT ?",
-                    (int(limit),),
+                    f"SELECT * FROM positions WHERE {where_sql} ORDER BY closed_at_utc DESC, id DESC LIMIT ?",
+                    params,
                 ).fetchall()
             return [self._position_row_to_dict(r) for r in rows]
 
@@ -973,31 +1092,56 @@ class TradeDatabase:
         pnl_r: float,
         pnl_usd: float,
         closed_at_utc: Optional[Union[datetime, str]] = None,
+        commission: Optional[float] = None,
+        swap: Optional[float] = None,
+        slippage_pips: Optional[float] = None,
+        broker_symbol: Optional[str] = None,
+        account_profile: Optional[str] = None,
     ) -> bool:
-        """Закрывает открытую позицию и фиксирует финансовый результат."""
+        """Закрывает открытую позицию и фиксирует финансовый результат (включая commission/swap/slippage)."""
         closed_iso = _format_utc(closed_at_utc)
+        fields = [
+            "status = 'CLOSED'",
+            "closed_at_utc = ?",
+            "exit_price = ?",
+            "exit_reason = ?",
+            "pnl_pips = ?",
+            "pnl_r = ?",
+            "pnl_usd = ?",
+        ]
+        params: List[Any] = [
+            closed_iso,
+            float(exit_price),
+            str(exit_reason),
+            float(pnl_pips),
+            float(pnl_r),
+            float(pnl_usd),
+        ]
+        if commission is not None:
+            fields.append("commission = ?")
+            params.append(float(commission))
+        if swap is not None:
+            fields.append("swap = ?")
+            params.append(float(swap))
+        if slippage_pips is not None:
+            fields.append("slippage_pips = ?")
+            params.append(float(slippage_pips))
+        if broker_symbol is not None:
+            fields.append("broker_symbol = ?")
+            params.append(str(broker_symbol))
+        if account_profile is not None:
+            fields.append("account_profile = ?")
+            params.append(str(account_profile))
+        params.append(int(pos_id))
+
         with self.transaction():
             cur = self._conn.execute(
-                """
+                f"""
                 UPDATE positions
-                SET status = 'CLOSED',
-                    closed_at_utc = ?,
-                    exit_price = ?,
-                    exit_reason = ?,
-                    pnl_pips = ?,
-                    pnl_r = ?,
-                    pnl_usd = ?
+                SET {', '.join(fields)}
                 WHERE id = ? AND status IN ('OPEN', 'CLOSED_PENDING_HISTORY')
                 """,
-                (
-                    closed_iso,
-                    float(exit_price),
-                    str(exit_reason),
-                    float(pnl_pips),
-                    float(pnl_r),
-                    float(pnl_usd),
-                    int(pos_id),
-                ),
+                params,
             )
             return cur.rowcount > 0
 
@@ -1038,6 +1182,8 @@ class TradeDatabase:
         limit: int = 100,
         event_type: Optional[str] = None,
         ticker: Optional[str] = None,
+        since_utc: Optional[Union[datetime, str]] = None,
+        until_utc: Optional[Union[datetime, str]] = None,
     ) -> List[Dict[str, Any]]:
         """Возвращает последние записи журнала событий с опциональной фильтрацией."""
         clauses: List[str] = []
@@ -1048,6 +1194,12 @@ class TradeDatabase:
         if ticker is not None:
             clauses.append("ticker = ?")
             params.append(str(ticker))
+        if since_utc is not None:
+            clauses.append("timestamp_utc >= ?")
+            params.append(_format_utc(since_utc))
+        if until_utc is not None:
+            clauses.append("timestamp_utc <= ?")
+            params.append(_format_utc(until_utc))
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         sql = f"SELECT * FROM events_log {where_sql} ORDER BY id DESC LIMIT ?"
@@ -1060,17 +1212,48 @@ class TradeDatabase:
     def get_performance_stats(self) -> Dict[str, Any]:
         """
         Вычисляет агрегированную статистику по всем закрытым сделкам в хронологическом порядке:
-        total_trades, wins, losses, win_rate_pct, profit_factor, total_r, total_pnl_usd, max_drawdown_r.
+        total_trades, wins, losses, win_rate_pct, profit_factor, total_r, total_pnl_usd,
+        max_drawdown_r, max_drawdown_pct, max_drawdown_usd, avg_spread_pips, avg_slippage_pips,
+        total_commission, total_swap.
         """
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT pnl_r, pnl_usd
+                SELECT pnl_r, pnl_usd, spread_pips, slippage_pips, commission, swap, meta_json
                 FROM positions
                 WHERE status = 'CLOSED'
                 ORDER BY closed_at_utc ASC, id ASC
                 """
             ).fetchall()
+            eq_rows = self._conn.execute(
+                """
+                SELECT equity
+                FROM equity_snapshots
+                ORDER BY timestamp_utc ASC, id ASC
+                """
+            ).fetchall()
+            acc_row = self._conn.execute(
+                "SELECT initial_balance FROM account_state WHERE id = 1"
+            ).fetchone()
+
+        initial_bal = float(acc_row["initial_balance"]) if acc_row is not None else self._initial_balance
+
+        # Max DD in % and USD from equity_snapshots (if >= 2 points)
+        max_dd_pct = 0.0
+        max_dd_usd = 0.0
+        if len(eq_rows) >= 2:
+            peak_eq = float(eq_rows[0]["equity"] or 0.0)
+            for er in eq_rows:
+                eq_val = float(er["equity"] or 0.0)
+                if eq_val > peak_eq:
+                    peak_eq = eq_val
+                if peak_eq > 0.0:
+                    dd_usd = peak_eq - eq_val
+                    dd_pct = (dd_usd / peak_eq) * 100.0
+                    if dd_usd > max_dd_usd:
+                        max_dd_usd = dd_usd
+                    if dd_pct > max_dd_pct:
+                        max_dd_pct = dd_pct
 
         total_trades = len(rows)
         if total_trades == 0:
@@ -1084,10 +1267,30 @@ class TradeDatabase:
                 "total_r": 0.0,
                 "total_pnl_usd": 0.0,
                 "max_drawdown_r": 0.0,
+                "max_drawdown_pct": round(max_dd_pct, 2),
+                "max_drawdown_usd": round(max_dd_usd, 2),
+                "avg_spread_pips": 0.0,
+                "avg_slippage_pips": 0.0,
+                "total_commission": 0.0,
+                "total_swap": 0.0,
             }
 
         r_vals = [float(r["pnl_r"] or 0.0) for r in rows]
         usd_vals = [float(r["pnl_usd"] or 0.0) for r in rows]
+        spread_vals = [float(r["spread_pips"] or 0.0) for r in rows]
+        slip_vals: List[float] = []
+        for r in rows:
+            raw_slip = r["slippage_pips"]
+            if raw_slip is not None and float(raw_slip) != 0.0:
+                slip_vals.append(float(raw_slip))
+            else:
+                meta = _deserialize_json_field(r["meta_json"])
+                if isinstance(meta, dict) and meta.get("slippage_pips") is not None:
+                    slip_vals.append(float(meta["slippage_pips"]))
+                else:
+                    slip_vals.append(0.0)
+        comm_vals = [float(r["commission"] or 0.0) for r in rows]
+        swap_vals = [float(r["swap"] or 0.0) for r in rows]
 
         wins = sum(1 for r in r_vals if r > 0.0)
         losses = sum(1 for r in r_vals if r < 0.0)
@@ -1114,16 +1317,31 @@ class TradeDatabase:
         total_r = round(sum(r_vals), 4)
         total_pnl_usd = round(sum(usd_vals), 2)
 
-        equity = 0.0
-        peak = 0.0
-        max_dd = 0.0
+        equity_r = 0.0
+        peak_r = 0.0
+        max_dd_r = 0.0
         for r in r_vals:
-            equity += r
-            if equity > peak:
-                peak = equity
-            dd = peak - equity
-            if dd > max_dd:
-                max_dd = dd
+            equity_r += r
+            if equity_r > peak_r:
+                peak_r = equity_r
+            dd = peak_r - equity_r
+            if dd > max_dd_r:
+                max_dd_r = dd
+
+        if len(eq_rows) < 2:
+            curve_eq = initial_bal
+            curve_peak = initial_bal
+            for u in usd_vals:
+                curve_eq += u
+                if curve_eq > curve_peak:
+                    curve_peak = curve_eq
+                if curve_peak > 0.0:
+                    dd_u = curve_peak - curve_eq
+                    dd_p = (dd_u / curve_peak) * 100.0
+                    if dd_u > max_dd_usd:
+                        max_dd_usd = dd_u
+                    if dd_p > max_dd_pct:
+                        max_dd_pct = dd_p
 
         return {
             "total_trades": total_trades,
@@ -1134,8 +1352,167 @@ class TradeDatabase:
             "profit_factor": profit_factor,
             "total_r": total_r,
             "total_pnl_usd": total_pnl_usd,
-            "max_drawdown_r": round(max_dd, 4),
+            "max_drawdown_r": round(max_dd_r, 4),
+            "max_drawdown_pct": round(max_dd_pct, 2),
+            "max_drawdown_usd": round(max_dd_usd, 2),
+            "avg_spread_pips": round(sum(spread_vals) / total_trades, 2),
+            "avg_slippage_pips": round(sum(slip_vals) / total_trades, 2),
+            "total_commission": round(sum(comm_vals), 2),
+            "total_swap": round(sum(swap_vals), 2),
         }
+
+    # ------------------------------------------------------------------
+    # Equity Snapshots (Stage 1: equity curve & drawdown reporting)
+    # ------------------------------------------------------------------
+
+    def record_equity_snapshot(
+        self,
+        balance: float,
+        equity: float,
+        floating_pnl: Optional[float] = None,
+        margin_free: Optional[float] = None,
+        open_positions_count: int = 0,
+        timestamp_utc: Optional[Union[datetime, str]] = None,
+    ) -> int:
+        """Сохраняет точку кривой эквити в таблицу equity_snapshots и возвращает её ID."""
+        bal = float(balance)
+        eq = float(equity)
+        fpnl = round(eq - bal, 2) if floating_pnl is None else round(float(floating_pnl), 2)
+        mfree = None if margin_free is None else round(float(margin_free), 2)
+        ts_iso = _format_utc(timestamp_utc)
+        with self.transaction():
+            cur = self._conn.execute(
+                """
+                INSERT INTO equity_snapshots (
+                    timestamp_utc, balance, equity, floating_pnl, margin_free, open_positions_count
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (ts_iso, bal, eq, fpnl, mfree, max(0, int(open_positions_count))),
+            )
+            return int(cur.lastrowid)
+
+    def get_equity_snapshots(
+        self,
+        limit: Optional[int] = None,
+        since_utc: Optional[Union[datetime, str]] = None,
+        until_utc: Optional[Union[datetime, str]] = None,
+    ) -> List[Dict[str, Any]]:
+        """
+        Возвращает снимки эквити в хронологическом порядке (старые -> новые).
+        При задании limit возвращает последние `limit` снимков (также в хронологическом порядке).
+        """
+        clauses: List[str] = []
+        params: List[Any] = []
+        if since_utc is not None:
+            clauses.append("timestamp_utc >= ?")
+            params.append(_format_utc(since_utc))
+        if until_utc is not None:
+            clauses.append("timestamp_utc <= ?")
+            params.append(_format_utc(until_utc))
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+        with self._lock:
+            if limit is None:
+                rows = self._conn.execute(
+                    f"SELECT * FROM equity_snapshots {where_sql} ORDER BY timestamp_utc ASC, id ASC",
+                    params,
+                ).fetchall()
+                return [dict(r) for r in rows]
+            if int(limit) <= 0:
+                return []
+            params.append(int(limit))
+            rows = self._conn.execute(
+                f"SELECT * FROM equity_snapshots {where_sql} ORDER BY timestamp_utc DESC, id DESC LIMIT ?",
+                params,
+            ).fetchall()
+            return [dict(r) for r in reversed(rows)]
+
+    def get_latest_equity_snapshot(self) -> Optional[Dict[str, Any]]:
+        """Возвращает последний снимок из equity_snapshots или None."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM equity_snapshots ORDER BY timestamp_utc DESC, id DESC LIMIT 1"
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    # ------------------------------------------------------------------
+    # Scan Runs (Stage 1: история плановых и ручных AI-сканов)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _scan_run_row_to_dict(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["details"] = _deserialize_json_field(d.get("details_json"))
+        return d
+
+    def record_scan_run(
+        self,
+        source: str,
+        status: str,
+        duration_sec: Optional[float] = None,
+        symbols_loaded: int = 0,
+        candidates_total: int = 0,
+        candidates_passed: int = 0,
+        orders_opened: int = 0,
+        error_message: Optional[str] = None,
+        details: Optional[Any] = None,
+        details_json: Optional[str] = None,
+        timestamp_utc: Optional[Union[datetime, str]] = None,
+    ) -> int:
+        """Записывает результат планового/ручного AI-скана в scan_runs и возвращает ID."""
+        norm_source = str(source or "local").strip().lower()
+        norm_status = str(status or "error").strip().lower()
+        if norm_status not in ("ok", "error", "skipped"):
+            raise ValueError(f"Unsupported scan_runs status: {status}")
+        dur = None if duration_sec is None else round(float(duration_sec), 3)
+        ts_iso = _format_utc(timestamp_utc)
+        details_str = _serialize_json_field(details, details_json)
+        with self.transaction():
+            cur = self._conn.execute(
+                """
+                INSERT INTO scan_runs (
+                    timestamp_utc, source, status, duration_sec,
+                    symbols_loaded, candidates_total, candidates_passed,
+                    orders_opened, error_message, details_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts_iso,
+                    norm_source,
+                    norm_status,
+                    dur,
+                    max(0, int(symbols_loaded or 0)),
+                    max(0, int(candidates_total or 0)),
+                    max(0, int(candidates_passed or 0)),
+                    max(0, int(orders_opened or 0)),
+                    None if error_message is None else str(error_message)[:1000],
+                    details_str,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def get_scan_runs(
+        self,
+        limit: int = 50,
+        status: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """Возвращает последние записи scan_runs (от новых к старым)."""
+        clauses: List[str] = []
+        params: List[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(str(status).strip().lower())
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM scan_runs {where_sql} ORDER BY timestamp_utc DESC, id DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+            return [self._scan_run_row_to_dict(r) for r in rows]
+
+    def get_latest_scan_run(self) -> Optional[Dict[str, Any]]:
+        """Возвращает последнюю запись scan_runs или None."""
+        rows = self.get_scan_runs(limit=1)
+        return rows[0] if rows else None
 
     # ------------------------------------------------------------------
     # Order Intents (P0-3: idempotency & ambiguous send protection)
