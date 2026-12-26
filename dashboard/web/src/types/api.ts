@@ -1,0 +1,176 @@
+export type AccountFilterValue = 'all' | 'demo_1pct' | 'demo_2pct' | (string & {});
+
+export type HistoryResultFilter = 'all' | 'win' | 'loss';
+
+export type ServiceStatus = 'online' | 'degraded' | 'offline';
+
+export interface LastScanSummary {
+  timestamp_utc: string | null;
+  source: string | null;
+  status: string | null;
+  duration_sec: number | null;
+  symbols_loaded: number;
+  candidates_total: number;
+  candidates_passed: number;
+  orders_opened: number;
+  error_message: string | null;
+}
+
+export interface AccountOverview {
+  account: string;
+  label: string;
+  server: string | null;
+  status: string;
+  mt5_connected: boolean;
+  last_tick_utc: string | null;
+  last_error: string | null;
+  balance: number;
+  equity: number;
+  floating_pnl: number;
+  margin_free: number | null;
+  open_positions_count: number;
+}
+
+export interface OverviewTotals {
+  balance: number;
+  equity: number;
+  floating_pnl: number;
+  margin_free: number | null;
+  open_positions_count: number;
+}
+
+export interface OverviewResponse {
+  service_status: ServiceStatus;
+  heartbeat_age_sec: number | null;
+  updated_at_utc: string | null;
+  broker_type: string | null;
+  api_target: string | null;
+  last_scan: LastScanSummary | null;
+  accounts: AccountOverview[];
+  totals: OverviewTotals;
+}
+
+export interface OpenPosition {
+  account: string;
+  account_label: string;
+  position_id: number | null;
+  ticket: number | null;
+  symbol: string;
+  broker_symbol: string;
+  direction: 'LONG' | 'SHORT' | string;
+  volume: number;
+  entry_price: number;
+  current_price: number | null;
+  sl: number;
+  tp: number;
+  floating_pnl_usd: number | null;
+  floating_pnl_r: number | null;
+  swap: number;
+  commission: number;
+  opened_at_utc: string | null;
+}
+
+export interface PositionsResponse {
+  account: string;
+  updated_at_utc: string | null;
+  count: number;
+  positions: OpenPosition[];
+}
+
+export interface ClosedTrade {
+  id: number;
+  account: string;
+  account_label: string;
+  symbol: string;
+  broker_symbol: string;
+  direction: 'LONG' | 'SHORT' | string;
+  volume: number;
+  entry_price: number;
+  exit_price: number | null;
+  pnl_usd: number;
+  pnl_r: number;
+  commission: number;
+  swap: number;
+  spread_pips: number;
+  slippage_pips: number;
+  close_reason: string;
+  opened_at_utc: string | null;
+  closed_at_utc: string | null;
+}
+
+export interface HistoryResponse {
+  account: string;
+  result: HistoryResultFilter;
+  total: number;
+  limit: number;
+  offset: number;
+  trades: ClosedTrade[];
+}
+
+export interface PerformanceStats {
+  label?: string;
+  trades_count: number;
+  wins: number;
+  losses: number;
+  breakevens: number;
+  winrate: number;
+  total_r: number;
+  total_usd: number;
+  profit_factor: number | null;
+  max_drawdown_r: number;
+  max_drawdown_pct: number;
+  max_drawdown_usd: number;
+  avg_spread_pips: number;
+  avg_slippage_pips: number;
+  total_commission: number;
+  total_swap: number;
+}
+
+export interface StatsResponse {
+  account: string;
+  summary: PerformanceStats;
+  accounts: Record<string, PerformanceStats>;
+}
+
+export interface EquityPoint {
+  timestamp_utc: string;
+  balance: number;
+  equity: number;
+  floating_pnl: number;
+  margin_free: number | null;
+  open_positions_count: number;
+}
+
+export interface CombinedEquityPoint {
+  timestamp_utc: string;
+  total_equity: number;
+  [accountKey: string]: string | number;
+}
+
+export interface EquityResponse {
+  account: string;
+  days: number;
+  series: Record<string, EquityPoint[]>;
+  combined: CombinedEquityPoint[];
+}
+
+export type EventSeverity = 'info' | 'success' | 'warning' | 'error';
+
+export interface DashboardEvent {
+  id: string;
+  kind: 'event' | 'scan';
+  account: string;
+  account_label: string;
+  timestamp_utc: string;
+  event_type: string;
+  severity: EventSeverity;
+  symbol: string | null;
+  message: string;
+  details: Record<string, unknown> | null;
+}
+
+export interface EventsResponse {
+  account: string;
+  count: number;
+  events: DashboardEvent[];
+}

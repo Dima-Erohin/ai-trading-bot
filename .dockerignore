@@ -40,3 +40,8 @@ reports/*.csv
 reports/*.tmp
 reports/gpu_*/
 reports/oos_*/
+
+# Dashboard local artifacts (rebuilt cleanly inside multi-stage Dockerfile.dashboard)
+dashboard/web/node_modules/
+dashboard/web/dist/
+dashboard/mock_reports/

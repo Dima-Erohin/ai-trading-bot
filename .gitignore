@@ -34,3 +34,8 @@ _chunks/
 *.tar.gz
 *.tgz
 *.zip
+
+# Web Dashboard build & mock artifacts
+dashboard/web/node_modules/
+dashboard/web/dist/
+dashboard/mock_reports/

@@ -91,6 +91,32 @@ services:
       - kronos-dual-net
     restart: unless-stopped
 
+  dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile.dashboard
+    container_name: kronos-dashboard
+    mem_limit: 256m
+    volumes:
+      - ./reports:/app/reports:ro
+    ports:
+      - "127.0.0.1:${DASHBOARD_PORT:-8080}:8080"
+    env_file:
+      - .env
+    environment:
+      - TZ=UTC
+      - REPORTS_DIR=/app/reports
+      - DASHBOARD_DEV_MODE=${DASHBOARD_DEV_MODE:-0}
+    networks:
+      - kronos-dual-net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    restart: unless-stopped
+
 networks:
   kronos-dual-net:
     driver: bridge

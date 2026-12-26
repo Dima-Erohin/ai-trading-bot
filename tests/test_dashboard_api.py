@@ -1,0 +1,528 @@
+"""
+TDD suite for Stage 3: Read-only FastAPI Dashboard & Telegram Mini App API.
+
+Covers:
+- Telegram WebApp initData HMAC-SHA256 verification (valid, bad signature, expired, unauthorized user, dev mode)
+- Public /api/health endpoint
+- All 6 protected endpoints (/api/overview, /api/positions, /api/history, /api/stats, /api/equity, /api/events)
+- Mock data generator (dashboard/seed_mock_reports.py)
+- Strict read-only SQLite access and empty-start resilience (no 500s, no writes to REPORTS_DIR)
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import sqlite3
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Dict, Optional
+from urllib.parse import urlencode
+
+import pytest
+from fastapi.testclient import TestClient
+
+from dashboard.api import create_app
+from dashboard.data_reader import open_readonly_connection
+from dashboard.seed_mock_reports import seed_mock_reports
+
+BOT_TOKEN = "123456789:TEST_TELEGRAM_BOT_SECRET_TOKEN_XYZ"
+ALLOWED_USER_ID = 555001122
+OTHER_USER_ID = 999888777
+
+
+def build_telegram_init_data(
+    bot_token: str = BOT_TOKEN,
+    user_id: int = ALLOWED_USER_ID,
+    username: str = "kronos_owner",
+    auth_date: Optional[int] = None,
+    tamper_hash: bool = False,
+) -> str:
+    """Build a valid (or intentionally tampered) Telegram WebApp initData query string."""
+    ts = int(time.time()) if auth_date is None else int(auth_date)
+    user_json = json.dumps(
+        {
+            "id": user_id,
+            "first_name": "Kronos",
+            "username": username,
+            "language_code": "ru",
+        },
+        separators=(",", ":"),
+    )
+    params: Dict[str, str] = {
+        "auth_date": str(ts),
+        "query_id": "AAHdF6IQAAAAAN0XohDhrOrc",
+        "user": user_json,
+    }
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(params.items()))
+    secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+    sig = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+    if tamper_hash:
+        sig = ("0" if sig[0] != "0" else "1") + sig[1:]
+    params["hash"] = sig
+    return urlencode(params)
+
+
+@pytest.fixture()
+def seeded_reports_dir(tmp_path: Path) -> Path:
+    target = tmp_path / "mock_reports"
+    seed_mock_reports(output_dir=target, seed=42)
+    return target
+
+
+@pytest.fixture()
+def auth_client(seeded_reports_dir: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    monkeypatch.setenv("REPORTS_DIR", str(seeded_reports_dir))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", BOT_TOKEN)
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", str(ALLOWED_USER_ID))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USER_IDS", "")
+    monkeypatch.setenv("DASHBOARD_DEV_MODE", "0")
+    app = create_app(reports_dir=seeded_reports_dir)
+    return TestClient(app)
+
+
+@pytest.fixture()
+def dev_client(seeded_reports_dir: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    monkeypatch.setenv("REPORTS_DIR", str(seeded_reports_dir))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USER_IDS", "")
+    monkeypatch.setenv("DASHBOARD_DEV_MODE", "1")
+    app = create_app(reports_dir=seeded_reports_dir)
+    return TestClient(app)
+
+
+# ---------------------------------------------------------------------------
+# 1. Health & Telegram WebApp Auth
+# ---------------------------------------------------------------------------
+
+def test_health_endpoint_is_public_and_minimal(auth_client: TestClient):
+    resp = auth_client.get("/api/health")
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok"}
+
+
+def test_auth_rejects_missing_init_data_when_dev_mode_off(auth_client: TestClient):
+    resp = auth_client.get("/api/overview")
+    assert resp.status_code == 401
+
+
+def test_auth_accepts_valid_telegram_init_data(auth_client: TestClient):
+    init_data = build_telegram_init_data()
+    resp = auth_client.get("/api/overview", headers={"X-Telegram-Init-Data": init_data})
+    assert resp.status_code == 200
+    assert resp.json()["service_status"] in ("online", "degraded", "offline")
+
+
+def test_auth_accepts_user_from_allowed_user_ids_env(
+    seeded_reports_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("REPORTS_DIR", str(seeded_reports_dir))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", BOT_TOKEN)
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "-1001234567890")
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USER_IDS", f"111222,{ALLOWED_USER_ID}")
+    monkeypatch.setenv("DASHBOARD_DEV_MODE", "0")
+    client = TestClient(create_app(reports_dir=seeded_reports_dir))
+
+    init_data = build_telegram_init_data(user_id=ALLOWED_USER_ID)
+    resp = client.get("/api/overview", headers={"X-Telegram-Init-Data": init_data})
+    assert resp.status_code == 200
+
+
+def test_auth_rejects_tampered_signature(auth_client: TestClient):
+    init_data = build_telegram_init_data(tamper_hash=True)
+    resp = auth_client.get("/api/overview", headers={"X-Telegram-Init-Data": init_data})
+    assert resp.status_code == 401
+    assert BOT_TOKEN not in resp.text
+
+
+def test_auth_rejects_expired_auth_date(auth_client: TestClient):
+    expired_ts = int(time.time()) - (25 * 3600)
+    init_data = build_telegram_init_data(auth_date=expired_ts)
+    resp = auth_client.get("/api/overview", headers={"X-Telegram-Init-Data": init_data})
+    assert resp.status_code == 401
+
+
+def test_auth_rejects_unauthorized_user_id(auth_client: TestClient):
+    init_data = build_telegram_init_data(user_id=OTHER_USER_ID)
+    resp = auth_client.get("/api/overview", headers={"X-Telegram-Init-Data": init_data})
+    assert resp.status_code == 403
+
+
+def test_auth_dev_mode_allows_requests_without_init_data(dev_client: TestClient):
+    resp = dev_client.get("/api/overview")
+    assert resp.status_code == 200
+    assert resp.json()["service_status"] == "online"
+
+
+# ---------------------------------------------------------------------------
+# 2. All 6 API Endpoints on Seeded Mock Reports
+# ---------------------------------------------------------------------------
+
+def test_overview_endpoint_returns_dual_demo_summary_and_totals(dev_client: TestClient):
+    resp = dev_client.get("/api/overview")
+    assert resp.status_code == 200
+    data = resp.json()
+
+    assert data["service_status"] == "online"
+    assert isinstance(data["heartbeat_age_sec"], (int, float))
+    assert data["heartbeat_age_sec"] < 60.0
+    assert data["api_target"] == "modal"
+    assert isinstance(data["last_scan"], dict)
+    assert data["last_scan"]["status"] == "ok"
+
+    accounts = {a["account"]: a for a in data["accounts"]}
+    assert set(accounts.keys()) == {"demo_1pct", "demo_2pct"}
+    assert accounts["demo_1pct"]["server"] == "Pepperstone-Demo"
+    assert accounts["demo_2pct"]["server"] == "FxPro-MT5 Demo"
+    for acc in accounts.values():
+        assert acc["mt5_connected"] is True
+        assert acc["status"] == "ok"
+        assert isinstance(acc["balance"], (int, float))
+        assert isinstance(acc["equity"], (int, float))
+        assert isinstance(acc["floating_pnl"], (int, float))
+        assert isinstance(acc["margin_free"], (int, float))
+        assert isinstance(acc["open_positions_count"], int)
+
+    totals = data["totals"]
+    assert totals["balance"] == pytest.approx(
+        accounts["demo_1pct"]["balance"] + accounts["demo_2pct"]["balance"], abs=0.05
+    )
+    assert totals["equity"] == pytest.approx(
+        accounts["demo_1pct"]["equity"] + accounts["demo_2pct"]["equity"], abs=0.05
+    )
+    assert totals["open_positions_count"] == (
+        accounts["demo_1pct"]["open_positions_count"] + accounts["demo_2pct"]["open_positions_count"]
+    )
+
+
+def test_overview_service_status_degraded_and_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    reports = tmp_path / "status_reports"
+    seed_mock_reports(output_dir=reports, seed=7)
+    monkeypatch.setenv("DASHBOARD_DEV_MODE", "1")
+    client = TestClient(create_app(reports_dir=reports))
+
+    # Simulate one account degraded
+    hb_path = reports / ".heartbeat"
+    hb = json.loads(hb_path.read_text(encoding="utf-8"))
+    hb["accounts"]["demo_2pct"]["status"] = "degraded"
+    hb["accounts"]["demo_2pct"]["mt5_connected"] = False
+    hb_path.write_text(json.dumps(hb), encoding="utf-8")
+
+    ls_path = reports / ".live_state.json"
+    ls = json.loads(ls_path.read_text(encoding="utf-8"))
+    ls["accounts"]["demo_2pct"]["status"] = "degraded"
+    ls["accounts"]["demo_2pct"]["mt5_connected"] = False
+    ls_path.write_text(json.dumps(ls), encoding="utf-8")
+
+    resp = client.get("/api/overview")
+    assert resp.status_code == 200
+    assert resp.json()["service_status"] == "degraded"
+
+    # Simulate stale heartbeat (> 180s) -> offline
+    stale_ts = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+    hb["updated_at_utc"] = stale_ts
+    hb_path.write_text(json.dumps(hb), encoding="utf-8")
+    resp2 = client.get("/api/overview")
+    assert resp2.status_code == 200
+    assert resp2.json()["service_status"] == "offline"
+    assert resp2.json()["heartbeat_age_sec"] >= 500.0
+
+
+def test_positions_endpoint_filters_by_account(dev_client: TestClient):
+    all_resp = dev_client.get("/api/positions?account=all")
+    assert all_resp.status_code == 200
+    all_data = all_resp.json()
+    assert all_data["count"] == len(all_data["positions"])
+    assert all_data["count"] >= 2
+
+    required_fields = {
+        "account",
+        "symbol",
+        "broker_symbol",
+        "direction",
+        "volume",
+        "entry_price",
+        "current_price",
+        "sl",
+        "tp",
+        "floating_pnl_usd",
+        "floating_pnl_r",
+        "opened_at_utc",
+    }
+    for pos in all_data["positions"]:
+        assert required_fields.issubset(pos.keys())
+
+    p1 = dev_client.get("/api/positions?account=demo_1pct").json()
+    p2 = dev_client.get("/api/positions?account=demo_2pct").json()
+    assert all(p["account"] == "demo_1pct" for p in p1["positions"])
+    assert all(p["account"] == "demo_2pct" for p in p2["positions"])
+    assert p1["count"] + p2["count"] == all_data["count"]
+
+
+def test_history_endpoint_filters_and_paginates(dev_client: TestClient):
+    resp = dev_client.get("/api/history?account=all&result=all&limit=10&offset=0")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["total"] >= 50  # ~25-30 closed trades per account x 2
+    assert len(data["trades"]) == 10
+    assert data["limit"] == 10
+    assert data["offset"] == 0
+
+    required_fields = {
+        "account",
+        "symbol",
+        "broker_symbol",
+        "direction",
+        "volume",
+        "entry_price",
+        "exit_price",
+        "pnl_usd",
+        "pnl_r",
+        "commission",
+        "swap",
+        "spread_pips",
+        "slippage_pips",
+        "close_reason",
+        "opened_at_utc",
+        "closed_at_utc",
+    }
+    for tr in data["trades"]:
+        assert required_fields.issubset(tr.keys())
+
+    # Pagination returns distinct second page in reverse chronological order
+    page2 = dev_client.get("/api/history?account=all&result=all&limit=10&offset=10").json()
+    assert len(page2["trades"]) == 10
+    assert page2["trades"][0]["closed_at_utc"] <= data["trades"][-1]["closed_at_utc"]
+
+    # Win / Loss filters
+    wins = dev_client.get("/api/history?account=demo_1pct&result=win&limit=100&offset=0").json()
+    losses = dev_client.get("/api/history?account=demo_1pct&result=loss&limit=100&offset=0").json()
+    assert wins["total"] > 0
+    assert losses["total"] > 0
+    assert all(t["account"] == "demo_1pct" and t["pnl_r"] > 0 for t in wins["trades"])
+    assert all(t["account"] == "demo_1pct" and t["pnl_r"] < 0 for t in losses["trades"])
+
+
+def test_stats_endpoint_metrics_per_account_and_combined(dev_client: TestClient):
+    resp = dev_client.get("/api/stats?account=all")
+    assert resp.status_code == 200
+    data = resp.json()
+
+    required_metrics = {
+        "trades_count",
+        "winrate",
+        "total_r",
+        "total_usd",
+        "profit_factor",
+        "max_drawdown_pct",
+        "max_drawdown_usd",
+        "avg_spread_pips",
+        "avg_slippage_pips",
+        "total_commission",
+        "total_swap",
+    }
+    assert required_metrics.issubset(data["summary"].keys())
+    assert set(data["accounts"].keys()) == {"demo_1pct", "demo_2pct"}
+    for acc_stats in data["accounts"].values():
+        assert required_metrics.issubset(acc_stats.keys())
+        assert acc_stats["trades_count"] >= 25
+        assert 0.0 <= acc_stats["winrate"] <= 100.0
+        assert acc_stats["profit_factor"] is None or acc_stats["profit_factor"] >= 0.0
+
+    assert data["summary"]["trades_count"] == (
+        data["accounts"]["demo_1pct"]["trades_count"] + data["accounts"]["demo_2pct"]["trades_count"]
+    )
+
+    # Single account filter
+    s1 = dev_client.get("/api/stats?account=demo_1pct").json()
+    assert set(s1["accounts"].keys()) == {"demo_1pct"}
+    assert s1["summary"]["trades_count"] == s1["accounts"]["demo_1pct"]["trades_count"]
+
+
+def test_equity_endpoint_time_series_and_days_filter(dev_client: TestClient):
+    eq30 = dev_client.get("/api/equity?account=all&days=30").json()
+    assert set(eq30["series"].keys()) == {"demo_1pct", "demo_2pct"}
+    # 21 days at 4h cadence -> ~126 points per account
+    assert len(eq30["series"]["demo_1pct"]) >= 100
+    assert len(eq30["series"]["demo_2pct"]) >= 100
+    assert len(eq30["combined"]) >= 100
+
+    # Chronological order check
+    ts_list = [pt["timestamp_utc"] for pt in eq30["series"]["demo_1pct"]]
+    assert ts_list == sorted(ts_list)
+
+    # Shorter days window returns fewer points
+    eq7 = dev_client.get("/api/equity?account=demo_1pct&days=7").json()
+    assert set(eq7["series"].keys()) == {"demo_1pct"}
+    assert 30 <= len(eq7["series"]["demo_1pct"]) < len(eq30["series"]["demo_1pct"])
+
+
+def test_events_endpoint_merges_scans_and_events_chronologically(dev_client: TestClient):
+    resp = dev_client.get("/api/events?account=all&limit=50")
+    assert resp.status_code == 200
+    data = resp.json()
+    events = data["events"]
+    assert data["count"] == len(events)
+    assert len(events) > 10
+    assert len(events) <= 50
+
+    kinds = {e["kind"] for e in events}
+    assert kinds == {"event", "scan"}
+
+    event_types = {e["event_type"] for e in events}
+    assert "BRIDGE_DEGRADED" in event_types
+    assert "BRIDGE_RECOVERED" in event_types
+
+    # Reverse chronological order
+    timestamps = [e["timestamp_utc"] for e in events]
+    assert timestamps == sorted(timestamps, reverse=True)
+
+    # Account filter
+    ev1 = dev_client.get("/api/events?account=demo_1pct&limit=20").json()
+    assert all(e["account"] == "demo_1pct" for e in ev1["events"])
+    assert len(ev1["events"]) <= 20
+
+
+# ---------------------------------------------------------------------------
+# 3. Strict Read-Only & Empty-Start Resilience
+# ---------------------------------------------------------------------------
+
+def test_sqlite_connection_is_strictly_read_only(seeded_reports_dir: Path):
+    db_path = seeded_reports_dir / "mt5_demo_1pct.db"
+    conn = open_readonly_connection(db_path)
+    try:
+        # Reading works
+        row = conn.execute("SELECT COUNT(*) FROM positions").fetchone()
+        assert int(row[0]) > 0
+        # Any write attempt MUST fail
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("CREATE TABLE forbidden_write (id INTEGER)")
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("DELETE FROM events_log")
+    finally:
+        conn.close()
+
+
+def test_empty_reports_dir_returns_200_without_creating_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    empty_dir = tmp_path / "empty_reports"
+    empty_dir.mkdir()
+    monkeypatch.setenv("DASHBOARD_DEV_MODE", "1")
+    client = TestClient(create_app(reports_dir=empty_dir))
+
+    endpoints = [
+        "/api/health",
+        "/api/overview",
+        "/api/positions?account=all",
+        "/api/history?account=all&result=all&limit=50&offset=0",
+        "/api/stats?account=all",
+        "/api/equity?account=all&days=30",
+        "/api/events?account=all&limit=50",
+    ]
+    for url in endpoints:
+        resp = client.get(url)
+        assert resp.status_code == 200, f"{url} returned {resp.status_code}: {resp.text}"
+
+    ov = client.get("/api/overview").json()
+    assert ov["service_status"] == "offline"
+    assert ov["accounts"] == []
+    assert ov["heartbeat_age_sec"] is None
+
+    # No files were created in empty_reports
+    assert list(empty_dir.iterdir()) == []
+
+
+def test_single_demo_db_discovery_works(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Ensure single-demo mt5_demo_trades.db is also discovered without errors."""
+    from storage import TradeDatabase
+
+    single_dir = tmp_path / "single_reports"
+    single_dir.mkdir()
+    db = TradeDatabase(single_dir / "mt5_demo_trades.db", initial_balance=10000.0, account_profile="primary")
+    try:
+        t0 = datetime.now(timezone.utc) - timedelta(hours=4)
+        pid = db.create_position(
+            order_id=None,
+            ticker="EURUSD=X",
+            symbol="EUR/USD",
+            direction="LONG",
+            entry_price=1.0850,
+            initial_sl=1.0800,
+            take_profit=1.0950,
+            lot_size=0.20,
+            risk_amount=100.0,
+            risk_pips=50.0,
+            spread_pips=0.8,
+            opened_at_utc=t0,
+            broker_symbol="EURUSD",
+            slippage_pips=0.1,
+        )
+        db.close_position(
+            pos_id=pid,
+            exit_price=1.0950,
+            exit_reason="TP",
+            pnl_pips=100.0,
+            pnl_r=2.0,
+            pnl_usd=196.0,
+            commission=-3.5,
+            swap=-0.5,
+            closed_at_utc=t0 + timedelta(hours=3),
+        )
+        db.record_equity_snapshot(balance=10196.0, equity=10196.0, floating_pnl=0.0, margin_free=10196.0)
+    finally:
+        db.close()
+
+    monkeypatch.setenv("DASHBOARD_DEV_MODE", "1")
+    client = TestClient(create_app(reports_dir=single_dir))
+
+    hist = client.get("/api/history?account=all").json()
+    assert hist["total"] == 1
+    assert hist["trades"][0]["symbol"] == "EUR/USD"
+    assert hist["trades"][0]["broker_symbol"] == "EURUSD"
+
+    stats = client.get("/api/stats?account=all").json()
+    assert stats["summary"]["trades_count"] == 1
+    assert stats["summary"]["winrate"] == pytest.approx(100.0)
+
+
+def test_seed_mock_reports_refuses_live_reports_dir():
+    live_reports = Path(__file__).resolve().parent.parent / "reports"
+    with pytest.raises(ValueError, match="Refusing to write mock data"):
+        seed_mock_reports(output_dir=live_reports)
+
+
+def test_spa_static_serving_and_api_404_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    dist_dir = tmp_path / "dist"
+    assets_dir = dist_dir / "assets"
+    assets_dir.mkdir(parents=True)
+    (dist_dir / "index.html").write_text("<!doctype html><html><body>Kronos SPA</body></html>", encoding="utf-8")
+    (assets_dir / "app.js").write_text("console.log('ok');", encoding="utf-8")
+
+    empty_reports = tmp_path / "reports"
+    empty_reports.mkdir()
+    monkeypatch.setenv("DASHBOARD_DEV_MODE", "1")
+    client = TestClient(create_app(reports_dir=empty_reports, static_dir=dist_dir))
+
+    root = client.get("/")
+    assert root.status_code == 200
+    assert "Kronos SPA" in root.text
+
+    spa_route = client.get("/history")
+    assert spa_route.status_code == 200
+    assert "Kronos SPA" in spa_route.text
+
+    asset = client.get("/assets/app.js")
+    assert asset.status_code == 200
+    assert "console.log('ok');" in asset.text
+
+    missing_api = client.get("/api/does-not-exist")
+    assert missing_api.status_code == 404
+
