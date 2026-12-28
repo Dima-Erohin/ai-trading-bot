@@ -215,6 +215,7 @@ export interface AccessInviteRecord {
   token: string;
   url: string;
   share_text: string;
+  prepared_message_id?: string | null;
   created_by: number;
   creator_username?: string | null;
   creator_first_name?: string | null;

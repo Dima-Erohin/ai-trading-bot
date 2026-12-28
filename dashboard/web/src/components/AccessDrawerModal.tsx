@@ -19,7 +19,11 @@ import {
   updateAccessUserFlag,
   updateAccessUserRole,
 } from '../lib/api';
-import { openTelegramShareLink, triggerLightHaptic } from '../lib/telegram';
+import {
+  openTelegramShareLink,
+  sharePreparedMessage,
+  triggerLightHaptic,
+} from '../lib/telegram';
 import type {
   AccessInviteRecord,
   AccessUserRecord,
@@ -225,6 +229,9 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
 
   const handleShareInvite = (invite: AccessInviteRecord) => {
     triggerLightHaptic();
+    if (invite.prepared_message_id && sharePreparedMessage(invite.prepared_message_id)) {
+      return;
+    }
     openTelegramShareLink(invite.url, invite.share_text);
   };
 

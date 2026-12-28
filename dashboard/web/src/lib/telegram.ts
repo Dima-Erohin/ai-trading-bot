@@ -11,6 +11,7 @@ interface TelegramWebAppInstance {
   ready?: () => void;
   expand?: () => void;
   openTelegramLink?: (url: string) => void;
+  shareMessage?: (msgId: string, callback?: (sent: boolean) => void) => void;
   HapticFeedback?: {
     impactOccurred?: (style: 'light' | 'medium' | 'heavy' | 'rigid' | 'soft') => void;
   };
@@ -59,6 +60,23 @@ export function triggerLightHaptic(): void {
     webApp?.HapticFeedback?.impactOccurred?.('light');
   } catch {
     // Ignore outside Telegram Mini App
+  }
+}
+
+export function sharePreparedMessage(preparedMessageId: string): boolean {
+  const cleanId = preparedMessageId.trim();
+  if (!cleanId) {
+    return false;
+  }
+  const webApp = getWebApp();
+  if (typeof webApp?.shareMessage !== 'function') {
+    return false;
+  }
+  try {
+    webApp.shareMessage(cleanId);
+    return true;
+  } catch {
+    return false;
   }
 }
 

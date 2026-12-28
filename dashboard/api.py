@@ -327,14 +327,88 @@ class _TelegramBridgeHelper:
         except Exception as exc:
             logger.debug("Dashboard Telegram sendMessage(chat=%s) skipped: %s", user_id, exc)
 
+    async def save_prepared_invite_message(
+        self,
+        user_id: int,
+        invite_token: str,
+        invite_url: str,
+    ) -> Optional[str]:
+        """
+        Prepare a native Telegram Mini App shareable inline card via Bot API
+        `savePreparedInlineMessage`. Best-effort: returns `None` on any error
+        so the frontend can fall back cleanly to `t.me/share/url`.
+        """
+        token = self._bot_token()
+        if not token or not invite_url.startswith("https://") or int(user_id) <= 0:
+            return None
 
-def _format_invite_response(inv: Dict[str, Any], bot_username: Optional[str]) -> Dict[str, Any]:
+        url = f"https://api.telegram.org/bot{token}/savePreparedInlineMessage"
+        payload = {
+            "user_id": int(user_id),
+            "allow_user_chats": True,
+            "allow_group_chats": True,
+            "result": {
+                "type": "article",
+                "id": str(invite_token),
+                "title": "Приглашение в Kronos",
+                "input_message_content": {
+                    "message_text": (
+                        "Тебя пригласили в дашборд <b>Kronos</b>.\n"
+                        "Нажми кнопку ниже и затем <b>Start</b> (приглашение действует 24 часа)."
+                    ),
+                    "parse_mode": "HTML",
+                    "link_preview_options": {"is_disabled": True},
+                },
+                "reply_markup": {
+                    "inline_keyboard": [
+                        [{"text": "Открыть Kronos", "url": invite_url}]
+                    ]
+                },
+            },
+        }
+        try:
+            async with httpx.AsyncClient(timeout=5.0) as client:
+                resp = await client.post(url, json=payload)
+            try:
+                data = resp.json()
+            except ValueError:
+                data = None
+
+            if resp.is_success and isinstance(data, dict) and data.get("ok") is True:
+                result_obj = data.get("result")
+                if isinstance(result_obj, dict) and result_obj.get("id"):
+                    return str(result_obj["id"])
+
+            raw_desc = (
+                data.get("description")
+                if isinstance(data, dict) and data.get("description")
+                else resp.text[:200]
+            )
+            safe_desc = str(raw_desc).replace(token, "<REDACTED_TOKEN>")
+            logger.warning(
+                "Telegram savePreparedInlineMessage failed (HTTP %s): %s",
+                resp.status_code,
+                safe_desc,
+            )
+            return None
+        except Exception as exc:
+            safe_err = str(exc).replace(token, "<REDACTED_TOKEN>")
+            logger.warning("Telegram savePreparedInlineMessage error: %s", safe_err)
+            return None
+
+
+def _format_invite_response(
+    inv: Dict[str, Any],
+    bot_username: Optional[str],
+    prepared_message_id: Optional[str] = None,
+) -> Dict[str, Any]:
     token = inv["token"]
     url = f"https://t.me/{bot_username}?start=inv_{token}" if bot_username else f"/start inv_{token}"
     return {
         "token": token,
         "url": url,
         "share_text": INVITE_SHARE_TEXT,
+        "prepared_message_id": prepared_message_id,
         "created_by": inv["created_by"],
         "creator_username": inv.get("creator_username"),
         "creator_first_name": inv.get("creator_first_name"),
@@ -548,7 +622,17 @@ def create_app(
             raise _map_access_error(exc) from exc
 
         bot_uname = await tg_bridge.get_bot_username()
-        return _format_invite_response(inv, bot_uname)
+        invite_url = (
+            f"https://t.me/{bot_uname}?start=inv_{inv['token']}"
+            if bot_uname
+            else f"/start inv_{inv['token']}"
+        )
+        prepared_message_id = await tg_bridge.save_prepared_invite_message(
+            user_id=user["user_id"],
+            invite_token=inv["token"],
+            invite_url=invite_url,
+        )
+        return _format_invite_response(inv, bot_uname, prepared_message_id=prepared_message_id)
 
     @app.delete("/api/access/invites/{token}")
     async def revoke_access_invite(

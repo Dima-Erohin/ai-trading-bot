@@ -867,3 +867,97 @@ def test_rbac_access_endpoints_and_ws_4003_on_user_removal(
     assert client.get("/api/overview", headers=viewer_headers).status_code == 403
 
 
+def test_create_invite_prepared_inline_message_success_and_error_fallback(
+    seeded_reports_dir: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    import logging
+    import httpx
+    from user_store import UserStore
+
+    monkeypatch.setenv("REPORTS_DIR", str(seeded_reports_dir))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", BOT_TOKEN)
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", str(ALLOWED_USER_ID))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USER_IDS", "")
+    monkeypatch.setenv("TELEGRAM_BOT_USERNAME", "kronos_bot")
+    monkeypatch.setenv("DASHBOARD_DEV_MODE", "0")
+
+    UserStore(reports_dir=seeded_reports_dir, auto_seed_env=True)
+    client = TestClient(create_app(reports_dir=seeded_reports_dir))
+    sa_headers = {"X-Telegram-Init-Data": build_telegram_init_data(user_id=ALLOWED_USER_ID)}
+
+    captured: list = []
+    mode = {"behavior": "ok"}
+
+    class _MockAsyncClient:
+        def __init__(self, *args, **kwargs):
+            self.timeout = kwargs.get("timeout")
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, json=None, **kwargs):
+            captured.append({"url": url, "json": json, "timeout": self.timeout})
+            if mode["behavior"] == "ok":
+                return httpx.Response(
+                    200,
+                    json={"ok": True, "result": {"id": "prep_msg_abc123", "expiration_date": 1999999999}},
+                )
+            if mode["behavior"] == "inline_disabled":
+                return httpx.Response(
+                    400,
+                    json={"ok": False, "error_code": 400, "description": "Bad Request: BOT_INLINE_DISABLED"},
+                )
+            return httpx.Response(500, text=f"Internal Server Error at {url}")
+
+    monkeypatch.setattr("dashboard.api.httpx.AsyncClient", _MockAsyncClient)
+
+    # 1. Success path: returns prepared_message_id and sends inline button reply_markup
+    resp_ok = client.post("/api/access/invites", headers=sa_headers)
+    assert resp_ok.status_code == 200
+    body_ok = resp_ok.json()
+    assert body_ok["prepared_message_id"] == "prep_msg_abc123"
+    assert body_ok["url"] == f"https://t.me/kronos_bot?start=inv_{body_ok['token']}"
+
+    assert len(captured) == 1
+    req = captured[0]
+    assert req["url"].endswith("/savePreparedInlineMessage")
+    assert req["timeout"] == pytest.approx(5.0)
+    payload = req["json"]
+    assert payload["user_id"] == ALLOWED_USER_ID
+    assert payload["allow_user_chats"] is True
+    assert payload["allow_group_chats"] is True
+    res_obj = payload["result"]
+    assert res_obj["type"] == "article"
+    assert res_obj["id"] == body_ok["token"]
+    assert res_obj["title"] == "Приглашение в Kronos"
+    assert res_obj["input_message_content"]["parse_mode"] == "HTML"
+    assert res_obj["input_message_content"]["link_preview_options"] == {"is_disabled": True}
+    assert "<b>Kronos</b>" in res_obj["input_message_content"]["message_text"]
+    assert res_obj["reply_markup"] == {
+        "inline_keyboard": [[{"text": "Открыть Kronos", "url": body_ok["url"]}]]
+    }
+
+    # 2. Telegram 400 BOT_INLINE_DISABLED -> still returns 200 with prepared_message_id=None and logs WARNING
+    mode["behavior"] = "inline_disabled"
+    with caplog.at_level(logging.WARNING, logger="KronosDashboardAPI"):
+        resp_dis = client.post("/api/access/invites", headers=sa_headers)
+    assert resp_dis.status_code == 200
+    assert resp_dis.json()["prepared_message_id"] is None
+    assert resp_dis.json()["token"]
+    assert "BOT_INLINE_DISABLED" in caplog.text
+    assert BOT_TOKEN not in caplog.text
+
+    # 3. Telegram HTTP 500 -> still returns 200 with prepared_message_id=None and redacts bot token in WARNING
+    caplog.clear()
+    mode["behavior"] = "http_500"
+    with caplog.at_level(logging.WARNING, logger="KronosDashboardAPI"):
+        resp_500 = client.post("/api/access/invites", headers=sa_headers)
+    assert resp_500.status_code == 200
+    assert resp_500.json()["prepared_message_id"] is None
+    assert "HTTP 500" in caplog.text
+    assert BOT_TOKEN not in caplog.text
+
+
