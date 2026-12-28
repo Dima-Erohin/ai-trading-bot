@@ -617,9 +617,10 @@ def test_user_store_access_requests_cooldown_block_reset_and_invite_cleanup(tmp_
 def test_telegram_start_welcome_for_authorized_guest_and_invite(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    tg, store, db, _, _ = _make_telegram_fixture(tmp_path, monkeypatch)
+    tg, store, db, api_calls, _ = _make_telegram_fixture(tmp_path, monkeypatch)
     try:
-        # 1. Authorized super_admin /start -> concise product welcome + /help + WebApp button, NO full command dump
+        # 1. Authorized super_admin /start -> concise product welcome + /help + WebApp button + command sync
+        api_calls.clear()
         sa_reply, sa_markup = tg.handle_incoming_message("/start", chat_id=SUPER_ADMIN_ID, user_id=SUPER_ADMIN_ID)
         assert sa_reply is not None
         assert "Qweser" in sa_reply
@@ -630,7 +631,13 @@ def test_telegram_start_welcome_for_authorized_guest_and_invite(
         assert sa_markup is not None
         assert sa_markup["inline_keyboard"][0][0]["web_app"]["url"] == "https://dash.kronos.test"
 
-        # 2. Unauthorized guest /start -> welcome + access notice + req_access inline button
+        sa_cmd_calls = [c for c in api_calls if c["method"] == "setMyCommands"]
+        assert len(sa_cmd_calls) == 1
+        assert sa_cmd_calls[0]["json"]["scope"] == {"type": "chat", "chat_id": SUPER_ADMIN_ID}
+        assert "promote" in [c["command"] for c in sa_cmd_calls[0]["json"]["commands"]]
+
+        # 2. Unauthorized guest /start -> welcome + access notice + req_access inline button (no setMyCommands)
+        api_calls.clear()
         guest_reply, guest_markup = tg.handle_incoming_message("/start", chat_id=STRANGER_ID, user_id=STRANGER_ID)
         assert guest_reply is not None
         assert "Qweser" in guest_reply
@@ -640,6 +647,7 @@ def test_telegram_start_welcome_for_authorized_guest_and_invite(
         assert guest_markup == {
             "inline_keyboard": [[{"text": "🔑 Запросить доступ", "callback_data": "req_access"}]]
         }
+        assert not any(c["method"] == "setMyCommands" for c in api_calls)
 
         # 3. /start inv_<token> still activates invite immediately
         inv = store.create_invite(SUPER_ADMIN_ID)
@@ -653,6 +661,32 @@ def test_telegram_start_welcome_for_authorized_guest_and_invite(
         assert inv_reply is not None and "добро пожаловать" in inv_reply.lower()
         assert inv_markup is not None and inv_markup["inline_keyboard"][0][0]["web_app"]["url"] == "https://dash.kronos.test"
         assert store.get_user(VIEWER_ID)["role"] == ROLE_VIEWER
+
+        # 4. Existing viewer sends plain /start -> sync_user_commands restores their exact viewer menu
+        api_calls.clear()
+        v_reply, v_markup = tg.handle_incoming_message("/start", chat_id=VIEWER_ID, user_id=VIEWER_ID)
+        assert v_reply is not None and "Qweser" in v_reply
+        assert v_markup is not None and v_markup["inline_keyboard"][0][0]["web_app"]["url"] == "https://dash.kronos.test"
+        v_cmd_calls = [c for c in api_calls if c["method"] == "setMyCommands"]
+        assert len(v_cmd_calls) == 1
+        assert v_cmd_calls[0]["json"]["scope"] == {"type": "chat", "chat_id": VIEWER_ID}
+        assert [c["command"] for c in v_cmd_calls[0]["json"]["commands"]] == [
+            "start",
+            "status",
+            "positions",
+            "history",
+            "stats",
+            "help",
+        ]
+
+        # 5. Best-effort guarantee: network/API failure in sync_user_commands never breaks /start
+        def _failing_post(url, json=None, timeout=None):
+            raise RuntimeError("telegram network down")
+
+        monkeypatch.setattr(tg._send_session, "post", _failing_post)
+        res_reply, res_markup = tg.handle_incoming_message("/start", chat_id=VIEWER_ID, user_id=VIEWER_ID)
+        assert res_reply is not None and "Qweser" in res_reply
+        assert res_markup is not None and res_markup["inline_keyboard"][0][0]["web_app"]["url"] == "https://dash.kronos.test"
     finally:
         db.close()
 

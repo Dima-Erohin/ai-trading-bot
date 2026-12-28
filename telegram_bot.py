@@ -1939,8 +1939,18 @@ class TelegramController:
             return f"{hours}ч"
         return f"{hours}ч {rem_mins}м"
 
-    @staticmethod
-    def _cmd_start_authorized() -> str:
+    def _cmd_start_authorized(self, actor: Optional[Dict[str, Any]] = None) -> str:
+        uid = parse_telegram_id((actor or {}).get("user_id"))
+        if uid is not None and uid > 0 and self.user_store is not None:
+            try:
+                if self.user_store.get_user(uid) is not None:
+                    self.sync_user_commands(uid)
+            except Exception as exc:
+                logger.warning(
+                    "Best-effort sync_user_commands failed on /start for user %s: %s",
+                    uid,
+                    self._mask_secrets(exc),
+                )
         return (
             "👋 <b>Добро пожаловать в Qweser!</b>\n\n"
             "Бот для мониторинга торговых счетов, открытых позиций, "
@@ -2248,6 +2258,15 @@ class TelegramController:
             return (welcome, self.get_command_reply_markup("/start"))
 
         if status == "already_registered":
+            if actor_id is not None and actor_id > 0:
+                try:
+                    self.sync_user_commands(actor_id)
+                except Exception as exc:
+                    logger.warning(
+                        "Best-effort sync_user_commands failed on /start invite for user %s: %s",
+                        actor_id,
+                        self._mask_secrets(exc),
+                    )
             return (
                 "✅ У вас уже есть доступ к Qweser. Используйте /status или /help.",
                 self.get_command_reply_markup("/start"),
@@ -2345,7 +2364,7 @@ class TelegramController:
             "/promote": lambda: _require("can_manage_admins", lambda: self._cmd_promote(actor, arg)),
             "/demote": lambda: _require("can_manage_admins", lambda: self._cmd_demote(actor, arg)),
             "/help": lambda: self._cmd_help(actor),
-            "/start": self._cmd_start_authorized,
+            "/start": lambda: self._cmd_start_authorized(actor),
         }
 
         handler = handlers.get(command)
