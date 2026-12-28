@@ -524,3 +524,311 @@ def test_telegram_tech_broadcasts_never_sent_to_plain_viewer(
         assert str(VIEWER_ID) not in sent_chats
     finally:
         db.close()
+
+
+# ---------------------------------------------------------------------------
+# 3. /start Welcome Flow & Access Requests with Anti-Spam Cooldown / 24h Block
+# ---------------------------------------------------------------------------
+
+def test_user_store_access_requests_cooldown_block_reset_and_invite_cleanup(tmp_path: Path):
+    store = UserStore(db_path=tmp_path / "users.db", super_admin_id=SUPER_ADMIN_ID, auto_seed_env=False)
+    inv_adm = store.create_invite(SUPER_ADMIN_ID)
+    store.redeem_invite(inv_adm["token"], ADMIN_ID, username="admin_one", first_name="Admin")
+    store.set_user_role(SUPER_ADMIN_ID, ADMIN_ID, ROLE_ADMIN)
+
+    guest_id = 505001
+    t0 = datetime(2026, 12, 28, 12, 0, 0, tzinfo=timezone.utc)
+
+    # Already registered user -> already_member
+    assert store.create_access_request(SUPER_ADMIN_ID, now_utc=t0)["status"] == "already_member"
+
+    # Attempt 1: created, rejection_count=0, no block button
+    r1 = store.create_access_request(guest_id, username="guest1", first_name="Guest", now_utc=t0)
+    assert r1["ok"] is True
+    assert r1["status"] == "created"
+    assert r1["rejection_count"] == 0
+    assert r1["attempt_number"] == 1
+    assert r1["show_block_button"] is False
+
+    # Duplicate while pending -> already_pending
+    r1_dup = store.create_access_request(guest_id, now_utc=t0 + timedelta(seconds=10))
+    assert r1_dup["ok"] is False
+    assert r1_dup["status"] == "already_pending"
+
+    # Reject #1 -> 60s cooldown
+    rej1 = store.reject_access_request(ADMIN_ID, guest_id, cooldown_sec=60, now_utc=t0 + timedelta(seconds=15))
+    assert rej1["ok"] is True
+    assert rej1["rejection_count"] == 1
+
+    # Inside 60s cooldown -> cooldown with retry_after_sec
+    cd = store.create_access_request(guest_id, now_utc=t0 + timedelta(seconds=45))
+    assert cd["ok"] is False
+    assert cd["status"] == "cooldown"
+    assert 25 <= cd["retry_after_sec"] <= 35
+
+    # Attempt 2 after 60s -> created, rejection_count=1, still no block button
+    t2 = t0 + timedelta(seconds=80)
+    r2 = store.create_access_request(guest_id, now_utc=t2)
+    assert r2["ok"] is True
+    assert r2["rejection_count"] == 1
+    assert r2["attempt_number"] == 2
+    assert r2["show_block_button"] is False
+
+    rej2 = store.reject_access_request(ADMIN_ID, guest_id, cooldown_sec=60, now_utc=t2 + timedelta(seconds=5))
+    assert rej2["rejection_count"] == 2
+
+    # Attempt 3 after 60s -> show_block_button is True!
+    t3 = t2 + timedelta(seconds=70)
+    r3 = store.create_access_request(guest_id, now_utc=t3)
+    assert r3["ok"] is True
+    assert r3["rejection_count"] == 2
+    assert r3["attempt_number"] == 3
+    assert r3["show_block_button"] is True
+
+    # Block for 24h
+    blk = store.block_access_request(SUPER_ADMIN_ID, guest_id, block_hours=24, now_utc=t3 + timedelta(seconds=5))
+    assert blk["ok"] is True
+    assert blk["status"] == "blocked"
+
+    # Attempt during 24h block -> blocked
+    during_blk = store.create_access_request(guest_id, now_utc=t3 + timedelta(hours=12))
+    assert during_blk["ok"] is False
+    assert during_blk["status"] == "blocked"
+    assert during_blk["retry_after_sec"] > 3600
+
+    # After 24h block expires -> counters reset cleanly (rejection_count=0, no block button)
+    t_after_blk = t3 + timedelta(hours=25)
+    r_reset = store.create_access_request(guest_id, now_utc=t_after_blk)
+    assert r_reset["ok"] is True
+    assert r_reset["rejection_count"] == 0
+    assert r_reset["attempt_number"] == 1
+    assert r_reset["show_block_button"] is False
+
+    # Redeeming an invite clears the pending access_request to approved
+    inv_guest = store.create_invite(SUPER_ADMIN_ID, now_utc=t_after_blk)
+    redeemed = store.redeem_invite(inv_guest["token"], guest_id, username="guest1", now_utc=t_after_blk)
+    assert redeemed["status"] == "redeemed"
+    req_after_inv = store.get_access_request(guest_id)
+    assert req_after_inv is not None
+    assert req_after_inv["status"] == "approved"
+    assert req_after_inv["rejection_count"] == 0
+
+
+def test_telegram_start_welcome_for_authorized_guest_and_invite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    tg, store, db, _, _ = _make_telegram_fixture(tmp_path, monkeypatch)
+    try:
+        # 1. Authorized super_admin /start -> concise product welcome + /help + WebApp button, NO full command dump
+        sa_reply, sa_markup = tg.handle_incoming_message("/start", chat_id=SUPER_ADMIN_ID, user_id=SUPER_ADMIN_ID)
+        assert sa_reply is not None
+        assert "Kronos" in sa_reply
+        assert "/help" in sa_reply
+        assert "/promote" not in sa_reply and "/positions" not in sa_reply
+        for forbidden in ("modal", "rpyc", "mt5", "tick", "тик:"):
+            assert forbidden not in sa_reply.lower()
+        assert sa_markup is not None
+        assert sa_markup["inline_keyboard"][0][0]["web_app"]["url"] == "https://dash.kronos.test"
+
+        # 2. Unauthorized guest /start -> welcome + access notice + req_access inline button
+        guest_reply, guest_markup = tg.handle_incoming_message("/start", chat_id=STRANGER_ID, user_id=STRANGER_ID)
+        assert guest_reply is not None
+        assert "Kronos" in guest_reply
+        assert "доступа" in guest_reply.lower()
+        for forbidden in ("modal", "rpyc", "mt5", "tick", "тик:"):
+            assert forbidden not in guest_reply.lower()
+        assert guest_markup == {
+            "inline_keyboard": [[{"text": "🔑 Запросить доступ", "callback_data": "req_access"}]]
+        }
+
+        # 3. /start inv_<token> still activates invite immediately
+        inv = store.create_invite(SUPER_ADMIN_ID)
+        inv_reply, inv_markup = tg.handle_incoming_message(
+            f"/start inv_{inv['token']}",
+            chat_id=VIEWER_ID,
+            user_id=VIEWER_ID,
+            username="inv_user",
+            first_name="InvUser",
+        )
+        assert inv_reply is not None and "добро пожаловать" in inv_reply.lower()
+        assert inv_markup is not None and inv_markup["inline_keyboard"][0][0]["web_app"]["url"] == "https://dash.kronos.test"
+        assert store.get_user(VIEWER_ID)["role"] == ROLE_VIEWER
+    finally:
+        db.close()
+
+
+def test_telegram_access_request_callback_flow_antispam_block_and_race_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    tg, store, db, api_calls, _ = _make_telegram_fixture(tmp_path, monkeypatch)
+    msg_id_seq = {"n": 100}
+
+    class _SeqResp:
+        ok = True
+        status_code = 200
+        text = '{"ok": true}'
+
+        def __init__(self, mid: int):
+            self._mid = mid
+
+        def json(self):
+            return {"ok": True, "result": {"message_id": self._mid, "username": "kronos_test_bot"}}
+
+    def _seq_post(url, json=None, timeout=None):
+        method = url.rsplit("/", 1)[-1]
+        msg_id_seq["n"] += 1
+        api_calls.append({"method": method, "json": json, "returned_msg_id": msg_id_seq["n"]})
+        return _SeqResp(msg_id_seq["n"])
+
+    monkeypatch.setattr(tg._send_session, "post", _seq_post)
+
+    try:
+        # Setup: super_admin (SUPER_ADMIN_ID), admin (ADMIN_ID), and plain viewer (VIEWER_ID)
+        for uid, uname in ((ADMIN_ID, "adm_two"), (VIEWER_ID, "just_viewer")):
+            inv = store.create_invite(SUPER_ADMIN_ID)
+            store.redeem_invite(inv["token"], uid, username=uname, first_name=uname)
+        store.set_user_role(SUPER_ADMIN_ID, ADMIN_ID, ROLE_ADMIN)
+
+        guest_spam = 777001
+        guest_ok = 777002
+
+        def _cb(cb_id: str, uid: int, data: str, username: str = "guest", first_name: str = "Guest", msg_id: int = 1):
+            return {
+                "id": cb_id,
+                "from": {"id": uid, "username": username, "first_name": first_name},
+                "message": {"chat": {"id": uid}, "message_id": msg_id},
+                "data": data,
+            }
+
+        # 1. Guest sends 1st request -> sent to BOTH super_admin and admin with 2 buttons (NO block button)
+        api_calls.clear()
+        tg._handle_callback_query(_cb("cb1", guest_spam, "req_access", username="spammer", first_name="Spam"))
+        admin_sends = [
+            c for c in api_calls
+            if c["method"] == "sendMessage" and str(c["json"]["chat_id"]) in (str(SUPER_ADMIN_ID), str(ADMIN_ID))
+        ]
+        assert len(admin_sends) == 2
+        for card in admin_sends:
+            kb = card["json"]["reply_markup"]["inline_keyboard"]
+            assert len(kb) == 1  # only approve & reject, no block row!
+            assert [b["callback_data"] for b in kb[0]] == [f"req_approve:{guest_spam}", f"req_reject:{guest_spam}"]
+
+        # Duplicate click while pending -> answerCallbackQuery only, NO duplicate admin sends
+        api_calls.clear()
+        tg._handle_callback_query(_cb("cb1_dup", guest_spam, "req_access", username="spammer", first_name="Spam"))
+        assert not any(c["method"] == "sendMessage" for c in api_calls)
+        assert any(c["method"] == "answerCallbackQuery" and "уже отправлен" in c["json"]["text"].lower() for c in api_calls)
+
+        # Non-admin viewer CANNOT approve/reject/block
+        api_calls.clear()
+        tg._handle_callback_query(_cb("cb_bad", VIEWER_ID, f"req_approve:{guest_spam}", username="just_viewer"))
+        assert any(
+            c["method"] == "answerCallbackQuery" and c["json"].get("show_alert") is True
+            for c in api_calls
+        )
+        assert store.get_user(guest_spam) is None
+        assert store.get_access_request(guest_spam)["status"] == "pending"
+
+        # 2. Admin rejects attempt #1 -> edits BOTH admin cards, sends guest retry button, sets 60s cooldown
+        api_calls.clear()
+        tg._handle_callback_query(_cb("cb_rej1", ADMIN_ID, f"req_reject:{guest_spam}", username="adm_two"))
+        edits = [c for c in api_calls if c["method"] == "editMessageText"]
+        assert {str(e["json"]["chat_id"]) for e in edits} == {str(SUPER_ADMIN_ID), str(ADMIN_ID)}
+        assert all(e["json"]["reply_markup"] == {"inline_keyboard": []} for e in edits)
+        guest_notice = next(
+            c for c in api_calls if c["method"] == "sendMessage" and str(c["json"]["chat_id"]) == str(guest_spam)
+        )
+        assert "1 минуту" in guest_notice["json"]["text"]
+        assert guest_notice["json"]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "req_access"
+
+        # Guest clicking immediately inside 60s cooldown -> alert with remaining seconds, no admin spam
+        api_calls.clear()
+        tg._handle_callback_query(_cb("cb_cd", guest_spam, "req_access", username="spammer"))
+        assert not any(c["method"] == "sendMessage" for c in api_calls)
+        cd_ans = next(c for c in api_calls if c["method"] == "answerCallbackQuery")
+        assert cd_ans["json"].get("show_alert") is True
+        assert "сек" in cd_ans["json"]["text"]
+
+        # Expire cooldown -> Attempt #2 -> Reject #2 -> Expire cooldown -> Attempt #3 (shows Block 24h button!)
+        with store._connect() as conn:
+            conn.execute("UPDATE access_requests SET cooldown_until = '2020-01-01T00:00:00+00:00' WHERE user_id = ?", (guest_spam,))
+        tg._handle_callback_query(_cb("cb2", guest_spam, "req_access", username="spammer", first_name="Spam"))
+        tg._handle_callback_query(_cb("cb_rej2", ADMIN_ID, f"req_reject:{guest_spam}", username="adm_two"))
+        with store._connect() as conn:
+            conn.execute("UPDATE access_requests SET cooldown_until = '2020-01-01T00:00:00+00:00' WHERE user_id = ?", (guest_spam,))
+
+        api_calls.clear()
+        tg._handle_callback_query(_cb("cb3", guest_spam, "req_access", username="spammer", first_name="Spam"))
+        admin_sends_3 = [
+            c for c in api_calls
+            if c["method"] == "sendMessage" and str(c["json"]["chat_id"]) in (str(SUPER_ADMIN_ID), str(ADMIN_ID))
+        ]
+        assert len(admin_sends_3) == 2
+        for card in admin_sends_3:
+            assert "Попытка #3" in card["json"]["text"]
+            kb = card["json"]["reply_markup"]["inline_keyboard"]
+            assert len(kb) == 2
+            assert kb[1][0]["callback_data"] == f"req_block:{guest_spam}"
+
+        # 3. Super admin clicks Block 24h -> guest blocked, no button in guest notice, subsequent click blocked
+        sa_card_3 = next(c for c in admin_sends_3 if str(c["json"]["chat_id"]) == str(SUPER_ADMIN_ID))
+        api_calls.clear()
+        tg._handle_callback_query(
+            _cb("cb_blk", SUPER_ADMIN_ID, f"req_block:{guest_spam}", username="owner", msg_id=sa_card_3["returned_msg_id"])
+        )
+        assert len([c for c in api_calls if c["method"] == "editMessageText"]) == 2
+        guest_blk_msg = next(
+            c for c in api_calls if c["method"] == "sendMessage" and str(c["json"]["chat_id"]) == str(guest_spam)
+        )
+        assert "24 часа" in guest_blk_msg["json"]["text"]
+        assert "reply_markup" not in guest_blk_msg["json"]
+
+        api_calls.clear()
+        tg._handle_callback_query(_cb("cb_blk_try", guest_spam, "req_access", username="spammer"))
+        blk_ans = next(c for c in api_calls if c["method"] == "answerCallbackQuery")
+        assert blk_ans["json"].get("show_alert") is True
+        assert "заблокирован" in blk_ans["json"]["text"].lower()
+
+        # 4. Approval flow & multi-admin race protection for guest_ok
+        api_calls.clear()
+        tg._handle_callback_query(_cb("cb_ok_req", guest_ok, "req_access", username="goodfriend", first_name="Good"))
+        admin2_card = next(
+            c for c in api_calls if c["method"] == "sendMessage" and str(c["json"]["chat_id"]) == str(ADMIN_ID)
+        )
+
+        # Super admin approves first
+        api_calls.clear()
+        tg._handle_callback_query(_cb("cb_ok_app", SUPER_ADMIN_ID, f"req_approve:{guest_ok}", username="owner"))
+        approved_user = store.get_user(guest_ok)
+        assert approved_user is not None and approved_user["role"] == ROLE_VIEWER
+        assert approved_user["permissions"]["can_view_tech"] is False
+        # sync_user_commands called for guest_ok
+        assert any(
+            c["method"] == "setMyCommands" and c["json"]["scope"] == {"type": "chat", "chat_id": guest_ok}
+            for c in api_calls
+        )
+        # Both admin cards edited cleanly without buttons
+        assert {str(c["json"]["chat_id"]) for c in api_calls if c["method"] == "editMessageText"} == {
+            str(SUPER_ADMIN_ID),
+            str(ADMIN_ID),
+        }
+        # Guest received clean approval message with Mini App button
+        ok_msg = next(
+            c for c in api_calls if c["method"] == "sendMessage" and str(c["json"]["chat_id"]) == str(guest_ok)
+        )
+        assert "одобрен" in ok_msg["json"]["text"].lower()
+        assert ok_msg["json"]["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"] == "https://dash.kronos.test"
+
+        # Second admin clicks stale approve button -> already_resolved safely
+        api_calls.clear()
+        tg._handle_callback_query(
+            _cb("cb_ok_stale", ADMIN_ID, f"req_approve:{guest_ok}", username="adm_two", msg_id=admin2_card["returned_msg_id"])
+        )
+        stale_ans = next(c for c in api_calls if c["method"] == "answerCallbackQuery")
+        assert "уже обработана" in stale_ans["json"]["text"].lower()
+        assert any(
+            c["method"] == "editMessageText" and c["json"]["reply_markup"] == {"inline_keyboard": []}
+            for c in api_calls
+        )
+    finally:
+        db.close()

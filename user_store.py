@@ -11,6 +11,8 @@ and `dashboard` containers (both running as UID 1000 `appuser`):
 
 from __future__ import annotations
 
+import json
+import math
 import os
 import secrets
 import sqlite3
@@ -31,6 +33,13 @@ GRANULAR_FLAGS = (
 )
 
 DEFAULT_INVITE_TTL_HOURS = 24.0
+DEFAULT_REQUEST_COOLDOWN_SEC = 60.0
+DEFAULT_REQUEST_BLOCK_HOURS = 24.0
+
+REQUEST_STATUS_PENDING = "pending"
+REQUEST_STATUS_APPROVED = "approved"
+REQUEST_STATUS_REJECTED = "rejected"
+REQUEST_STATUS_BLOCKED = "blocked"
 
 DEFAULT_BOT_COMMANDS: tuple = (
     {"command": "start", "description": "Начать работу или активировать приглашение"},
@@ -242,6 +251,42 @@ def _row_to_invite_dict(row: sqlite3.Row) -> Dict[str, Any]:
     return d
 
 
+def _parse_admin_messages_json(raw: Any) -> List[Dict[str, int]]:
+    if not raw or not isinstance(raw, str):
+        return []
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    out: List[Dict[str, int]] = []
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        cid = parse_telegram_id(item.get("chat_id"))
+        mid = parse_telegram_id(item.get("message_id"))
+        if cid is not None and mid is not None:
+            out.append({"chat_id": cid, "message_id": mid})
+    return out
+
+
+def _row_to_access_request_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    return {
+        "user_id": int(row["user_id"]),
+        "username": row["username"],
+        "first_name": row["first_name"],
+        "status": str(row["status"]),
+        "rejection_count": int(row["rejection_count"] or 0),
+        "requested_at": str(row["requested_at"]),
+        "resolved_at": row["resolved_at"],
+        "resolved_by": int(row["resolved_by"]) if row["resolved_by"] is not None else None,
+        "cooldown_until": row["cooldown_until"],
+        "blocked_until": row["blocked_until"],
+        "admin_messages": _parse_admin_messages_json(row["admin_messages_json"]),
+    }
+
+
 class UserStore:
     """Thread-safe and multi-process-safe SQLite store for Kronos users and invites."""
 
@@ -307,6 +352,23 @@ class UserStore:
                     used_by INTEGER,
                     used_at TEXT,
                     revoked INTEGER NOT NULL DEFAULT 0
+                );
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS access_requests (
+                    user_id INTEGER PRIMARY KEY,
+                    username TEXT,
+                    first_name TEXT,
+                    status TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'blocked')),
+                    rejection_count INTEGER NOT NULL DEFAULT 0,
+                    requested_at TEXT NOT NULL,
+                    resolved_at TEXT,
+                    resolved_by INTEGER,
+                    cooldown_until TEXT,
+                    blocked_until TEXT,
+                    admin_messages_json TEXT NOT NULL DEFAULT '[]'
                 );
                 """
             )
@@ -453,6 +515,13 @@ class UserStore:
         return [
             u for u in self.list_users()
             if bool(u["permissions"].get(permission_name, False))
+        ]
+
+    def get_admin_users(self) -> List[Dict[str, Any]]:
+        """Return all users with role `admin` or `super_admin`."""
+        return [
+            u for u in self.list_users()
+            if u["role"] in (ROLE_ADMIN, ROLE_SUPER_ADMIN)
         ]
 
     def touch_user(
@@ -748,6 +817,20 @@ class UserStore:
                 """,
                 (uid, clean_username, clean_first, ROLE_VIEWER, inv["created_by"], now_iso, now_iso),
             )
+            # Clear any pending/rejected/blocked access request for this user
+            conn.execute(
+                """
+                UPDATE access_requests
+                SET status = ?,
+                    rejection_count = 0,
+                    resolved_at = ?,
+                    resolved_by = ?,
+                    cooldown_until = NULL,
+                    blocked_until = NULL
+                WHERE user_id = ?
+                """,
+                (REQUEST_STATUS_APPROVED, now_iso, inv["created_by"], uid),
+            )
             new_user_row = conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
             new_inv_row = conn.execute("SELECT * FROM invites WHERE token = ?", (clean_token,)).fetchone()
             conn.execute("COMMIT;")
@@ -935,6 +1018,408 @@ class UserStore:
             updated = conn.execute("SELECT * FROM invites WHERE token = ?", (clean_token,)).fetchone()
             conn.execute("COMMIT;")
             return _row_to_invite_dict(updated)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Access Requests & Anti-Spam Cooldown / 24h Block
+    # ------------------------------------------------------------------
+
+    def get_access_request(self, user_id: Union[int, str]) -> Optional[Dict[str, Any]]:
+        uid = parse_telegram_id(user_id)
+        if uid is None:
+            return None
+        conn = self._connect()
+        try:
+            row = conn.execute("SELECT * FROM access_requests WHERE user_id = ?", (uid,)).fetchone()
+            return _row_to_access_request_dict(row) if row is not None else None
+        finally:
+            conn.close()
+
+    def create_access_request(
+        self,
+        user_id: Union[int, str],
+        username: Optional[str] = None,
+        first_name: Optional[str] = None,
+        cooldown_sec: float = DEFAULT_REQUEST_COOLDOWN_SEC,
+        now_utc: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """
+        Atomically create or re-open an access request for a guest user with anti-spam guards:
+        - `already_member`: user already registered in `users`
+        - `blocked`: active 24h block (`blocked_until > now`), includes `retry_after_sec`
+        - `already_pending`: active pending request exists (prevents duplicate admin spam)
+        - `cooldown`: within post-rejection cooldown (`cooldown_until > now`), includes `retry_after_sec`
+        - `created`: pending request recorded, includes `rejection_count`, `attempt_number`,
+          and `show_block_button = (rejection_count >= 2)`
+        """
+        uid = parse_telegram_id(user_id)
+        if uid is None or uid <= 0:
+            raise ValueError(f"Invalid user_id for access request: {user_id!r}")
+
+        now = _utc_now(now_utc)
+        now_iso = _iso_utc(now)
+        clean_username = username.lstrip("@").strip() if isinstance(username, str) and username.strip() else None
+        clean_first = first_name.strip() if isinstance(first_name, str) and first_name.strip() else None
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            existing_user = conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
+            if existing_user is not None:
+                conn.execute("COMMIT;")
+                return {
+                    "ok": False,
+                    "status": "already_member",
+                    "user": _row_to_user_dict(existing_user),
+                }
+
+            req_row = conn.execute("SELECT * FROM access_requests WHERE user_id = ?", (uid,)).fetchone()
+            rejection_count = 0
+
+            if req_row is not None:
+                req_dict = _row_to_access_request_dict(req_row)
+                rejection_count = int(req_row["rejection_count"] or 0)
+
+                blocked_dt = _parse_iso_utc(req_row["blocked_until"])
+                if blocked_dt is not None:
+                    if blocked_dt > now:
+                        retry_after = max(1, int(math.ceil((blocked_dt - now).total_seconds())))
+                        conn.execute("COMMIT;")
+                        return {
+                            "ok": False,
+                            "status": "blocked",
+                            "retry_after_sec": retry_after,
+                            "blocked_until": req_row["blocked_until"],
+                            "request": req_dict,
+                        }
+                    # Previous 24h block has expired -> reset counters cleanly
+                    rejection_count = 0
+
+                if str(req_row["status"]) == REQUEST_STATUS_PENDING:
+                    conn.execute("COMMIT;")
+                    return {
+                        "ok": False,
+                        "status": "already_pending",
+                        "request": req_dict,
+                    }
+
+                cooldown_dt = _parse_iso_utc(req_row["cooldown_until"])
+                if cooldown_dt is not None and cooldown_dt > now:
+                    retry_after = max(1, int(math.ceil((cooldown_dt - now).total_seconds())))
+                    conn.execute("COMMIT;")
+                    return {
+                        "ok": False,
+                        "status": "cooldown",
+                        "retry_after_sec": retry_after,
+                        "cooldown_until": req_row["cooldown_until"],
+                        "request": req_dict,
+                    }
+
+                final_username = clean_username if clean_username is not None else req_row["username"]
+                final_first = clean_first if clean_first is not None else req_row["first_name"]
+                conn.execute(
+                    """
+                    UPDATE access_requests
+                    SET username = ?,
+                        first_name = ?,
+                        status = ?,
+                        rejection_count = ?,
+                        requested_at = ?,
+                        resolved_at = NULL,
+                        resolved_by = NULL,
+                        cooldown_until = NULL,
+                        blocked_until = NULL,
+                        admin_messages_json = '[]'
+                    WHERE user_id = ?
+                    """,
+                    (final_username, final_first, REQUEST_STATUS_PENDING, rejection_count, now_iso, uid),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO access_requests (
+                        user_id, username, first_name, status, rejection_count,
+                        requested_at, resolved_at, resolved_by,
+                        cooldown_until, blocked_until, admin_messages_json
+                    ) VALUES (?, ?, ?, ?, 0, ?, NULL, NULL, NULL, NULL, '[]')
+                    """,
+                    (uid, clean_username, clean_first, REQUEST_STATUS_PENDING, now_iso),
+                )
+
+            created_row = conn.execute("SELECT * FROM access_requests WHERE user_id = ?", (uid,)).fetchone()
+            conn.execute("COMMIT;")
+            created_dict = _row_to_access_request_dict(created_row)
+            return {
+                "ok": True,
+                "status": "created",
+                "rejection_count": rejection_count,
+                "attempt_number": rejection_count + 1,
+                "show_block_button": rejection_count >= 2,
+                "request": created_dict,
+            }
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def save_request_admin_messages(
+        self,
+        user_id: Union[int, str],
+        messages: Sequence[Dict[str, Any]],
+    ) -> None:
+        """Persist `(chat_id, message_id)` pairs of admin notification cards for synchronized editing."""
+        uid = parse_telegram_id(user_id)
+        if uid is None:
+            return
+        normalized: List[Dict[str, int]] = []
+        for item in messages or ():
+            if not isinstance(item, dict):
+                continue
+            cid = parse_telegram_id(item.get("chat_id"))
+            mid = parse_telegram_id(item.get("message_id"))
+            if cid is not None and mid is not None:
+                normalized.append({"chat_id": cid, "message_id": mid})
+        encoded = json.dumps(normalized, separators=(",", ":"))
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            conn.execute(
+                "UPDATE access_requests SET admin_messages_json = ? WHERE user_id = ?",
+                (encoded, uid),
+            )
+            conn.execute("COMMIT;")
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def approve_access_request(
+        self,
+        actor_id: Union[int, str],
+        target_user_id: Union[int, str],
+        now_utc: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Atomically approve a pending access request and grant `viewer` access (all flags 0)."""
+        aid = parse_telegram_id(actor_id)
+        tid = parse_telegram_id(target_user_id)
+        if aid is None or tid is None:
+            raise ValueError("Invalid actor_id or target_user_id")
+
+        now_iso = _iso_utc(_utc_now(now_utc))
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            actor_row = conn.execute("SELECT * FROM users WHERE user_id = ?", (aid,)).fetchone()
+            if actor_row is None or str(actor_row["role"]) not in (ROLE_ADMIN, ROLE_SUPER_ADMIN):
+                raise PermissionDeniedError("Только администратор может обрабатывать запросы на доступ")
+
+            req_row = conn.execute("SELECT * FROM access_requests WHERE user_id = ?", (tid,)).fetchone()
+            if req_row is None:
+                raise NotFoundError(f"Заявка пользователя {tid} не найдена")
+
+            admin_messages = _parse_admin_messages_json(req_row["admin_messages_json"])
+            if str(req_row["status"]) != REQUEST_STATUS_PENDING:
+                conn.execute("COMMIT;")
+                return {
+                    "ok": False,
+                    "status": "already_resolved",
+                    "request": _row_to_access_request_dict(req_row),
+                    "admin_messages": admin_messages,
+                }
+
+            existing_user = conn.execute("SELECT * FROM users WHERE user_id = ?", (tid,)).fetchone()
+            if existing_user is None:
+                conn.execute(
+                    """
+                    INSERT INTO users (
+                        user_id, username, first_name, role,
+                        can_invite, can_pause, can_close_all, can_view_tech,
+                        invited_by, created_at, last_seen_at
+                    ) VALUES (?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?)
+                    """,
+                    (tid, req_row["username"], req_row["first_name"], ROLE_VIEWER, aid, now_iso, now_iso),
+                )
+
+            conn.execute(
+                """
+                UPDATE access_requests
+                SET status = ?,
+                    rejection_count = 0,
+                    resolved_at = ?,
+                    resolved_by = ?,
+                    cooldown_until = NULL,
+                    blocked_until = NULL
+                WHERE user_id = ?
+                """,
+                (REQUEST_STATUS_APPROVED, now_iso, aid, tid),
+            )
+            user_row = conn.execute("SELECT * FROM users WHERE user_id = ?", (tid,)).fetchone()
+            updated_req = conn.execute("SELECT * FROM access_requests WHERE user_id = ?", (tid,)).fetchone()
+            conn.execute("COMMIT;")
+            return {
+                "ok": True,
+                "status": REQUEST_STATUS_APPROVED,
+                "user": _row_to_user_dict(user_row),
+                "request": _row_to_access_request_dict(updated_req),
+                "admin_messages": admin_messages,
+            }
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def reject_access_request(
+        self,
+        actor_id: Union[int, str],
+        target_user_id: Union[int, str],
+        cooldown_sec: float = DEFAULT_REQUEST_COOLDOWN_SEC,
+        now_utc: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Atomically reject a pending request, increment `rejection_count`, and set 60s cooldown."""
+        aid = parse_telegram_id(actor_id)
+        tid = parse_telegram_id(target_user_id)
+        if aid is None or tid is None:
+            raise ValueError("Invalid actor_id or target_user_id")
+
+        now = _utc_now(now_utc)
+        now_iso = _iso_utc(now)
+        cooldown_iso = _iso_utc(now + timedelta(seconds=max(1.0, float(cooldown_sec))))
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            actor_row = conn.execute("SELECT * FROM users WHERE user_id = ?", (aid,)).fetchone()
+            if actor_row is None or str(actor_row["role"]) not in (ROLE_ADMIN, ROLE_SUPER_ADMIN):
+                raise PermissionDeniedError("Только администратор может обрабатывать запросы на доступ")
+
+            req_row = conn.execute("SELECT * FROM access_requests WHERE user_id = ?", (tid,)).fetchone()
+            if req_row is None:
+                raise NotFoundError(f"Заявка пользователя {tid} не найдена")
+
+            admin_messages = _parse_admin_messages_json(req_row["admin_messages_json"])
+            if str(req_row["status"]) != REQUEST_STATUS_PENDING:
+                conn.execute("COMMIT;")
+                return {
+                    "ok": False,
+                    "status": "already_resolved",
+                    "request": _row_to_access_request_dict(req_row),
+                    "admin_messages": admin_messages,
+                }
+
+            new_rejections = int(req_row["rejection_count"] or 0) + 1
+            conn.execute(
+                """
+                UPDATE access_requests
+                SET status = ?,
+                    rejection_count = ?,
+                    resolved_at = ?,
+                    resolved_by = ?,
+                    cooldown_until = ?,
+                    blocked_until = NULL
+                WHERE user_id = ?
+                """,
+                (REQUEST_STATUS_REJECTED, new_rejections, now_iso, aid, cooldown_iso, tid),
+            )
+            updated_req = conn.execute("SELECT * FROM access_requests WHERE user_id = ?", (tid,)).fetchone()
+            conn.execute("COMMIT;")
+            return {
+                "ok": True,
+                "status": REQUEST_STATUS_REJECTED,
+                "rejection_count": new_rejections,
+                "cooldown_until": cooldown_iso,
+                "request": _row_to_access_request_dict(updated_req),
+                "admin_messages": admin_messages,
+            }
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def block_access_request(
+        self,
+        actor_id: Union[int, str],
+        target_user_id: Union[int, str],
+        block_hours: float = DEFAULT_REQUEST_BLOCK_HOURS,
+        now_utc: Optional[datetime] = None,
+    ) -> Dict[str, Any]:
+        """Atomically block a pending access request for 24h (anti-spam block on repeat attempts)."""
+        aid = parse_telegram_id(actor_id)
+        tid = parse_telegram_id(target_user_id)
+        if aid is None or tid is None:
+            raise ValueError("Invalid actor_id or target_user_id")
+
+        now = _utc_now(now_utc)
+        now_iso = _iso_utc(now)
+        blocked_iso = _iso_utc(now + timedelta(hours=max(0.1, float(block_hours))))
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            actor_row = conn.execute("SELECT * FROM users WHERE user_id = ?", (aid,)).fetchone()
+            if actor_row is None or str(actor_row["role"]) not in (ROLE_ADMIN, ROLE_SUPER_ADMIN):
+                raise PermissionDeniedError("Только администратор может обрабатывать запросы на доступ")
+
+            req_row = conn.execute("SELECT * FROM access_requests WHERE user_id = ?", (tid,)).fetchone()
+            if req_row is None:
+                raise NotFoundError(f"Заявка пользователя {tid} не найдена")
+
+            admin_messages = _parse_admin_messages_json(req_row["admin_messages_json"])
+            if str(req_row["status"]) != REQUEST_STATUS_PENDING:
+                conn.execute("COMMIT;")
+                return {
+                    "ok": False,
+                    "status": "already_resolved",
+                    "request": _row_to_access_request_dict(req_row),
+                    "admin_messages": admin_messages,
+                }
+
+            new_rejections = int(req_row["rejection_count"] or 0) + 1
+            conn.execute(
+                """
+                UPDATE access_requests
+                SET status = ?,
+                    rejection_count = ?,
+                    resolved_at = ?,
+                    resolved_by = ?,
+                    cooldown_until = NULL,
+                    blocked_until = ?
+                WHERE user_id = ?
+                """,
+                (REQUEST_STATUS_BLOCKED, new_rejections, now_iso, aid, blocked_iso, tid),
+            )
+            updated_req = conn.execute("SELECT * FROM access_requests WHERE user_id = ?", (tid,)).fetchone()
+            conn.execute("COMMIT;")
+            return {
+                "ok": True,
+                "status": REQUEST_STATUS_BLOCKED,
+                "rejection_count": new_rejections,
+                "blocked_until": blocked_iso,
+                "request": _row_to_access_request_dict(updated_req),
+                "admin_messages": admin_messages,
+            }
         except Exception:
             try:
                 conn.execute("ROLLBACK;")

@@ -524,22 +524,21 @@ class TelegramController:
             self.sync_all_user_commands()
         return ok
 
-    def send_message(
+    def _send_message_internal(
         self,
         text: str,
         parse_mode: Optional[str] = "HTML",
         reply_markup: Optional[Dict[str, Any]] = None,
         chat_id: Optional[Union[str, int]] = None,
-    ) -> bool:
+    ) -> Tuple[bool, Optional[int]]:
         """
-        Thread-safe sendMessage with HTML tag balancing, 2 retries on 429/5xx,
-        secret redaction in logs, optional target `chat_id` and inline `reply_markup`,
-        and automatic plain-text fallback on HTML 400 parse errors.
+        Internal thread-safe sendMessage returning `(ok, message_id)` with HTML tag balancing,
+        retries on 429/5xx, secret redaction in logs, and plain-text fallback on HTTP 400.
         """
         target_chat = str(chat_id).strip() if chat_id is not None else self.chat_id
         if not self.bot_token or not target_chat:
             logger.debug("Telegram disabled (no-op). Message skipped: %s", str(text)[:120])
-            return False
+            return (False, None)
 
         safe_text = _truncate_message(str(text), TELEGRAM_MAX_MESSAGE_LEN)
         payload: Dict[str, Any] = {
@@ -555,12 +554,23 @@ class TelegramController:
         url = self._api_url("sendMessage")
         max_attempts = 3
 
+        def _extract_msg_id(response: Any) -> Optional[int]:
+            try:
+                body = response.json()
+                if isinstance(body, dict):
+                    res = body.get("result")
+                    if isinstance(res, dict) and res.get("message_id") is not None:
+                        return int(res["message_id"])
+            except Exception:
+                pass
+            return None
+
         with self._send_lock:
             for attempt in range(1, max_attempts + 1):
                 try:
                     resp = self._send_session.post(url, json=payload, timeout=self.request_timeout)
                     if resp.ok:
-                        return True
+                        return (True, _extract_msg_id(resp))
 
                     status = resp.status_code
                     # Автоматический fallback в plain-text, если Telegram отклонил HTML-разметку
@@ -579,13 +589,13 @@ class TelegramController:
                             plain_payload["reply_markup"] = reply_markup
                         fb = self._send_session.post(url, json=plain_payload, timeout=self.request_timeout)
                         if fb.ok:
-                            return True
+                            return (True, _extract_msg_id(fb))
                         logger.error(
                             "Telegram plain-text fallback failed HTTP %s: %s",
                             fb.status_code,
                             self._mask_secrets(fb.text[:200]),
                         )
-                        return False
+                        return (False, None)
 
                     is_transient = status == 429 or status >= 500
                     if is_transient and attempt < max_attempts:
@@ -612,7 +622,7 @@ class TelegramController:
                         status,
                         self._mask_secrets(resp.text[:300]),
                     )
-                    return False
+                    return (False, None)
                 except requests.RequestException as exc:
                     safe_err = self._mask_secrets(exc)
                     if attempt < max_attempts:
@@ -631,9 +641,121 @@ class TelegramController:
                             max_attempts,
                             safe_err,
                         )
-                        return False
+                        return (False, None)
 
-        return False
+        return (False, None)
+
+    def send_message(
+        self,
+        text: str,
+        parse_mode: Optional[str] = "HTML",
+        reply_markup: Optional[Dict[str, Any]] = None,
+        chat_id: Optional[Union[str, int]] = None,
+    ) -> bool:
+        """
+        Thread-safe sendMessage with HTML tag balancing, 2 retries on 429/5xx,
+        secret redaction in logs, optional target `chat_id` and inline `reply_markup`,
+        and automatic plain-text fallback on HTML 400 parse errors.
+        """
+        ok, _ = self._send_message_internal(
+            text=text,
+            parse_mode=parse_mode,
+            reply_markup=reply_markup,
+            chat_id=chat_id,
+        )
+        return ok
+
+    def send_message_returning_id(
+        self,
+        text: str,
+        parse_mode: Optional[str] = "HTML",
+        reply_markup: Optional[Dict[str, Any]] = None,
+        chat_id: Optional[Union[str, int]] = None,
+    ) -> Optional[int]:
+        """Send a Telegram message and return its `message_id` on success (or None)."""
+        ok, msg_id = self._send_message_internal(
+            text=text,
+            parse_mode=parse_mode,
+            reply_markup=reply_markup,
+            chat_id=chat_id,
+        )
+        return msg_id if ok else None
+
+    def answer_callback_query(
+        self,
+        callback_query_id: str,
+        text: Optional[str] = None,
+        show_alert: bool = False,
+    ) -> bool:
+        """Acknowledge an inline button press via Telegram Bot API `answerCallbackQuery`."""
+        cb_id = str(callback_query_id or "").strip()
+        if not self.bot_token or not cb_id:
+            return False
+        payload: Dict[str, Any] = {"callback_query_id": cb_id}
+        if text:
+            payload["text"] = str(text)[:200]
+        if show_alert:
+            payload["show_alert"] = True
+        url = self._api_url("answerCallbackQuery")
+        try:
+            with self._send_lock:
+                resp = self._send_session.post(url, json=payload, timeout=self.request_timeout)
+            if not resp.ok:
+                logger.warning(
+                    "Telegram answerCallbackQuery failed HTTP %s: %s",
+                    resp.status_code,
+                    self._mask_secrets(resp.text[:200]),
+                )
+                return False
+            return True
+        except Exception as exc:
+            logger.warning("Telegram answerCallbackQuery error: %s", self._mask_secrets(exc))
+            return False
+
+    def edit_message_text(
+        self,
+        chat_id: Union[str, int],
+        message_id: int,
+        text: str,
+        parse_mode: Optional[str] = "HTML",
+        reply_markup: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """Edit an existing Telegram message text and inline keyboard via `editMessageText`."""
+        if not self.bot_token:
+            return False
+        safe_text = _truncate_message(str(text), TELEGRAM_MAX_MESSAGE_LEN)
+        payload: Dict[str, Any] = {
+            "chat_id": str(chat_id).strip(),
+            "message_id": int(message_id),
+            "text": safe_text,
+            "disable_web_page_preview": True,
+        }
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        url = self._api_url("editMessageText")
+        try:
+            with self._send_lock:
+                resp = self._send_session.post(url, json=payload, timeout=self.request_timeout)
+            if not resp.ok:
+                logger.warning(
+                    "Telegram editMessageText(chat=%s, msg=%s) failed HTTP %s: %s",
+                    chat_id,
+                    message_id,
+                    resp.status_code,
+                    self._mask_secrets(resp.text[:200]),
+                )
+                return False
+            return True
+        except Exception as exc:
+            logger.warning(
+                "Telegram editMessageText(chat=%s, msg=%s) error: %s",
+                chat_id,
+                message_id,
+                self._mask_secrets(exc),
+            )
+            return False
 
     def send_tech_message(
         self,
@@ -1796,6 +1918,279 @@ class TelegramController:
         )
         return f"✅ С пользователя {self._format_user_display(updated)} (<code>{target_id}</code>) сняты права администратора."
 
+    @staticmethod
+    def _request_access_markup() -> Dict[str, Any]:
+        return {
+            "inline_keyboard": [
+                [{"text": "🔑 Запросить доступ", "callback_data": "req_access"}]
+            ]
+        }
+
+    @staticmethod
+    def _format_duration_short(seconds: int) -> str:
+        secs = max(1, int(seconds))
+        if secs < 60:
+            return f"{secs} сек."
+        mins = (secs + 59) // 60
+        if mins < 60:
+            return f"{mins} мин."
+        hours, rem_mins = divmod(mins, 60)
+        if rem_mins == 0:
+            return f"{hours}ч"
+        return f"{hours}ч {rem_mins}м"
+
+    @staticmethod
+    def _cmd_start_authorized() -> str:
+        return (
+            "👋 <b>Добро пожаловать в Kronos!</b>\n\n"
+            "Бот для мониторинга торговых счетов, открытых позиций, "
+            "истории сделок и статистики в реальном времени.\n\n"
+            "📖 Список доступных команд — /help"
+        )
+
+    @staticmethod
+    def _cmd_start_guest() -> str:
+        return (
+            "👋 <b>Добро пожаловать в Kronos!</b>\n\n"
+            "Бот для мониторинга торговых счетов, открытых позиций, "
+            "истории сделок и статистики в реальном времени.\n\n"
+            "🔒 Вы пока не добавлены в список доступа. "
+            "Нажмите кнопку ниже, чтобы отправить запрос администраторам."
+        )
+
+    def _build_admin_request_card_text(
+        self,
+        req: Dict[str, Any],
+        attempt_number: Optional[int] = None,
+        status_line: Optional[str] = None,
+    ) -> str:
+        display = self._format_user_display(req)
+        uid = req.get("user_id")
+        rejections = int(req.get("rejection_count") or 0)
+        lines = [
+            "🔔 <b>Запрос на доступ в Kronos</b>",
+            f"👤 Пользователь: <b>{display}</b>",
+            f"🆔 ID: <code>{_esc(uid)}</code>",
+        ]
+        if attempt_number is not None and rejections > 0:
+            lines.append(f"⚠️ Попытка #{attempt_number} (ранее отклонено: {rejections})")
+        elif status_line is None and rejections > 0:
+            lines.append(f"⚠️ Попытка #{rejections + 1} (ранее отклонено: {rejections})")
+        if status_line:
+            lines.append(f"\n{status_line}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _build_admin_request_markup(target_user_id: int, show_block_button: bool) -> Dict[str, Any]:
+        rows: List[List[Dict[str, str]]] = [
+            [
+                {"text": "✅ Принять", "callback_data": f"req_approve:{target_user_id}"},
+                {"text": "❌ Отклонить", "callback_data": f"req_reject:{target_user_id}"},
+            ]
+        ]
+        if show_block_button:
+            rows.append([{"text": "⛔ Блок на 24ч", "callback_data": f"req_block:{target_user_id}"}])
+        return {"inline_keyboard": rows}
+
+    def _handle_callback_query(self, callback_query: Dict[str, Any]) -> None:
+        """Process inline keyboard callback_query updates for access requests and admin approvals."""
+        cb_id = str(callback_query.get("id") or "").strip()
+        data = str(callback_query.get("data") or "").strip()
+        sender = callback_query.get("from") or {}
+        actor_id = parse_telegram_id(sender.get("id"))
+        username = sender.get("username")
+        first_name = sender.get("first_name")
+        msg = callback_query.get("message") or {}
+        msg_chat_id = parse_telegram_id((msg.get("chat") or {}).get("id"))
+        msg_id = parse_telegram_id(msg.get("message_id"))
+
+        if self.user_store is None or actor_id is None:
+            self.answer_callback_query(cb_id, "Сервис доступа временно недоступен.", show_alert=True)
+            return
+
+        # 1. Guest clicks "🔑 Запросить доступ"
+        if data == "req_access":
+            try:
+                res = self.user_store.create_access_request(
+                    user_id=actor_id,
+                    username=username,
+                    first_name=first_name,
+                )
+            except Exception as exc:
+                logger.warning("create_access_request failed for %s: %s", actor_id, exc)
+                self.answer_callback_query(cb_id, "Не удалось создать запрос. Попробуйте позже.", show_alert=True)
+                return
+
+            status = res.get("status")
+            if status == "already_member":
+                self.answer_callback_query(cb_id, "У вас уже есть доступ к Kronos.")
+                return
+            if status == "already_pending":
+                self.answer_callback_query(cb_id, "Запрос уже отправлен. Ожидайте решения администратора.")
+                return
+            if status == "cooldown":
+                retry_sec = int(res.get("retry_after_sec") or 60)
+                self.answer_callback_query(
+                    cb_id,
+                    f"Повторный запрос будет доступен через {retry_sec} сек.",
+                    show_alert=True,
+                )
+                return
+            if status == "blocked":
+                retry_sec = int(res.get("retry_after_sec") or 3600)
+                rem_str = self._format_duration_short(retry_sec)
+                self.answer_callback_query(
+                    cb_id,
+                    f"Запросы доступа временно заблокированы (осталось ~{rem_str}).",
+                    show_alert=True,
+                )
+                return
+
+            # status == "created"
+            self.answer_callback_query(cb_id, "Запрос отправлен администраторам.")
+            guest_chat = msg_chat_id or actor_id
+            self.send_message(
+                "📨 Запрос на доступ отправлен администраторам. Как только его рассмотрят, я напишу.",
+                parse_mode="HTML",
+                chat_id=guest_chat,
+            )
+
+            req_obj = res["request"]
+            card_text = self._build_admin_request_card_text(
+                req_obj,
+                attempt_number=int(res.get("attempt_number") or 1),
+            )
+            card_markup = self._build_admin_request_markup(
+                target_user_id=actor_id,
+                show_block_button=bool(res.get("show_block_button", False)),
+            )
+
+            admin_messages: List[Dict[str, int]] = []
+            for adm in self.user_store.get_admin_users():
+                adm_uid = adm["user_id"]
+                sent_id = self.send_message_returning_id(
+                    card_text,
+                    parse_mode="HTML",
+                    reply_markup=card_markup,
+                    chat_id=adm_uid,
+                )
+                if sent_id is not None:
+                    admin_messages.append({"chat_id": adm_uid, "message_id": sent_id})
+            self.user_store.save_request_admin_messages(actor_id, admin_messages)
+            return
+
+        # 2. Admin clicks "✅ Принять" / "❌ Отклонить" / "⛔ Блок на 24ч"
+        action_map = {
+            "req_approve:": "approve",
+            "req_reject:": "reject",
+            "req_block:": "block",
+        }
+        matched_action = None
+        target_uid = None
+        for prefix, act_name in action_map.items():
+            if data.startswith(prefix):
+                matched_action = act_name
+                target_uid = parse_telegram_id(data[len(prefix):])
+                break
+
+        if matched_action is None or target_uid is None:
+            self.answer_callback_query(cb_id)
+            return
+
+        actor = self.user_store.touch_user(actor_id, username=username, first_name=first_name)
+        if actor is None or actor["role"] not in (ROLE_ADMIN, ROLE_SUPER_ADMIN):
+            self.answer_callback_query(cb_id, "Недостаточно прав для этого действия.", show_alert=True)
+            return
+
+        try:
+            if matched_action == "approve":
+                res = self.user_store.approve_access_request(actor_id, target_uid)
+            elif matched_action == "reject":
+                res = self.user_store.reject_access_request(actor_id, target_uid)
+            else:
+                res = self.user_store.block_access_request(actor_id, target_uid)
+        except AccessError as exc:
+            self.answer_callback_query(cb_id, str(exc), show_alert=True)
+            return
+        except Exception as exc:
+            logger.warning("Access request action %s failed: %s", matched_action, exc)
+            self.answer_callback_query(cb_id, "Не удалось обработать заявку.", show_alert=True)
+            return
+
+        req_obj = res.get("request") or {"user_id": target_uid}
+        if res.get("status") == "already_resolved":
+            self.answer_callback_query(cb_id, "Заявка уже обработана другим администратором.")
+            if msg_chat_id is not None and msg_id is not None:
+                stale_text = self._build_admin_request_card_text(
+                    req_obj,
+                    status_line="ℹ️ <i>Заявка уже была обработана ранее.</i>",
+                )
+                self.edit_message_text(
+                    chat_id=msg_chat_id,
+                    message_id=msg_id,
+                    text=stale_text,
+                    parse_mode="HTML",
+                    reply_markup={"inline_keyboard": []},
+                )
+            return
+
+        actor_display = self._format_user_display(actor)
+        if matched_action == "approve":
+            status_line = f"✅ <b>Одобрено</b> администратором {actor_display}"
+            cb_toast = "Доступ одобрен."
+        elif matched_action == "reject":
+            rej_cnt = int(res.get("rejection_count") or 1)
+            status_line = f"❌ <b>Отклонено</b> администратором {actor_display} (отклонений: {rej_cnt})"
+            cb_toast = "Запрос отклонён."
+        else:
+            status_line = f"⛔ <b>Заблокировано на 24ч</b> администратором {actor_display}"
+            cb_toast = "Пользователь заблокирован на 24ч."
+
+        updated_card_text = self._build_admin_request_card_text(req_obj, status_line=status_line)
+        cards_to_edit: List[Dict[str, int]] = list(res.get("admin_messages") or [])
+        if msg_chat_id is not None and msg_id is not None:
+            if not any(c["chat_id"] == msg_chat_id and c["message_id"] == msg_id for c in cards_to_edit):
+                cards_to_edit.append({"chat_id": msg_chat_id, "message_id": msg_id})
+
+        for card in cards_to_edit:
+            self.edit_message_text(
+                chat_id=card["chat_id"],
+                message_id=card["message_id"],
+                text=updated_card_text,
+                parse_mode="HTML",
+                reply_markup={"inline_keyboard": []},
+            )
+
+        self.answer_callback_query(cb_id, cb_toast)
+
+        # Notify the applicant
+        if matched_action == "approve":
+            self.sync_user_commands(target_uid)
+            self.send_message(
+                "✅ <b>Доступ к Kronos одобрен!</b>\n\n"
+                "Теперь вам доступен мониторинг счетов, открытых позиций, "
+                "истории сделок и статистики.\n\n"
+                "📖 Список доступных команд — /help",
+                parse_mode="HTML",
+                reply_markup=self.get_command_reply_markup("/start"),
+                chat_id=target_uid,
+            )
+        elif matched_action == "reject":
+            self.send_message(
+                "❌ <b>Запрос на доступ отклонён.</b>\n"
+                "Повторно отправить запрос можно через 1 минуту.",
+                parse_mode="HTML",
+                reply_markup=self._request_access_markup(),
+                chat_id=target_uid,
+            )
+        else:
+            self.send_message(
+                "⛔ <b>Запрос отклонён.</b>\n"
+                "Возможность запрашивать доступ ограничена на 24 часа.",
+                parse_mode="HTML",
+                chat_id=target_uid,
+            )
+
     def _cmd_help(self, actor: Optional[Dict[str, Any]] = None) -> str:
         cmds = build_telegram_commands_for_user(actor) if actor is not None else [
             {"command": c.lstrip("/"), "description": d} for c, d in self.SUPPORTED_COMMANDS
@@ -1914,8 +2309,14 @@ class TelegramController:
             )
 
         if actor is None:
+            if command == "/start":
+                return (self._cmd_start_guest(), self._request_access_markup())
             logger.warning("Unauthorized Telegram message from chat_id=%s user_id=%s", chat_id, user_id)
-            return ("🔒 Доступ к боту предоставляется только по приглашению.", None)
+            return (
+                "🔒 Доступ к боту предоставляется только по приглашению. "
+                "Нажмите /start, чтобы запросить доступ.",
+                None,
+            )
 
         if not is_cmd:
             return (None, None)
@@ -1944,7 +2345,7 @@ class TelegramController:
             "/promote": lambda: _require("can_manage_admins", lambda: self._cmd_promote(actor, arg)),
             "/demote": lambda: _require("can_manage_admins", lambda: self._cmd_demote(actor, arg)),
             "/help": lambda: self._cmd_help(actor),
-            "/start": lambda: self._cmd_help(actor),
+            "/start": self._cmd_start_authorized,
         }
 
         handler = handlers.get(command)
@@ -2005,7 +2406,7 @@ class TelegramController:
         try:
             resp = self._poll_session.get(
                 url,
-                params={"offset": -1, "timeout": 0, "allowed_updates": json.dumps(["message"])},
+                params={"offset": -1, "timeout": 0, "allowed_updates": json.dumps(["message", "callback_query"])},
                 timeout=self.request_timeout,
             )
             if resp.ok:
@@ -2029,7 +2430,7 @@ class TelegramController:
             try:
                 params: Dict[str, Any] = {
                     "timeout": self.poll_timeout,
-                    "allowed_updates": json.dumps(["message"]),
+                    "allowed_updates": json.dumps(["message", "callback_query"]),
                 }
                 if self._update_offset is not None:
                     params["offset"] = self._update_offset
@@ -2063,6 +2464,18 @@ class TelegramController:
                     update_id = update.get("update_id")
                     if isinstance(update_id, int):
                         self._persist_offset(update_id + 1)
+
+                    cb_query = update.get("callback_query")
+                    if isinstance(cb_query, dict):
+                        try:
+                            self._handle_callback_query(cb_query)
+                        except Exception as cb_exc:
+                            logger.error(
+                                "Error handling Telegram callback_query: %s",
+                                self._mask_secrets(cb_exc),
+                                exc_info=True,
+                            )
+                        continue
 
                     msg = update.get("message") or {}
                     text = msg.get("text")
