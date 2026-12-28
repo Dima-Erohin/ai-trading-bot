@@ -20,6 +20,18 @@ TELEGRAM_MAX_MESSAGE_LEN = 4096
 MAX_COMMAND_AGE_SEC = 120
 MSK_TZ = timezone(timedelta(hours=3))
 
+BOT_COMMANDS: tuple = (
+    {"command": "status", "description": "Состояние счетов, мостов и последнего скана"},
+    {"command": "positions", "description": "Открытые сделки и плавающий PnL"},
+    {"command": "history", "description": "Последние закрытые сделки (/history N)"},
+    {"command": "stats", "description": "Сводная статистика DEMO 1% vs DEMO 2%"},
+    {"command": "health", "description": "Подробная диагностика сервисов и мостов"},
+    {"command": "pause", "description": "Поставить открытие новых сделок на паузу"},
+    {"command": "resume", "description": "Возобновить торговлю после паузы"},
+    {"command": "close_all", "description": "Экстренно закрыть все открытые позиции"},
+    {"command": "help", "description": "Справка по командам бота"},
+)
+
 _HTML_TAG_RE = re.compile(r"<(/?)(b|i|code|pre|u|s|a)(?:\s[^>]*)?>", re.IGNORECASE)
 _ANY_TAG_RE = re.compile(r"<[^>]+>")
 
@@ -116,6 +128,8 @@ class TelegramController:
     - Exponential backoff on 409 Conflict and clean socket-unblocking `stop_polling()`.
     - Deduplicated 24/7 error push alerts (`send_error_alert`) and `/health` diagnostics command.
     """
+
+    BOT_COMMANDS = BOT_COMMANDS
 
     SUPPORTED_COMMANDS = (
         ("/status", "Статус мостов, свежесть тика, баланс, эквити, плавающий PnL и последний скан"),
@@ -262,6 +276,46 @@ class TelegramController:
                 ]
             }
         return None
+
+    def register_commands(self) -> bool:
+        """
+        Регистрирует меню slash-команд в Telegram через Bot API `setMyCommands`.
+        Ошибки сети/API не роняют бота — логируются в WARNING.
+        """
+        if not self.bot_token:
+            return False
+
+        commands = [dict(c) for c in self.BOT_COMMANDS]
+        url = self._api_url("setMyCommands")
+        try:
+            with self._send_lock:
+                resp = self._send_session.post(
+                    url,
+                    json={"commands": commands},
+                    timeout=self.request_timeout,
+                )
+            if not resp.ok:
+                logger.warning(
+                    "Telegram setMyCommands failed HTTP %s: %s",
+                    resp.status_code,
+                    self._mask_secrets(resp.text[:200]),
+                )
+                return False
+            try:
+                data = resp.json()
+            except Exception:
+                data = None
+            if isinstance(data, dict) and data.get("ok") is False:
+                logger.warning(
+                    "Telegram setMyCommands rejected: %s",
+                    self._mask_secrets(data.get("description") or resp.text[:200]),
+                )
+                return False
+            logger.info("Telegram bot commands registered (%d commands)", len(commands))
+            return True
+        except Exception as exc:
+            logger.warning("Telegram setMyCommands error: %s", self._mask_secrets(exc))
+            return False
 
     def send_message(
         self,
@@ -1388,6 +1442,7 @@ class TelegramController:
 
     def _poll_loop(self) -> None:
         logger.info("Telegram polling thread started.")
+        self.register_commands()
         url = self._api_url("getUpdates")
         self._flush_stale_updates_if_fresh_start(url)
 

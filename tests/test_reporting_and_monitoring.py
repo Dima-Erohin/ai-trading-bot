@@ -1267,3 +1267,116 @@ def test_healthchecks_non_blocking_async_ping(tmp_path, monkeypatch):
         assert done_ev.wait(timeout=2.0) is True
     finally:
         runner.close()
+
+
+# ---------------------------------------------------------------------------
+# 10. Telegram setMyCommands menu registration on startup
+# ---------------------------------------------------------------------------
+
+def test_telegram_register_commands_payload_and_logging(monkeypatch, caplog):
+    import logging
+    import re
+    from telegram_bot import BOT_COMMANDS
+
+    expected_names = [
+        "status",
+        "positions",
+        "history",
+        "stats",
+        "health",
+        "pause",
+        "resume",
+        "close_all",
+        "help",
+    ]
+    assert [c["command"] for c in BOT_COMMANDS] == expected_names
+    assert TelegramController.BOT_COMMANDS == BOT_COMMANDS
+
+    for item in BOT_COMMANDS:
+        cmd = item["command"]
+        desc = item["description"]
+        assert not cmd.startswith("/")
+        assert re.fullmatch(r"[a-z0-9_]{1,32}", cmd)
+        assert isinstance(desc, str) and 1 <= len(desc.strip()) <= 256
+
+    tg = TelegramController(bot_token="12345:SECRET_TOK", chat_id="777")
+    calls: List[Dict[str, Any]] = []
+
+    class _OkResp:
+        ok = True
+        status_code = 200
+        text = '{"ok": true, "result": true}'
+
+        def json(self):
+            return {"ok": True, "result": True}
+
+    def _fake_post(url, json=None, timeout=None):
+        calls.append({"url": url, "json": json, "timeout": timeout})
+        return _OkResp()
+
+    monkeypatch.setattr(tg._send_session, "post", _fake_post)
+
+    with caplog.at_level(logging.INFO, logger="TelegramController"):
+        ok = tg.register_commands()
+
+    assert ok is True
+    assert len(calls) == 1
+    assert calls[0]["url"].endswith("/setMyCommands")
+    payload_cmds = calls[0]["json"]["commands"]
+    assert payload_cmds == list(BOT_COMMANDS)
+    assert f"Telegram bot commands registered ({len(BOT_COMMANDS)} commands)" in caplog.text
+
+    # No-op when bot_token is absent
+    tg_disabled = TelegramController(bot_token="", chat_id="")
+    monkeypatch.setattr(
+        tg_disabled._send_session,
+        "post",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("HTTP should not be called without token")),
+    )
+    assert tg_disabled.register_commands() is False
+
+
+def test_telegram_set_my_commands_network_error_does_not_interrupt_polling(monkeypatch, caplog):
+    import logging
+
+    tg = TelegramController(
+        bot_token="99999:SUPER_SECRET_TOKEN",
+        chat_id="777",
+        poll_timeout=1,
+        poll_interval=0.05,
+    )
+    set_cmd_called = threading.Event()
+    get_updates_called = threading.Event()
+
+    def _failing_post(url, json=None, timeout=None):
+        if url.endswith("/setMyCommands"):
+            set_cmd_called.set()
+            raise requests.ConnectionError(f"Connection refused to {url}")
+        return SimpleNamespace(ok=True, status_code=200, text='{"ok": true}', json=lambda: {"ok": True})
+
+    def _fake_get(url, params=None, timeout=None):
+        if url.endswith("/getUpdates"):
+            # Skip startup flush (offset=-1) and observe live polling call
+            if params and params.get("offset") != -1:
+                get_updates_called.set()
+                tg._stop_event.set()
+        return SimpleNamespace(ok=True, status_code=200, text='{"ok": true, "result": []}', json=lambda: {"ok": True, "result": []})
+
+    monkeypatch.setattr(tg._send_session, "post", _failing_post)
+    monkeypatch.setattr(
+        requests,
+        "Session",
+        lambda: SimpleNamespace(get=_fake_get, close=lambda: None),
+    )
+
+    try:
+        with caplog.at_level(logging.WARNING, logger="TelegramController"):
+            started = tg.start_polling()
+            assert started is True
+            assert set_cmd_called.wait(timeout=3.0) is True
+            assert get_updates_called.wait(timeout=3.0) is True
+    finally:
+        tg.stop_polling(join_timeout=3.0)
+
+    assert "setMyCommands" in caplog.text
+    assert "SUPER_SECRET_TOKEN" not in caplog.text
