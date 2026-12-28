@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { RefreshCw } from 'lucide-react';
+import { AccessDeniedView } from './components/AccessDeniedView';
 import { AccountCardCarousel } from './components/AccountCardCarousel';
 import {
   EventsFeedSection,
@@ -54,6 +55,37 @@ export function App() {
         : 'bg-zinc-500';
 
   const lastScan = data.overview?.last_scan;
+
+  const isAccessDenied =
+    data.errorStatus === 401 ||
+    data.errorStatus === 403 ||
+    Boolean(
+      !data.overview &&
+        data.error &&
+        /initdata|not authorized|signature|authentication/i.test(data.error),
+    );
+
+  if (isAccessDenied) {
+    return (
+      <AccessDeniedView
+        status={data.errorStatus}
+        detail={data.error}
+        isRefreshing={data.isRefreshing}
+        onRetry={() => void data.refresh()}
+      />
+    );
+  }
+
+  if (data.isLoading && !data.overview) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-black px-4 text-zinc-50">
+        <div className="kronos-liquid-card rounded-[24px] px-7 py-5 text-center">
+          <p className="text-sm font-semibold tracking-tight text-white">Kronos</p>
+          <p className="mt-1 text-xs text-zinc-400">Проверка доступа и загрузка данных...</p>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-black text-zinc-50">

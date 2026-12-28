@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  DashboardApiError,
   fetchEquity,
   fetchEvents,
   fetchHistory,
@@ -40,6 +41,7 @@ export interface DashboardDataState {
   isLoading: boolean;
   isRefreshing: boolean;
   error: string | null;
+  errorStatus: number | null;
   lastUpdatedAt: Date | null;
   refresh: () => Promise<void>;
 }
@@ -60,6 +62,7 @@ export function useDashboardData(): DashboardDataState {
   const [isLoading, setIsLoading] = useState<boolean>(true);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+  const [errorStatus, setErrorStatus] = useState<number | null>(null);
   const [lastUpdatedAt, setLastUpdatedAt] = useState<Date | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
@@ -111,6 +114,7 @@ export function useDashboardData(): DashboardDataState {
       setEquity(eq);
       setEvents(ev);
       setError(null);
+      setErrorStatus(null);
       setLastUpdatedAt(new Date());
       hasLoadedOnceRef.current = true;
     } catch (err) {
@@ -118,7 +122,9 @@ export function useDashboardData(): DashboardDataState {
         return;
       }
       const message = err instanceof Error ? err.message : 'Не удалось загрузить данные дашборда';
+      const status = err instanceof DashboardApiError ? err.status : null;
       setError(message);
+      setErrorStatus(status);
     } finally {
       if (!controller.signal.aborted) {
         setIsLoading(false);
@@ -130,6 +136,9 @@ export function useDashboardData(): DashboardDataState {
   useEffect(() => {
     void loadAll();
     const timer = window.setInterval(() => {
+      if (errorStatus === 401 || errorStatus === 403) {
+        return;
+      }
       void loadAll();
     }, REFRESH_INTERVAL_MS);
 
@@ -137,7 +146,7 @@ export function useDashboardData(): DashboardDataState {
       window.clearInterval(timer);
       abortRef.current?.abort();
     };
-  }, [loadAll]);
+  }, [loadAll, errorStatus]);
 
   return {
     account,
@@ -158,6 +167,7 @@ export function useDashboardData(): DashboardDataState {
     isLoading,
     isRefreshing,
     error,
+    errorStatus,
     lastUpdatedAt,
     refresh: loadAll,
   };
