@@ -152,7 +152,14 @@ def _verify_api_key(request_headers: Any) -> Optional[str]:
     return None
 
 
-_MODAL_GPU = os.getenv("MODAL_GPU", "L4").strip() or "L4"
+_DEFAULT_MODAL_GPUS = ("L4", "A10", "T4", "L40S")
+_RAW_MODAL_GPU = os.getenv("MODAL_GPU", ",".join(_DEFAULT_MODAL_GPUS)).strip()
+_PARSED_GPUS = [g.strip() for g in _RAW_MODAL_GPU.split(",") if g.strip()]
+_MODAL_GPU: Any = (
+    _PARSED_GPUS[0]
+    if len(_PARSED_GPUS) == 1
+    else (_PARSED_GPUS or list(_DEFAULT_MODAL_GPUS))
+)
 
 
 @app.cls(
