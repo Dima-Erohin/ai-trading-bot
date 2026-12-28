@@ -59,6 +59,7 @@ def build_telegram_commands_for_user(user: Optional[Dict[str, Any]]) -> List[Dic
     can_view_tech = bool(perms.get("can_view_tech"))
 
     cmds: List[Dict[str, str]] = [
+        {"command": "start", "description": "Приветствие и открытие дашборда"},
         {
             "command": "status",
             "description": (

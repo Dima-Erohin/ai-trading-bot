@@ -382,7 +382,7 @@ def test_telegram_stranger_blocked_and_invite_onboarding_flow(tmp_path: Path, mo
         assert len(cmd_calls) == 1
         assert cmd_calls[0]["json"]["scope"] == {"type": "chat", "chat_id": VIEWER_ID}
         viewer_cmds = [c["command"] for c in cmd_calls[0]["json"]["commands"]]
-        assert viewer_cmds == ["status", "positions", "history", "stats", "help"]
+        assert viewer_cmds == ["start", "status", "positions", "history", "stats", "help"]
 
         # Super admin received notification that Ivan (@new_friend) joined as viewer
         notify_calls = [c for c in api_calls if c["method"] == "sendMessage" and str(c["json"]["chat_id"]) == str(SUPER_ADMIN_ID)]
@@ -421,7 +421,7 @@ def test_telegram_viewer_clean_status_help_and_command_permission_gates(
         # 3. Viewer /help shows ONLY permitted commands
         v_help = tg.handle_command("/help", chat_id=VIEWER_ID, user_id=VIEWER_ID)
         assert v_help is not None
-        for allowed_cmd in ("/status", "/positions", "/history", "/stats", "/help"):
+        for allowed_cmd in ("/start", "/status", "/positions", "/history", "/stats", "/help"):
             assert allowed_cmd in v_help
         for blocked_cmd in ("/health", "/pause", "/resume", "/close_all", "/invite", "/users", "/flag", "/kick", "/promote", "/demote"):
             assert blocked_cmd not in v_help
