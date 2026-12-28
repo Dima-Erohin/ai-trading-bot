@@ -14,6 +14,7 @@ Serves:
 
 import asyncio
 import copy
+import html
 import logging
 import os
 import time
@@ -327,47 +328,45 @@ class _TelegramBridgeHelper:
         except Exception as exc:
             logger.debug("Dashboard Telegram sendMessage(chat=%s) skipped: %s", user_id, exc)
 
-    async def save_prepared_invite_message(
+    async def save_prepared_invite_message_detailed(
         self,
         user_id: int,
         invite_token: str,
         invite_url: str,
-    ) -> Optional[str]:
+    ) -> Tuple[Optional[str], Optional[str]]:
         """
-        Prepare a native Telegram Mini App shareable inline card via Bot API
-        `savePreparedInlineMessage`. Best-effort: returns `None` on any error
-        so the frontend can fall back cleanly to `t.me/share/url`.
+        Prepare a native Telegram Mini App shareable inline message via Bot API
+        `savePreparedInlineMessage` (timeout 8s, user chats only, hyperlinked Start).
+        Returns `(prepared_message_id, user_facing_error_detail)`.
         """
         token = self._bot_token()
-        if not token or not invite_url.startswith("https://") or int(user_id) <= 0:
-            return None
+        if not token:
+            return None, "Telegram-бот не настроен на сервере."
+        if not invite_url.startswith("https://") or int(user_id) <= 0:
+            return None, "Некорректная ссылка или пользователь для подготовки отправки."
 
+        escaped_url = html.escape(invite_url, quote=True)
         url = f"https://api.telegram.org/bot{token}/savePreparedInlineMessage"
         payload = {
             "user_id": int(user_id),
             "allow_user_chats": True,
-            "allow_group_chats": True,
+            "allow_group_chats": False,
             "result": {
                 "type": "article",
                 "id": str(invite_token),
                 "title": "Приглашение в Kronos",
                 "input_message_content": {
                     "message_text": (
-                        "Тебя пригласили в дашборд <b>Kronos</b>.\n"
-                        "Нажми кнопку ниже и затем <b>Start</b> (приглашение действует 24 часа)."
+                        f'Приглашаю в дашборд <b>Kronos</b> — нажми <a href="{escaped_url}">Start</a> '
+                        f"(ссылка действует 24 часа)."
                     ),
                     "parse_mode": "HTML",
                     "link_preview_options": {"is_disabled": True},
                 },
-                "reply_markup": {
-                    "inline_keyboard": [
-                        [{"text": "Открыть Kronos", "url": invite_url}]
-                    ]
-                },
             },
         }
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with httpx.AsyncClient(timeout=8.0) as client:
                 resp = await client.post(url, json=payload)
             try:
                 data = resp.json()
@@ -377,7 +376,7 @@ class _TelegramBridgeHelper:
             if resp.is_success and isinstance(data, dict) and data.get("ok") is True:
                 result_obj = data.get("result")
                 if isinstance(result_obj, dict) and result_obj.get("id"):
-                    return str(result_obj["id"])
+                    return str(result_obj["id"]), None
 
             raw_desc = (
                 data.get("description")
@@ -390,11 +389,29 @@ class _TelegramBridgeHelper:
                 resp.status_code,
                 safe_desc,
             )
-            return None
+            if "BOT_INLINE_DISABLED" in safe_desc.upper():
+                return (
+                    None,
+                    "В боте отключён Inline Mode (@BotFather → Bot Settings → Inline Mode). Скопируйте ссылку вручную.",
+                )
+            return None, "Telegram временно не смог подготовить сообщение. Скопируйте ссылку кнопкой рядом."
         except Exception as exc:
             safe_err = str(exc).replace(token, "<REDACTED_TOKEN>")
             logger.warning("Telegram savePreparedInlineMessage error: %s", safe_err)
-            return None
+            return None, "Не удалось связаться с Telegram для отправки. Скопируйте ссылку кнопкой рядом."
+
+    async def save_prepared_invite_message(
+        self,
+        user_id: int,
+        invite_token: str,
+        invite_url: str,
+    ) -> Optional[str]:
+        prepared_id, _ = await self.save_prepared_invite_message_detailed(
+            user_id=user_id,
+            invite_token=invite_token,
+            invite_url=invite_url,
+        )
+        return prepared_id
 
 
 def _format_invite_response(
@@ -633,6 +650,62 @@ def create_app(
             invite_url=invite_url,
         )
         return _format_invite_response(inv, bot_uname, prepared_message_id=prepared_message_id)
+
+    @app.post("/api/access/invites/{token}/prepare")
+    async def prepare_access_invite_share(
+        token: str,
+        user: Dict[str, Any] = Depends(_auth_dep),
+    ) -> Dict[str, str]:
+        if not user["permissions"].get("can_invite"):
+            raise HTTPException(status_code=403, detail="Insufficient permissions to share invites")
+
+        store = _ensure_dev_actor_in_store(user)
+        inv = store.get_invite(token)
+        if inv is None:
+            raise HTTPException(status_code=404, detail="Приглашение не найдено")
+
+        if inv["created_by"] != user["user_id"] and not user["permissions"].get("can_manage_users"):
+            raise HTTPException(status_code=403, detail="Недостаточно прав для отправки этого приглашения")
+
+        if inv["revoked"]:
+            raise HTTPException(status_code=400, detail="Приглашение было отозвано")
+        if inv["used_by"] is not None:
+            raise HTTPException(status_code=400, detail="Приглашение уже использовано")
+
+        raw_exp = str(inv.get("expires_at") or "").strip()
+        if raw_exp.endswith("Z"):
+            raw_exp = raw_exp[:-1] + "+00:00"
+        try:
+            exp_dt = datetime.fromisoformat(raw_exp)
+            if exp_dt.tzinfo is None:
+                exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+            else:
+                exp_dt = exp_dt.astimezone(timezone.utc)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Некорректный срок действия приглашения") from exc
+
+        if exp_dt <= datetime.now(timezone.utc):
+            raise HTTPException(status_code=400, detail="Срок действия приглашения истёк")
+
+        bot_uname = await tg_bridge.get_bot_username()
+        if not bot_uname:
+            raise HTTPException(
+                status_code=502,
+                detail="Не удалось определить username Telegram-бота. Скопируйте ссылку кнопкой рядом.",
+            )
+
+        invite_url = f"https://t.me/{bot_uname}?start=inv_{inv['token']}"
+        prepared_id, err_detail = await tg_bridge.save_prepared_invite_message_detailed(
+            user_id=user["user_id"],
+            invite_token=inv["token"],
+            invite_url=invite_url,
+        )
+        if not prepared_id:
+            raise HTTPException(
+                status_code=502,
+                detail=err_detail or "Не удалось подготовить сообщение в Telegram. Скопируйте ссылку кнопкой рядом.",
+            )
+        return {"prepared_message_id": prepared_id}
 
     @app.delete("/api/access/invites/{token}")
     async def revoke_access_invite(

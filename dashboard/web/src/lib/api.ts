@@ -135,6 +135,13 @@ export function createAccessInvite(): Promise<AccessInviteRecord> {
   return apiRequest<AccessInviteRecord>('/api/access/invites', { method: 'POST' });
 }
 
+export function prepareInviteShare(token: string): Promise<{ prepared_message_id: string }> {
+  return apiRequest<{ prepared_message_id: string }>(
+    `/api/access/invites/${encodeURIComponent(token)}/prepare`,
+    { method: 'POST' },
+  );
+}
+
 export function revokeAccessInvite(token: string): Promise<{ status: string; token: string }> {
   return apiRequest<{ status: string; token: string }>(
     `/api/access/invites/${encodeURIComponent(token)}`,

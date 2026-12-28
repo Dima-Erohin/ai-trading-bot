@@ -14,6 +14,7 @@ import {
 import {
   createAccessInvite,
   fetchAccessSummary,
+  prepareInviteShare,
   removeAccessUser,
   revokeAccessInvite,
   updateAccessUserFlag,
@@ -22,6 +23,7 @@ import {
 import {
   openTelegramShareLink,
   sharePreparedMessage,
+  supportsNativeShareMessage,
   triggerLightHaptic,
 } from '../lib/telegram';
 import type {
@@ -227,12 +229,31 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
     }
   };
 
-  const handleShareInvite = (invite: AccessInviteRecord) => {
+  const handleShareInvite = async (invite: AccessInviteRecord) => {
     triggerLightHaptic();
-    if (invite.prepared_message_id && sharePreparedMessage(invite.prepared_message_id)) {
+    if (!supportsNativeShareMessage()) {
+      openTelegramShareLink(invite.url, invite.share_text);
       return;
     }
-    openTelegramShareLink(invite.url, invite.share_text);
+
+    const shareKey = `share:${invite.token}`;
+    setBusyKey(shareKey);
+    setError(null);
+    try {
+      const { prepared_message_id } = await prepareInviteShare(invite.token);
+      const opened = sharePreparedMessage(prepared_message_id);
+      if (!opened) {
+        setError('Не удалось открыть окно отправки Telegram. Скопируйте ссылку кнопкой рядом.');
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Не удалось подготовить отправку в Telegram. Скопируйте ссылку кнопкой рядом.',
+      );
+    } finally {
+      setBusyKey((cur) => (cur === shareKey ? null : cur));
+    }
   };
 
   const handleRevokeInvite = async (token: string) => {
@@ -391,11 +412,16 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
                   <div className="mt-3 flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => handleShareInvite(latestInvite)}
-                      className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-full bg-white px-3.5 py-2 text-xs font-semibold text-black transition-opacity hover:opacity-90"
+                      disabled={busyKey === `share:${latestInvite.token}`}
+                      onClick={() => void handleShareInvite(latestInvite)}
+                      className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-full bg-white px-3.5 py-2 text-xs font-semibold text-black transition-opacity hover:opacity-90 disabled:opacity-50"
                     >
                       <Send className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Отправить в Telegram</span>
+                      <span>
+                        {busyKey === `share:${latestInvite.token}`
+                          ? 'Подготовка...'
+                          : 'Отправить в Telegram'}
+                      </span>
                     </button>
 
                     <button
@@ -456,9 +482,10 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleShareInvite(inv)}
+                              disabled={busyKey === `share:${inv.token}`}
+                              onClick={() => void handleShareInvite(inv)}
                               aria-label="Отправить в Telegram"
-                              className="flex h-7 w-7 items-center justify-center rounded-full bg-white/[0.07] text-zinc-300 hover:bg-white/[0.14] hover:text-white"
+                              className="flex h-7 w-7 items-center justify-center rounded-full bg-white/[0.07] text-zinc-300 hover:bg-white/[0.14] hover:text-white disabled:opacity-40"
                             >
                               <Send className="h-3.5 w-3.5" aria-hidden="true" />
                             </button>

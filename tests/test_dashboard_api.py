@@ -914,7 +914,7 @@ def test_create_invite_prepared_inline_message_success_and_error_fallback(
 
     monkeypatch.setattr("dashboard.api.httpx.AsyncClient", _MockAsyncClient)
 
-    # 1. Success path: returns prepared_message_id and sends inline button reply_markup
+    # 1. Success path: returns prepared_message_id with hyperlinked Start and user-chat-only settings
     resp_ok = client.post("/api/access/invites", headers=sa_headers)
     assert resp_ok.status_code == 200
     body_ok = resp_ok.json()
@@ -924,21 +924,23 @@ def test_create_invite_prepared_inline_message_success_and_error_fallback(
     assert len(captured) == 1
     req = captured[0]
     assert req["url"].endswith("/savePreparedInlineMessage")
-    assert req["timeout"] == pytest.approx(5.0)
+    assert req["timeout"] == pytest.approx(8.0)
     payload = req["json"]
     assert payload["user_id"] == ALLOWED_USER_ID
     assert payload["allow_user_chats"] is True
-    assert payload["allow_group_chats"] is True
+    assert payload["allow_group_chats"] is False
     res_obj = payload["result"]
     assert res_obj["type"] == "article"
     assert res_obj["id"] == body_ok["token"]
     assert res_obj["title"] == "Приглашение в Kronos"
+    assert "reply_markup" not in res_obj
     assert res_obj["input_message_content"]["parse_mode"] == "HTML"
     assert res_obj["input_message_content"]["link_preview_options"] == {"is_disabled": True}
-    assert "<b>Kronos</b>" in res_obj["input_message_content"]["message_text"]
-    assert res_obj["reply_markup"] == {
-        "inline_keyboard": [[{"text": "Открыть Kronos", "url": body_ok["url"]}]]
-    }
+    expected_msg = (
+        f'Приглашаю в дашборд <b>Kronos</b> — нажми <a href="{body_ok["url"]}">Start</a> '
+        "(ссылка действует 24 часа)."
+    )
+    assert res_obj["input_message_content"]["message_text"] == expected_msg
 
     # 2. Telegram 400 BOT_INLINE_DISABLED -> still returns 200 with prepared_message_id=None and logs WARNING
     mode["behavior"] = "inline_disabled"
@@ -959,5 +961,103 @@ def test_create_invite_prepared_inline_message_success_and_error_fallback(
     assert resp_500.json()["prepared_message_id"] is None
     assert "HTTP 500" in caplog.text
     assert BOT_TOKEN not in caplog.text
+
+
+def test_prepare_invite_share_endpoint_validation_permissions_and_errors(
+    seeded_reports_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import httpx
+    from user_store import UserStore
+
+    viewer_inviter_id = 666001122
+    viewer_other_id = 666001133
+    redeemer_id = 666001144
+
+    monkeypatch.setenv("REPORTS_DIR", str(seeded_reports_dir))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", BOT_TOKEN)
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", str(ALLOWED_USER_ID))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USER_IDS", "")
+    monkeypatch.setenv("TELEGRAM_BOT_USERNAME", "kronos_bot")
+    monkeypatch.setenv("DASHBOARD_DEV_MODE", "0")
+
+    store = UserStore(reports_dir=seeded_reports_dir, auto_seed_env=True)
+    for uid in (viewer_inviter_id, viewer_other_id):
+        seed_inv = store.create_invite(ALLOWED_USER_ID)
+        store.redeem_invite(seed_inv["token"], uid)
+        store.set_user_flag(ALLOWED_USER_ID, uid, "can_invite", True)
+
+    client = TestClient(create_app(reports_dir=seeded_reports_dir))
+    sa_headers = {"X-Telegram-Init-Data": build_telegram_init_data(user_id=ALLOWED_USER_ID)}
+    inviter_headers = {"X-Telegram-Init-Data": build_telegram_init_data(user_id=viewer_inviter_id)}
+    other_headers = {"X-Telegram-Init-Data": build_telegram_init_data(user_id=viewer_other_id)}
+
+    mode = {"behavior": "ok", "seq": 0}
+
+    class _MockAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, json=None, **kwargs):
+            mode["seq"] += 1
+            if mode["behavior"] == "ok":
+                return httpx.Response(200, json={"ok": True, "result": {"id": f"fresh_id_{mode['seq']}"}})
+            if mode["behavior"] == "inline_disabled":
+                return httpx.Response(400, json={"ok": False, "description": "Bad Request: BOT_INLINE_DISABLED"})
+            return httpx.Response(500, text="Telegram 500")
+
+    monkeypatch.setattr("dashboard.api.httpx.AsyncClient", _MockAsyncClient)
+
+    # Create active invite as viewer_inviter
+    active_inv = store.create_invite(viewer_inviter_id, ttl_hours=24)
+    token = active_inv["token"]
+
+    # 1. Creator can prepare fresh ID repeatedly
+    r1 = client.post(f"/api/access/invites/{token}/prepare", headers=inviter_headers)
+    r2 = client.post(f"/api/access/invites/{token}/prepare", headers=inviter_headers)
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert r1.json()["prepared_message_id"] != r2.json()["prepared_message_id"]
+
+    # 2. Admin / super_admin can prepare another user's invite
+    r_sa = client.post(f"/api/access/invites/{token}/prepare", headers=sa_headers)
+    assert r_sa.status_code == 200 and r_sa.json()["prepared_message_id"].startswith("fresh_id_")
+
+    # 3. Another non-admin viewer CANNOT prepare someone else's invite -> 403
+    r_other = client.post(f"/api/access/invites/{token}/prepare", headers=other_headers)
+    assert r_other.status_code == 403
+
+    # 4. Unknown token -> 404
+    assert client.post("/api/access/invites/nonexistent_tok/prepare", headers=sa_headers).status_code == 404
+
+    # 5. Telegram API error -> 502 with clear message and no bot token leak
+    mode["behavior"] = "inline_disabled"
+    r_502 = client.post(f"/api/access/invites/{token}/prepare", headers=inviter_headers)
+    assert r_502.status_code == 502
+    assert "Inline Mode" in r_502.json()["detail"]
+    assert BOT_TOKEN not in r_502.text
+
+    mode["behavior"] = "ok"
+
+    # 6. Expired invite -> 400
+    expired_inv = store.create_invite(
+        ALLOWED_USER_ID,
+        ttl_hours=1,
+        now_utc=datetime.now(timezone.utc) - timedelta(hours=5),
+    )
+    assert client.post(f"/api/access/invites/{expired_inv['token']}/prepare", headers=sa_headers).status_code == 400
+
+    # 7. Used invite -> 400
+    store.redeem_invite(token, redeemer_id)
+    assert client.post(f"/api/access/invites/{token}/prepare", headers=sa_headers).status_code == 400
+
+    # 8. Revoked invite -> 400
+    rev_inv = store.create_invite(ALLOWED_USER_ID)
+    store.revoke_invite(ALLOWED_USER_ID, rev_inv["token"])
+    assert client.post(f"/api/access/invites/{rev_inv['token']}/prepare", headers=sa_headers).status_code == 400
 
 

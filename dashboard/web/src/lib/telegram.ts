@@ -63,7 +63,15 @@ export function triggerLightHaptic(): void {
   }
 }
 
-export function sharePreparedMessage(preparedMessageId: string): boolean {
+export function supportsNativeShareMessage(): boolean {
+  const webApp = getWebApp();
+  return typeof webApp?.shareMessage === 'function';
+}
+
+export function sharePreparedMessage(
+  preparedMessageId: string,
+  onComplete?: (sent: boolean) => void,
+): boolean {
   const cleanId = preparedMessageId.trim();
   if (!cleanId) {
     return false;
@@ -73,7 +81,9 @@ export function sharePreparedMessage(preparedMessageId: string): boolean {
     return false;
   }
   try {
-    webApp.shareMessage(cleanId);
+    webApp.shareMessage(cleanId, (sent: boolean) => {
+      onComplete?.(Boolean(sent));
+    });
     return true;
   } catch {
     return false;
