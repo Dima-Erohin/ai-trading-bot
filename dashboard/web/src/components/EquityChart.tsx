@@ -1,6 +1,8 @@
+import { useId, useMemo } from 'react';
 import {
+  Area,
+  AreaChart,
   CartesianGrid,
-  Legend,
   Line,
   LineChart,
   ResponsiveContainer,
@@ -9,6 +11,7 @@ import {
   YAxis,
 } from 'recharts';
 import { formatUsd } from '../lib/format';
+import { compactUsd, darkPnlTone, getActiveEquityBundle } from '../lib/selectors';
 import type { AccountFilterValue, EquityResponse } from '../types/api';
 
 interface EquityChartProps {
@@ -18,144 +21,249 @@ interface EquityChartProps {
   equity: EquityResponse | null;
 }
 
-const LINE_COLORS = ['#0f172a', '#2563eb', '#059669', '#d97706'];
-const DAY_OPTIONS = [7, 14, 30];
+const DAY_OPTIONS = [
+  { d: 7, label: '7 дней' },
+  { d: 14, label: '14 дней' },
+  { d: 30, label: '30 дней' },
+];
 
 function formatAxisDate(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) {
-    return iso;
-  }
-  const dd = String(date.getUTCDate()).padStart(2, '0');
-  const mm = String(date.getUTCMonth() + 1).padStart(2, '0');
-  return `${dd}.${mm}`;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return `${String(d.getUTCDate()).padStart(2, '0')}.${String(d.getUTCMonth() + 1).padStart(
+    2,
+    '0',
+  )}`;
 }
 
-export function EquityChart({
-  account,
-  days,
-  onDaysChange,
-  equity,
-}: EquityChartProps) {
-  const accountKeys = Object.keys(equity?.series ?? {});
-  const isSingleAccount = account !== 'all' || accountKeys.length === 1;
-  const singleKey = account !== 'all' ? account : accountKeys[0];
-  const singleData = singleKey ? equity?.series[singleKey] ?? [] : [];
-  const chartData = isSingleAccount ? singleData : equity?.combined ?? [];
+export function EquityChart({ account, days, onDaysChange, equity }: EquityChartProps) {
+  const uid = useId().replace(/:/g, '');
+  const bundle = useMemo(() => getActiveEquityBundle(equity, account), [equity, account]);
+  const isMultiProfile = account === 'all' && bundle.seriesKeys.length > 1;
+  const chartData = isMultiProfile ? equity?.combined ?? [] : bundle.points;
+  const latestPoint = bundle.points[bundle.latestIndex] ?? null;
+  const isSparse = chartData.length > 0 && chartData.length <= 2;
+
+  // Safe Y-axis domain even when there are only 1–2 identical equity snapshots
+  const yDomain = useMemo<[number | 'auto', number | 'auto']>(() => {
+    if (bundle.points.length === 0) return ['auto', 'auto'];
+    if (bundle.maxValue - bundle.minValue < 1) {
+      const pad = Math.max(Math.abs(bundle.maxValue) * 0.01, 50);
+      return [Math.floor(bundle.minValue - pad), Math.ceil(bundle.maxValue + pad)];
+    }
+    return ['auto', 'auto'];
+  }, [bundle.points.length, bundle.minValue, bundle.maxValue]);
+
+  const sparseDot = isSparse
+    ? { r: 3.5, fill: '#ffffff', stroke: '#08080a', strokeWidth: 1.5 }
+    : false;
 
   return (
     <section
-      aria-label="Кривая эквити"
-      className="rounded-xl border border-slate-200 bg-white p-4"
+      aria-label="Динамика эквити"
+      className="relative overflow-hidden rounded-[24px] bg-[#08080A] p-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.08),inset_0_0_0_1px_rgba(255,255,255,0.05),0_18px_44px_rgba(0,0,0,0.6)]"
     >
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <h2 className="text-sm font-semibold text-slate-900">Кривая эквити</h2>
-          <p className="text-xs text-slate-500">
-            {isSingleAccount
-              ? 'Эквити и баланс по снимкам SQLite'
-              : 'Сравнение эквити профилей'}
+          <p className="text-xs text-zinc-400">Динамика капитала</p>
+          <div className="mt-1 flex flex-wrap items-baseline gap-2.5">
+            <h2 className="text-2xl font-bold tracking-tight tabular-nums text-white sm:text-3xl">
+              {latestPoint ? formatUsd(latestPoint.equity) : '—'}
+            </h2>
+            {bundle.points.length >= 2 && (
+              <span
+                className={`font-mono text-xs font-medium tabular-nums ${darkPnlTone(
+                  bundle.deltaUsd,
+                )}`}
+              >
+                {formatUsd(bundle.deltaUsd, true)} ({bundle.deltaPct >= 0 ? '+' : ''}
+                {bundle.deltaPct.toFixed(2)}%)
+              </span>
+            )}
+          </div>
+          <p className="mt-0.5 font-mono text-[11px] tabular-nums text-zinc-500">
+            {latestPoint
+              ? `${latestPoint.fullUtc}${
+                  isSparse
+                    ? ` · ${chartData.length} снимок (накопление)`
+                    : isMultiProfile
+                      ? ' · Сравнение профилей MT5'
+                      : latestPoint.balance !== null
+                        ? ` · Баланс ${formatUsd(latestPoint.balance)}`
+                        : ''
+                }`
+              : 'Ожидание снимков эквити'}
           </p>
         </div>
 
-        <div className="inline-flex items-center gap-1 rounded-lg border border-slate-200 p-0.5">
-          {DAY_OPTIONS.map((d) => (
+        <div
+          role="group"
+          aria-label="Период графика"
+          className="inline-flex items-center rounded-full border border-white/10 bg-black p-1"
+        >
+          {DAY_OPTIONS.map((opt) => (
             <button
-              key={d}
+              key={opt.d}
               type="button"
-              onClick={() => onDaysChange(d)}
-              className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
-                days === d
-                  ? 'bg-slate-900 text-white'
-                  : 'text-slate-600 hover:bg-slate-100'
+              onClick={() => onDaysChange(opt.d)}
+              className={`rounded-full px-3 py-1 text-xs font-medium transition-colors duration-150 ${
+                days === opt.d ? 'bg-white text-black' : 'text-zinc-400 hover:text-white'
               }`}
             >
-              {d}д
+              {opt.label}
             </button>
           ))}
         </div>
       </div>
 
-      {chartData.length === 0 ? (
-        <div className="flex h-60 items-center justify-center rounded-lg border border-dashed border-slate-200 text-xs text-slate-500">
-          Нет снимков equity_snapshots за выбранный период
-        </div>
-      ) : (
-        <div className="h-64 w-full sm:h-72">
-          <ResponsiveContainer width="100%" height="100%">
-            <LineChart data={chartData} margin={{ top: 8, right: 12, left: 0, bottom: 0 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-              <XAxis
-                dataKey="timestamp_utc"
-                tickFormatter={formatAxisDate}
-                tick={{ fontSize: 11, fill: '#64748b' }}
-                minTickGap={28}
-              />
-              <YAxis
-                tickFormatter={(val: number) => `$${Math.round(val).toLocaleString('en-US')}`}
-                tick={{ fontSize: 11, fill: '#64748b' }}
-                width={68}
-                domain={['auto', 'auto']}
-              />
-              <Tooltip
-                labelFormatter={(label) => {
-                  const d = new Date(String(label));
-                  return Number.isNaN(d.getTime())
-                    ? String(label)
-                    : d.toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
-                }}
-                formatter={(value: unknown, name: string) => [
-                  formatUsd(Number(value)),
-                  name,
-                ]}
-                contentStyle={{
-                  fontSize: '12px',
-                  borderRadius: '8px',
-                  borderColor: '#e2e8f0',
-                }}
-              />
-              <Legend wrapperStyle={{ fontSize: '12px' }} />
-
-              {isSingleAccount ? (
-                <>
-                  <Line
-                    type="monotone"
-                    dataKey="equity"
-                    name="Эквити"
-                    stroke="#0f172a"
-                    strokeWidth={2}
-                    dot={false}
-                    isAnimationActive={false}
+      <div className="mt-4">
+        {chartData.length === 0 ? (
+          <div className="flex h-60 flex-col items-center justify-center gap-1 rounded-2xl border border-dashed border-white/10 px-4 text-center">
+            <p className="text-xs font-medium text-zinc-400">
+              Снимков эквити за последние {days} дн. пока нет
+            </p>
+            <p className="text-[11px] text-zinc-600">
+              Кривая появится автоматически после первых тиков торгового контура
+            </p>
+          </div>
+        ) : (
+          <div className="h-64 w-full sm:h-72">
+            <ResponsiveContainer width="100%" height="100%">
+              {isMultiProfile ? (
+                <LineChart data={chartData} margin={{ top: 10, right: 6, left: -12, bottom: 0 }}>
+                  <CartesianGrid stroke="#1A1A20" strokeDasharray="2 3" vertical={false} />
+                  <XAxis
+                    dataKey="timestamp_utc"
+                    tickFormatter={formatAxisDate}
+                    tick={{ fontSize: 10, fill: '#71717a', fontFamily: 'var(--font-mono)' }}
+                    axisLine={{ stroke: '#1F1F24' }}
+                    tickLine={false}
+                    minTickGap={26}
+                  />
+                  <YAxis
+                    orientation="right"
+                    tickFormatter={(v: number) => compactUsd(v)}
+                    tick={{ fontSize: 10, fill: '#71717a', fontFamily: 'var(--font-mono)' }}
+                    axisLine={false}
+                    tickLine={false}
+                    width={58}
+                    domain={yDomain}
+                  />
+                  <Tooltip
+                    cursor={{ stroke: 'rgba(255,255,255,0.22)', strokeDasharray: '2 3' }}
+                    labelFormatter={(label) => {
+                      const d = new Date(String(label));
+                      return Number.isNaN(d.getTime())
+                        ? String(label)
+                        : `${d.toISOString().replace('T', ' ').slice(0, 16)} UTC`;
+                    }}
+                    formatter={(value: unknown, name: string) => [
+                      formatUsd(Number(value)),
+                      name === 'total_equity' ? 'Total Equity' : name,
+                    ]}
+                    contentStyle={{
+                      backgroundColor: 'rgba(14, 14, 18, 0.94)',
+                      border: '1px solid rgba(255, 255, 255, 0.12)',
+                      borderRadius: '12px',
+                      fontSize: '11px',
+                      fontFamily: 'var(--font-mono)',
+                      color: '#fafafa',
+                    }}
                   />
                   <Line
-                    type="monotone"
-                    dataKey="balance"
-                    name="Баланс"
-                    stroke="#94a3b8"
-                    strokeWidth={1.5}
-                    strokeDasharray="4 4"
-                    dot={false}
+                    type="linear"
+                    dataKey="total_equity"
+                    name="Total"
+                    stroke="#ffffff"
+                    strokeWidth={1.85}
+                    dot={sparseDot}
+                    activeDot={{ r: 3.5, fill: '#ffffff', stroke: '#08080a', strokeWidth: 1.5 }}
                     isAnimationActive={false}
                   />
-                </>
+                  {bundle.seriesKeys.map((key, idx) => (
+                    <Line
+                      key={key}
+                      type="linear"
+                      dataKey={key}
+                      name={key}
+                      stroke={idx === 0 ? '#a1a1aa' : '#52525b'}
+                      strokeWidth={1.3}
+                      strokeDasharray={idx === 0 ? undefined : '4 3'}
+                      dot={isSparse ? { r: 2.5, fill: idx === 0 ? '#a1a1aa' : '#71717a' } : false}
+                      activeDot={{ r: 3, fill: idx === 0 ? '#a1a1aa' : '#71717a' }}
+                      isAnimationActive={false}
+                    />
+                  ))}
+                </LineChart>
               ) : (
-                accountKeys.map((key, idx) => (
+                <AreaChart data={chartData} margin={{ top: 10, right: 6, left: -12, bottom: 0 }}>
+                  <defs>
+                    <linearGradient id={`eq-fill-${uid}`} x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#ffffff" stopOpacity={0.16} />
+                      <stop offset="75%" stopColor="#ffffff" stopOpacity={0.02} />
+                      <stop offset="100%" stopColor="#ffffff" stopOpacity={0.0} />
+                    </linearGradient>
+                  </defs>
+                  <CartesianGrid stroke="#1A1A20" strokeDasharray="2 3" vertical={false} />
+                  <XAxis
+                    dataKey="shortDate"
+                    tick={{ fontSize: 10, fill: '#71717a', fontFamily: 'var(--font-mono)' }}
+                    axisLine={{ stroke: '#1F1F24' }}
+                    tickLine={false}
+                    minTickGap={24}
+                  />
+                  <YAxis
+                    orientation="right"
+                    tickFormatter={(v: number) => compactUsd(v)}
+                    tick={{ fontSize: 10, fill: '#71717a', fontFamily: 'var(--font-mono)' }}
+                    axisLine={false}
+                    tickLine={false}
+                    width={58}
+                    domain={yDomain}
+                  />
+                  <Tooltip
+                    cursor={{ stroke: 'rgba(255,255,255,0.22)', strokeDasharray: '2 3' }}
+                    labelFormatter={(_, payload) =>
+                      payload?.[0]?.payload?.fullUtc ? String(payload[0].payload.fullUtc) : ''
+                    }
+                    formatter={(value: unknown, name: string) => [
+                      formatUsd(Number(value)),
+                      name === 'equity' ? 'Эквити' : 'Баланс',
+                    ]}
+                    contentStyle={{
+                      backgroundColor: 'rgba(14, 14, 18, 0.94)',
+                      border: '1px solid rgba(255, 255, 255, 0.12)',
+                      borderRadius: '12px',
+                      fontSize: '11px',
+                      fontFamily: 'var(--font-mono)',
+                      color: '#fafafa',
+                    }}
+                  />
+                  <Area
+                    type="linear"
+                    dataKey="equity"
+                    stroke="#ffffff"
+                    strokeWidth={1.85}
+                    fill={`url(#eq-fill-${uid})`}
+                    dot={sparseDot}
+                    activeDot={{ r: 3.5, fill: '#ffffff', stroke: '#08080a', strokeWidth: 1.5 }}
+                    isAnimationActive={false}
+                  />
                   <Line
-                    key={key}
-                    type="monotone"
-                    dataKey={key}
-                    name={key}
-                    stroke={LINE_COLORS[idx % LINE_COLORS.length]}
-                    strokeWidth={2}
+                    type="linear"
+                    dataKey="balance"
+                    stroke="#71717a"
+                    strokeWidth={1.25}
+                    strokeDasharray="3 3"
                     dot={false}
                     isAnimationActive={false}
                   />
-                ))
+                </AreaChart>
               )}
-            </LineChart>
-          </ResponsiveContainer>
-        </div>
-      )}
+            </ResponsiveContainer>
+          </div>
+        )}
+      </div>
     </section>
   );
 }
