@@ -217,8 +217,16 @@ class TelegramController:
         self.close_all_timeout_sec = float(os.getenv("TELEGRAM_CLOSE_ALL_TIMEOUT_SEC", "20.0") or "20.0")
 
         # Multi-user RBAC store (`reports/users.db`)
-        raw_bot_uname = bot_username if bot_username is not None else os.getenv("TELEGRAM_BOT_USERNAME", "")
-        self._bot_username: Optional[str] = str(raw_bot_uname or "").strip().lstrip("@") or None
+        # Prefer live `getMe` over TELEGRAM_BOT_USERNAME env var (keep explicit constructor arg if provided).
+        self._bot_username: Optional[str] = (
+            str(bot_username).strip().lstrip("@") or None
+            if bot_username is not None
+            else None
+        )
+        self._env_bot_username: Optional[str] = (
+            os.getenv("TELEGRAM_BOT_USERNAME", "").strip().lstrip("@") or None
+        )
+        self._synced_command_users: Set[int] = set()
         self.user_store: Optional[UserStore] = self._init_user_store(
             explicit_store=user_store,
             explicit_path=users_db_path,
@@ -285,23 +293,30 @@ class TelegramController:
     def _api_url(self, method: str) -> str:
         return f"{self.api_base_url}/bot{self.bot_token}/{method}"
 
+    def _offset_state_key(self) -> str:
+        if ":" in self.bot_token:
+            bot_id = self.bot_token.split(":", 1)[0].strip()
+            if bot_id:
+                return f"tg_update_offset:{bot_id}"
+        return "tg_update_offset"
+
     def _load_persisted_offset(self) -> Optional[int]:
         if self.db is not None and hasattr(self.db, "get_state"):
             try:
-                raw = self.db.get_state("tg_update_offset")
+                raw = self.db.get_state(self._offset_state_key())
                 if raw is not None and str(raw).strip().isdigit():
                     return int(str(raw).strip())
             except Exception as exc:
-                logger.debug("Could not load tg_update_offset: %s", exc)
+                logger.debug("Could not load %s: %s", self._offset_state_key(), exc)
         return None
 
     def _persist_offset(self, offset: int) -> None:
         self._update_offset = int(offset)
         if self.db is not None and hasattr(self.db, "set_state"):
             try:
-                self.db.set_state("tg_update_offset", str(int(offset)))
+                self.db.set_state(self._offset_state_key(), str(int(offset)))
             except Exception as exc:
-                logger.debug("Could not persist tg_update_offset: %s", exc)
+                logger.debug("Could not persist %s: %s", self._offset_state_key(), exc)
 
     def _resolve_actor_id(
         self,
@@ -354,11 +369,12 @@ class TelegramController:
         return self._get_actor(chat_id=chat_id, user_id=user_id, touch=False) is not None
 
     def get_bot_username(self) -> Optional[str]:
-        """Resolve and cache the bot's Telegram username via `getMe`."""
+        """Resolve and cache the bot's Telegram username via `getMe`, falling back to TELEGRAM_BOT_USERNAME."""
         if self._bot_username:
             return self._bot_username
+        env_fallback = os.getenv("TELEGRAM_BOT_USERNAME", "").strip().lstrip("@") or self._env_bot_username or None
         if not self.bot_token:
-            return None
+            return env_fallback
         url = self._api_url("getMe")
         try:
             with self._send_lock:
@@ -369,7 +385,7 @@ class TelegramController:
                     resp.status_code,
                     self._mask_secrets(resp.text[:200]),
                 )
-                return None
+                return env_fallback
             data = resp.json()
             uname = ((data.get("result") or {}).get("username") or "").strip().lstrip("@")
             if uname:
@@ -377,10 +393,20 @@ class TelegramController:
                 return uname
         except Exception as exc:
             logger.warning("Telegram getMe error: %s", self._mask_secrets(exc))
-        return None
+        return env_fallback
 
-    def get_command_reply_markup(self, text_or_command: str) -> Optional[Dict[str, Any]]:
-        """Возвращает inline-кнопку WebApp для /status и /start, если задан DASHBOARD_URL."""
+    def get_command_reply_markup(
+        self,
+        text_or_command: str,
+        chat_type: Optional[str] = None,
+        chat_id: Optional[Union[str, int]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Возвращает inline-кнопку WebApp для /status и /start в приватных чатах, если задан DASHBOARD_URL."""
+        if chat_type is not None and str(chat_type).strip().lower() != "private":
+            return None
+        parsed_cid = parse_telegram_id(chat_id)
+        if parsed_cid is not None and parsed_cid < 0:
+            return None
         url = (self.dashboard_url or os.getenv("DASHBOARD_URL", "")).strip()
         if not url:
             return None
@@ -417,32 +443,49 @@ class TelegramController:
             "commands": commands,
             "scope": {"type": "chat", "chat_id": uid},
         }
-        try:
-            with self._send_lock:
-                resp = self._send_session.post(url, json=payload, timeout=self.request_timeout)
-            if not resp.ok:
-                logger.warning(
-                    "Telegram setMyCommands(chat=%s) failed HTTP %s: %s",
-                    uid,
-                    resp.status_code,
-                    self._mask_secrets(resp.text[:200]),
-                )
-                return False
+        max_attempts = 2
+        for attempt in range(1, max_attempts + 1):
             try:
-                data = resp.json()
-            except Exception:
-                data = None
-            if isinstance(data, dict) and data.get("ok") is False:
-                logger.warning(
-                    "Telegram setMyCommands(chat=%s) rejected: %s",
-                    uid,
-                    self._mask_secrets(data.get("description") or resp.text[:200]),
-                )
+                with self._send_lock:
+                    resp = self._send_session.post(url, json=payload, timeout=self.request_timeout)
+                if not resp.ok:
+                    if resp.status_code == 429 and attempt < max_attempts:
+                        retry_after = 1.0
+                        try:
+                            retry_after = float(resp.json().get("parameters", {}).get("retry_after", 1.0))
+                        except Exception:
+                            pass
+                        logger.warning(
+                            "Telegram setMyCommands(chat=%s) rate-limited HTTP 429, retrying in %.2fs...",
+                            uid,
+                            retry_after,
+                        )
+                        time.sleep(min(max(0.1, retry_after), 5.0))
+                        continue
+                    logger.warning(
+                        "Telegram setMyCommands(chat=%s) failed HTTP %s: %s",
+                        uid,
+                        resp.status_code,
+                        self._mask_secrets(resp.text[:200]),
+                    )
+                    return False
+                try:
+                    data = resp.json()
+                except Exception:
+                    data = None
+                if isinstance(data, dict) and data.get("ok") is False:
+                    logger.warning(
+                        "Telegram setMyCommands(chat=%s) rejected: %s",
+                        uid,
+                        self._mask_secrets(data.get("description") or resp.text[:200]),
+                    )
+                    return False
+                self._synced_command_users.add(uid)
+                return True
+            except Exception as exc:
+                logger.warning("Telegram setMyCommands(chat=%s) error: %s", uid, self._mask_secrets(exc))
                 return False
-            return True
-        except Exception as exc:
-            logger.warning("Telegram setMyCommands(chat=%s) error: %s", uid, self._mask_secrets(exc))
-            return False
+        return False
 
     def delete_user_commands(self, user_id: Union[int, str]) -> bool:
         """Сбрасывает персональное меню команд для пользователя (`deleteMyCommands`)."""
@@ -451,6 +494,7 @@ class TelegramController:
         uid = parse_telegram_id(user_id)
         if uid is None:
             return False
+        self._synced_command_users.discard(uid)
         url = self._api_url("deleteMyCommands")
         payload = {"scope": {"type": "chat", "chat_id": uid}}
         try:
@@ -469,14 +513,18 @@ class TelegramController:
             logger.warning("Telegram deleteMyCommands(chat=%s) error: %s", uid, self._mask_secrets(exc))
             return False
 
-    def sync_all_user_commands(self) -> int:
-        """Синхронизирует персональные меню команд для всех пользователей из `users.db`."""
+    def sync_all_user_commands(self, pace_sec: float = 0.05) -> int:
+        """Синхронизирует персональные меню команд для всех пользователей из `users.db` с pacing."""
         if not self.bot_token or self.user_store is None:
             return 0
+        users = self.user_store.list_users()
         synced = 0
-        for user in self.user_store.list_users():
+        delay = max(0.0, float(pace_sec))
+        for idx, user in enumerate(users):
             if self.sync_user_commands(user["user_id"]):
                 synced += 1
+            if delay > 0.0 and idx < len(users) - 1:
+                time.sleep(delay)
         return synced
 
     def register_commands(self) -> bool:
@@ -573,6 +621,32 @@ class TelegramController:
                         return (True, _extract_msg_id(resp))
 
                     status = resp.status_code
+                    # Автоматический fallback без reply_markup при BUTTON_TYPE_INVALID (например, web_app в группе)
+                    if status == 400 and reply_markup is not None and "BUTTON_TYPE_INVALID" in (resp.text or "").upper():
+                        logger.warning(
+                            "Telegram HTTP 400 BUTTON_TYPE_INVALID (%s) — retrying without reply_markup.",
+                            self._mask_secrets(resp.text[:200]),
+                        )
+                        no_kb_payload = {k: v for k, v in payload.items() if k != "reply_markup"}
+                        fb_kb = self._send_session.post(url, json=no_kb_payload, timeout=self.request_timeout)
+                        if fb_kb.ok:
+                            return (True, _extract_msg_id(fb_kb))
+                        if fb_kb.status_code == 400 and no_kb_payload.get("parse_mode"):
+                            plain_no_kb = {
+                                "chat_id": target_chat,
+                                "text": _strip_html(safe_text)[:TELEGRAM_MAX_MESSAGE_LEN],
+                                "disable_web_page_preview": True,
+                            }
+                            fb_plain = self._send_session.post(url, json=plain_no_kb, timeout=self.request_timeout)
+                            if fb_plain.ok:
+                                return (True, _extract_msg_id(fb_plain))
+                        logger.error(
+                            "Telegram fallback without reply_markup failed HTTP %s: %s",
+                            fb_kb.status_code,
+                            self._mask_secrets(fb_kb.text[:200]),
+                        )
+                        return (False, None)
+
                     # Автоматический fallback в plain-text, если Telegram отклонил HTML-разметку
                     if status == 400 and payload.get("parse_mode"):
                         logger.warning(
@@ -966,6 +1040,123 @@ class TelegramController:
         ]
         return matched
 
+    @staticmethod
+    def _is_blocking_broker(broker: Any) -> bool:
+        if broker is None:
+            return False
+        return (
+            hasattr(broker, "get_cached_account_info")
+            or hasattr(broker, "get_cached_live_positions")
+            or hasattr(broker, "_connected")
+            or hasattr(broker, "_mt5")
+        )
+
+    def _get_nonblocking_status_snapshot(
+        self,
+        db_obj: Any,
+        tm_obj: Any,
+        live_entry: Optional[Dict[str, Any]] = None,
+        bridge_degraded: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Build a status snapshot without blocking the polling thread on live RPyC calls
+        whenever fresh live_state data exists or the bridge is degraded.
+        """
+        live = live_entry if isinstance(live_entry, dict) else {}
+        broker = getattr(tm_obj, "broker", None) if tm_obj is not None else None
+        is_bridge_broker = self._is_blocking_broker(broker)
+        broker_disconnected = getattr(broker, "_connected", True) is False if broker is not None else False
+        effective_degraded = bool(bridge_degraded or broker_disconnected)
+
+        # Decide whether calling live tm_obj.get_status() is safe & needed
+        skip_live_tm = (
+            tm_obj is None
+            or (is_bridge_broker and (effective_degraded or bool(live)))
+            or (hasattr(tm_obj, "_manual_paused") and (effective_degraded or bool(live)))
+            or (effective_degraded and db_obj is not None and bool(live) and not hasattr(broker, "_quote_provider"))
+        )
+        if not skip_live_tm:
+            return self._get_status_snapshot_for(db_obj, tm_obj)
+
+        snapshot: Dict[str, Any] = {}
+        if live:
+            if live.get("balance") is not None:
+                snapshot["balance"] = live.get("balance")
+            if live.get("equity") is not None:
+                snapshot["equity"] = live.get("equity")
+            if live.get("floating_pnl") is not None:
+                snapshot["floating_pnl"] = live.get("floating_pnl")
+            if isinstance(live.get("open_positions"), list):
+                snapshot["open_positions_count"] = len(live.get("open_positions") or [])
+
+        # Zero-RPyC in-memory cache from MT5Broker if available
+        if broker is not None and callable(getattr(broker, "get_cached_account_info", None)):
+            try:
+                cached = broker.get_cached_account_info()
+                if isinstance(cached, dict):
+                    snapshot.setdefault("balance", cached.get("balance"))
+                    snapshot.setdefault("equity", cached.get("equity"))
+                    snapshot.setdefault("floating_pnl", cached.get("floating_pnl"))
+            except Exception:
+                pass
+
+        # Fast local SQLite read-only state (account_state, pending orders, open positions)
+        if db_obj is not None:
+            if hasattr(db_obj, "get_account_state"):
+                try:
+                    acc = db_obj.get_account_state()
+                    if isinstance(acc, dict):
+                        snapshot.setdefault("balance", acc.get("balance"))
+                        snapshot.setdefault("daily_pnl", acc.get("daily_pnl"))
+                        snapshot.setdefault("consecutive_losses", acc.get("consecutive_losses"))
+                        if "paused" not in snapshot and "is_paused" in acc:
+                            snapshot["paused"] = bool(acc["is_paused"])
+                        if "kill_switch" not in snapshot and acc.get("pause_reason"):
+                            pr = str(acc.get("pause_reason", "")).lower()
+                            if "kill" in pr or "loss" in pr or "drawdown" in pr:
+                                snapshot["kill_switch"] = True
+                            snapshot.setdefault("pause_reason", acc.get("pause_reason"))
+                except Exception:
+                    pass
+            if "open_positions_count" not in snapshot and hasattr(db_obj, "get_open_positions"):
+                try:
+                    snapshot["open_positions_count"] = len(db_obj.get_open_positions() or [])
+                except Exception:
+                    pass
+            if "pending_orders_count" not in snapshot and hasattr(db_obj, "get_pending_orders"):
+                try:
+                    snapshot["pending_orders_count"] = len(db_obj.get_pending_orders() or [])
+                except Exception:
+                    pass
+            if "paused" not in snapshot and hasattr(db_obj, "get_state"):
+                try:
+                    raw = db_obj.get_state("paused", "0")
+                    snapshot["paused"] = str(raw).lower() in ("1", "true", "yes")
+                except Exception:
+                    pass
+            if "kill_switch" not in snapshot and hasattr(db_obj, "get_state"):
+                try:
+                    raw = db_obj.get_state("kill_switch_active", "0")
+                    snapshot["kill_switch"] = str(raw).lower() in ("1", "true", "yes")
+                except Exception:
+                    pass
+
+        # Non-blocking local flags on TradeManager
+        if tm_obj is not None:
+            if getattr(tm_obj, "_manual_paused", False):
+                snapshot["paused"] = True
+            elif "paused" not in snapshot and hasattr(tm_obj, "is_paused"):
+                val = tm_obj.is_paused
+                snapshot["paused"] = val() if callable(val) else bool(val)
+            if "kill_switch" not in snapshot:
+                for attr in ("kill_switch_active", "is_kill_switch_active"):
+                    if hasattr(tm_obj, attr):
+                        val = getattr(tm_obj, attr)
+                        snapshot["kill_switch"] = val() if callable(val) else bool(val)
+                        break
+
+        return snapshot
+
     def _get_status_snapshot_for(self, db_obj: Any, tm_obj: Any) -> Dict[str, Any]:
         old_db, old_tm = self.db, self.trade_manager
         try:
@@ -1149,7 +1340,17 @@ class TelegramController:
                     acc_name = str(acc.get("name") or "")
                     label = str(acc.get("label") or acc_name or "ACCOUNT")
                     live_entry = live_accounts.get(acc_name) if isinstance(live_accounts.get(acc_name), dict) else {}
-                    snap = self._get_status_snapshot_for(acc.get("db"), acc.get("trade_manager"))
+                    bridge_st = str(
+                        live_entry.get("status")
+                        or acc.get("tick_status")
+                        or ("ok" if acc.get("status", "available") == "available" else "degraded")
+                    ).lower()
+                    snap = self._get_nonblocking_status_snapshot(
+                        acc.get("db"),
+                        acc.get("trade_manager"),
+                        live_entry=live_entry,
+                        bridge_degraded=(bridge_st != "ok"),
+                    )
                     balance = live_entry.get("balance") if live_entry.get("balance") is not None else snap.get("balance")
                     equity = live_entry.get("equity") if live_entry.get("equity") is not None else snap.get("equity")
                     fpnl = live_entry.get("floating_pnl")
@@ -1195,10 +1396,11 @@ class TelegramController:
                 last_tick_iso = live_entry.get("last_tick_utc") or acc.get("last_tick_utc")
                 tick_fresh = self._format_age_str(last_tick_iso, now_utc)
 
-                snap = (
-                    self._get_status_snapshot_for(acc.get("db"), acc.get("trade_manager"))
-                    if bridge_st == "ok" or not live_entry
-                    else {}
+                snap = self._get_nonblocking_status_snapshot(
+                    acc.get("db"),
+                    acc.get("trade_manager"),
+                    live_entry=live_entry,
+                    bridge_degraded=(bridge_st != "ok"),
                 )
                 balance = live_entry.get("balance") if live_entry.get("balance") is not None else snap.get("balance")
                 equity = live_entry.get("equity") if live_entry.get("equity") is not None else snap.get("equity")
@@ -1234,10 +1436,16 @@ class TelegramController:
             lines.append(f"🕒 Следующий AI-скан: <code>{_esc(next_scan_str)}</code>")
             return "\n".join(lines)
 
-        snap = self._get_status_snapshot()
         single_live: Dict[str, Any] = {}
         if live_accounts:
             single_live = next(iter(live_accounts.values()), {})
+        single_bridge_st = str(single_live.get("status") or "ok").lower()
+        snap = self._get_nonblocking_status_snapshot(
+            self.db,
+            self.trade_manager,
+            live_entry=single_live,
+            bridge_degraded=(single_bridge_st != "ok"),
+        )
 
         balance = single_live.get("balance") if single_live.get("balance") is not None else snap.get("balance")
         equity = single_live.get("equity") if single_live.get("equity") is not None else snap.get("equity")
@@ -1333,7 +1541,15 @@ class TelegramController:
         ]
         return "\n".join(lines)
 
-    def _cmd_positions(self, arg: str = "") -> str:
+    def _cmd_positions(
+        self,
+        arg: str = "",
+        _live_entry: Optional[Dict[str, Any]] = None,
+        _bridge_degraded: bool = False,
+    ) -> str:
+        live_state = self._get_live_state_safe()
+        live_accounts = live_state.get("accounts") if isinstance(live_state.get("accounts"), dict) else {}
+
         if len(self.accounts) > 1:
             targets = self._select_target_accounts(arg)
             if not targets:
@@ -1343,10 +1559,20 @@ class TelegramController:
             try:
                 self.accounts = []
                 for acc in targets:
-                    label = str(acc.get("label") or acc.get("name") or "ACCOUNT")
+                    acc_name = str(acc.get("name") or "")
+                    label = str(acc.get("label") or acc_name or "ACCOUNT")
+                    live_entry = live_accounts.get(acc_name) if isinstance(live_accounts.get(acc_name), dict) else {}
+                    bridge_st = str(
+                        live_entry.get("status")
+                        or acc.get("tick_status")
+                        or ("ok" if acc.get("status", "available") == "available" else "degraded")
+                    ).lower()
                     self.db = acc.get("db")
                     self.trade_manager = acc.get("trade_manager")
-                    sub = self._cmd_positions().replace("📊 <b>Позиции и Ордера</b>\n", "")
+                    sub = self._cmd_positions(
+                        _live_entry=live_entry,
+                        _bridge_degraded=(bridge_st != "ok"),
+                    ).replace("📊 <b>Позиции и Ордера</b>\n", "")
                     blocks.append(f"\n🏷 <b>[{_esc(label)}]</b>\n{sub}")
             finally:
                 self.db, self.trade_manager, self.accounts = old_db, old_tm, old_accs
@@ -1355,25 +1581,46 @@ class TelegramController:
         open_positions: List[Any] = []
         pending_orders: List[Any] = []
 
-        # Приоритет: обогащённые позиции от брокера (содержат current_price и unrealized_pnl), затем БД
+        live_entry = _live_entry
+        if live_entry is None and live_accounts:
+            live_entry = next(iter(live_accounts.values()), {})
+        if not isinstance(live_entry, dict):
+            live_entry = {}
+
         broker = getattr(self.trade_manager, "broker", None) if self.trade_manager is not None else None
-        if broker is not None and hasattr(broker, "get_open_positions"):
-            try:
-                open_positions = list(broker.get_open_positions() or [])
-            except Exception as exc:
-                logger.warning("broker.get_open_positions() failed: %s", exc)
-        if not open_positions and self.db is not None and hasattr(self.db, "get_open_positions"):
-            try:
-                open_positions = list(self.db.get_open_positions() or [])
-            except Exception as exc:
-                logger.warning("db.get_open_positions() failed: %s", exc)
+        broker_disconnected = getattr(broker, "_connected", True) is False if broker is not None else False
+        effective_degraded = bool(
+            _bridge_degraded
+            or broker_disconnected
+            or (live_entry and str(live_entry.get("status") or "ok").lower() != "ok")
+        )
+
+        # Приоритет 1: неблокирующий снимок live_state (уже содержит current_price, floating_pnl_usd/r)
+        if isinstance(live_entry.get("open_positions"), list):
+            open_positions = list(live_entry.get("open_positions") or [])
+        else:
+            # Приоритет 2: локальная БД + кэш брокера при деградации моста; live broker только если мост здоров
+            if (
+                not effective_degraded
+                and broker is not None
+                and hasattr(broker, "get_open_positions")
+            ):
+                try:
+                    open_positions = list(broker.get_open_positions() or [])
+                except Exception as exc:
+                    logger.warning("broker.get_open_positions() failed: %s", exc)
+            if not open_positions and self.db is not None and hasattr(self.db, "get_open_positions"):
+                try:
+                    open_positions = list(self.db.get_open_positions() or [])
+                except Exception as exc:
+                    logger.warning("db.get_open_positions() failed: %s", exc)
 
         if self.db is not None and hasattr(self.db, "get_pending_orders"):
             try:
                 pending_orders = list(self.db.get_pending_orders() or [])
             except Exception as exc:
                 logger.warning("db.get_pending_orders() failed: %s", exc)
-        elif broker is not None and hasattr(broker, "get_pending_orders"):
+        elif not effective_degraded and broker is not None and hasattr(broker, "get_pending_orders"):
             try:
                 pending_orders = list(broker.get_pending_orders() or [])
             except Exception:
@@ -2002,115 +2249,121 @@ class TelegramController:
             rows.append([{"text": "⛔ Блок на 24ч", "callback_data": f"req_block:{target_user_id}"}])
         return {"inline_keyboard": rows}
 
-    def _handle_callback_query(self, callback_query: Dict[str, Any]) -> None:
-        """Process inline keyboard callback_query updates for access requests and admin approvals."""
-        cb_id = str(callback_query.get("id") or "").strip()
-        data = str(callback_query.get("data") or "").strip()
-        sender = callback_query.get("from") or {}
-        actor_id = parse_telegram_id(sender.get("id"))
-        username = sender.get("username")
-        first_name = sender.get("first_name")
-        msg = callback_query.get("message") or {}
-        msg_chat_id = parse_telegram_id((msg.get("chat") or {}).get("id"))
-        msg_id = parse_telegram_id(msg.get("message_id"))
+    def _handle_request_access_callback(
+        self,
+        cb_id: str,
+        actor_id: int,
+        username: Optional[str],
+        first_name: Optional[str],
+        msg_chat_id: Optional[int],
+    ) -> bool:
+        """Handle guest clicking `req_access`. Returns True if callback query was answered."""
+        assert self.user_store is not None
+        try:
+            res = self.user_store.create_access_request(
+                user_id=actor_id,
+                username=username,
+                first_name=first_name,
+            )
+        except Exception as exc:
+            logger.warning("create_access_request failed for %s: %s", actor_id, exc)
+            self.answer_callback_query(cb_id, "Не удалось создать запрос. Попробуйте позже.", show_alert=True)
+            return True
 
-        if self.user_store is None or actor_id is None:
-            self.answer_callback_query(cb_id, "Сервис доступа временно недоступен.", show_alert=True)
-            return
+        status = res.get("status")
+        if status == "already_member":
+            self.answer_callback_query(cb_id, "У вас уже есть доступ к Qweser.")
+            return True
+        if status == "already_pending":
+            self.answer_callback_query(cb_id, "Запрос уже отправлен. Ожидайте решения администратора.")
+            return True
+        if status == "cooldown":
+            retry_sec = int(res.get("retry_after_sec") or 60)
+            self.answer_callback_query(
+                cb_id,
+                f"Повторный запрос будет доступен через {retry_sec} сек.",
+                show_alert=True,
+            )
+            return True
+        if status == "blocked":
+            retry_sec = int(res.get("retry_after_sec") or 3600)
+            rem_str = self._format_duration_short(retry_sec)
+            self.answer_callback_query(
+                cb_id,
+                f"Запросы доступа временно заблокированы (осталось ~{rem_str}).",
+                show_alert=True,
+            )
+            return True
 
-        # 1. Guest clicks "🔑 Запросить доступ"
-        if data == "req_access":
-            try:
-                res = self.user_store.create_access_request(
-                    user_id=actor_id,
-                    username=username,
-                    first_name=first_name,
-                )
-            except Exception as exc:
-                logger.warning("create_access_request failed for %s: %s", actor_id, exc)
-                self.answer_callback_query(cb_id, "Не удалось создать запрос. Попробуйте позже.", show_alert=True)
-                return
+        # status == "created"
+        guest_chat = msg_chat_id or actor_id
+        req_obj = res["request"]
+        card_text = self._build_admin_request_card_text(
+            req_obj,
+            attempt_number=int(res.get("attempt_number") or 1),
+        )
+        card_markup = self._build_admin_request_markup(
+            target_user_id=actor_id,
+            show_block_button=bool(res.get("show_block_button", False)),
+        )
 
-            status = res.get("status")
-            if status == "already_member":
-                self.answer_callback_query(cb_id, "У вас уже есть доступ к Qweser.")
-                return
-            if status == "already_pending":
-                self.answer_callback_query(cb_id, "Запрос уже отправлен. Ожидайте решения администратора.")
-                return
-            if status == "cooldown":
-                retry_sec = int(res.get("retry_after_sec") or 60)
-                self.answer_callback_query(
-                    cb_id,
-                    f"Повторный запрос будет доступен через {retry_sec} сек.",
-                    show_alert=True,
-                )
-                return
-            if status == "blocked":
-                retry_sec = int(res.get("retry_after_sec") or 3600)
-                rem_str = self._format_duration_short(retry_sec)
-                self.answer_callback_query(
-                    cb_id,
-                    f"Запросы доступа временно заблокированы (осталось ~{rem_str}).",
-                    show_alert=True,
-                )
-                return
-
-            # status == "created"
-            self.answer_callback_query(cb_id, "Запрос отправлен администраторам.")
-            guest_chat = msg_chat_id or actor_id
-            self.send_message(
-                "📨 Запрос на доступ отправлен администраторам. Как только его рассмотрят, я напишу.",
+        admin_messages: List[Dict[str, int]] = []
+        for adm in self.user_store.get_admin_users():
+            adm_uid = adm["user_id"]
+            sent_id = self.send_message_returning_id(
+                card_text,
                 parse_mode="HTML",
+                reply_markup=card_markup,
+                chat_id=adm_uid,
+            )
+            if sent_id is not None:
+                admin_messages.append({"chat_id": adm_uid, "message_id": sent_id})
+
+        if len(admin_messages) == 0:
+            logger.error("Failed to deliver access request card for user %s to any admin; rolling back pending.", actor_id)
+            try:
+                self.user_store.cancel_pending_request(actor_id)
+            except Exception as rb_exc:
+                logger.warning("Failed to rollback pending request for %s: %s", actor_id, rb_exc)
+            self.answer_callback_query(
+                cb_id,
+                "Не удалось доставить запрос администраторам. Попробуйте позже.",
+                show_alert=True,
+            )
+            self.send_message(
+                "⚠️ Не удалось доставить запрос администраторам. Пожалуйста, попробуйте чуть позже.",
+                parse_mode="HTML",
+                reply_markup=self._request_access_markup(),
                 chat_id=guest_chat,
             )
+            return True
 
-            req_obj = res["request"]
-            card_text = self._build_admin_request_card_text(
-                req_obj,
-                attempt_number=int(res.get("attempt_number") or 1),
-            )
-            card_markup = self._build_admin_request_markup(
-                target_user_id=actor_id,
-                show_block_button=bool(res.get("show_block_button", False)),
-            )
+        self.user_store.save_request_admin_messages(actor_id, admin_messages)
+        self.answer_callback_query(cb_id, "Запрос отправлен администраторам.")
+        self.send_message(
+            "📨 Запрос на доступ отправлен администраторам. Как только его рассмотрят, я напишу.",
+            parse_mode="HTML",
+            chat_id=guest_chat,
+        )
+        return True
 
-            admin_messages: List[Dict[str, int]] = []
-            for adm in self.user_store.get_admin_users():
-                adm_uid = adm["user_id"]
-                sent_id = self.send_message_returning_id(
-                    card_text,
-                    parse_mode="HTML",
-                    reply_markup=card_markup,
-                    chat_id=adm_uid,
-                )
-                if sent_id is not None:
-                    admin_messages.append({"chat_id": adm_uid, "message_id": sent_id})
-            self.user_store.save_request_admin_messages(actor_id, admin_messages)
-            return
-
-        # 2. Admin clicks "✅ Принять" / "❌ Отклонить" / "⛔ Блок на 24ч"
-        action_map = {
-            "req_approve:": "approve",
-            "req_reject:": "reject",
-            "req_block:": "block",
-        }
-        matched_action = None
-        target_uid = None
-        for prefix, act_name in action_map.items():
-            if data.startswith(prefix):
-                matched_action = act_name
-                target_uid = parse_telegram_id(data[len(prefix):])
-                break
-
-        if matched_action is None or target_uid is None:
-            self.answer_callback_query(cb_id)
-            return
-
+    def _handle_access_decision_callback(
+        self,
+        cb_id: str,
+        actor_id: int,
+        username: Optional[str],
+        first_name: Optional[str],
+        matched_action: str,
+        target_uid: int,
+        msg_chat_id: Optional[int],
+        msg_id: Optional[int],
+    ) -> bool:
+        """Handle admin clicking approve/reject/block on an access request card."""
+        assert self.user_store is not None
         actor = self.user_store.touch_user(actor_id, username=username, first_name=first_name)
         if actor is None or actor["role"] not in (ROLE_ADMIN, ROLE_SUPER_ADMIN):
             self.answer_callback_query(cb_id, "Недостаточно прав для этого действия.", show_alert=True)
-            return
+            return True
 
         try:
             if matched_action == "approve":
@@ -2121,11 +2374,11 @@ class TelegramController:
                 res = self.user_store.block_access_request(actor_id, target_uid)
         except AccessError as exc:
             self.answer_callback_query(cb_id, str(exc), show_alert=True)
-            return
+            return True
         except Exception as exc:
             logger.warning("Access request action %s failed: %s", matched_action, exc)
             self.answer_callback_query(cb_id, "Не удалось обработать заявку.", show_alert=True)
-            return
+            return True
 
         req_obj = res.get("request") or {"user_id": target_uid}
         if res.get("status") == "already_resolved":
@@ -2142,7 +2395,7 @@ class TelegramController:
                     parse_mode="HTML",
                     reply_markup={"inline_keyboard": []},
                 )
-            return
+            return True
 
         actor_display = self._format_user_display(actor)
         if matched_action == "approve":
@@ -2155,6 +2408,9 @@ class TelegramController:
         else:
             status_line = f"⛔ <b>Заблокировано на 24ч</b> администратором {actor_display}"
             cb_toast = "Пользователь заблокирован на 24ч."
+
+        # Acknowledge callback query immediately after DB commit so Telegram spinner clears fast
+        self.answer_callback_query(cb_id, cb_toast)
 
         updated_card_text = self._build_admin_request_card_text(req_obj, status_line=status_line)
         cards_to_edit: List[Dict[str, int]] = list(res.get("admin_messages") or [])
@@ -2171,8 +2427,6 @@ class TelegramController:
                 reply_markup={"inline_keyboard": []},
             )
 
-        self.answer_callback_query(cb_id, cb_toast)
-
         # Notify the applicant
         if matched_action == "approve":
             self.sync_user_commands(target_uid)
@@ -2182,7 +2436,7 @@ class TelegramController:
                 "истории сделок и статистики.\n\n"
                 "📖 Список доступных команд — /help",
                 parse_mode="HTML",
-                reply_markup=self.get_command_reply_markup("/start"),
+                reply_markup=self.get_command_reply_markup("/start", chat_id=target_uid),
                 chat_id=target_uid,
             )
         elif matched_action == "reject":
@@ -2200,6 +2454,75 @@ class TelegramController:
                 parse_mode="HTML",
                 chat_id=target_uid,
             )
+        return True
+
+    def _handle_callback_query(self, callback_query: Dict[str, Any]) -> None:
+        """Process inline keyboard callback_query updates for access requests and admin approvals."""
+        cb_id = str(callback_query.get("id") or "").strip()
+        answered = False
+        try:
+            data = str(callback_query.get("data") or "").strip()
+            sender = callback_query.get("from") or {}
+            actor_id = parse_telegram_id(sender.get("id"))
+            username = sender.get("username")
+            first_name = sender.get("first_name")
+            msg = callback_query.get("message") or {}
+            msg_chat_id = parse_telegram_id((msg.get("chat") or {}).get("id"))
+            msg_id = parse_telegram_id(msg.get("message_id"))
+
+            if self.user_store is None or actor_id is None:
+                self.answer_callback_query(cb_id, "Сервис доступа временно недоступен.", show_alert=True)
+                answered = True
+                return
+
+            # 1. Guest clicks "🔑 Запросить доступ"
+            if data == "req_access":
+                answered = self._handle_request_access_callback(
+                    cb_id=cb_id,
+                    actor_id=actor_id,
+                    username=username,
+                    first_name=first_name,
+                    msg_chat_id=msg_chat_id,
+                )
+                return
+
+            # 2. Admin clicks "✅ Принять" / "❌ Отклонить" / "⛔ Блок на 24ч"
+            action_map = {
+                "req_approve:": "approve",
+                "req_reject:": "reject",
+                "req_block:": "block",
+            }
+            matched_action = None
+            target_uid = None
+            for prefix, act_name in action_map.items():
+                if data.startswith(prefix):
+                    matched_action = act_name
+                    target_uid = parse_telegram_id(data[len(prefix):])
+                    break
+
+            if matched_action is None or target_uid is None:
+                self.answer_callback_query(cb_id)
+                answered = True
+                return
+
+            answered = self._handle_access_decision_callback(
+                cb_id=cb_id,
+                actor_id=actor_id,
+                username=username,
+                first_name=first_name,
+                matched_action=matched_action,
+                target_uid=target_uid,
+                msg_chat_id=msg_chat_id,
+                msg_id=msg_id,
+            )
+        except Exception as exc:
+            logger.error(
+                "Unexpected error in _handle_callback_query: %s",
+                self._mask_secrets(exc),
+                exc_info=True,
+            )
+            if cb_id and not answered:
+                self.answer_callback_query(cb_id, "⚠️ Внутренняя ошибка")
 
     def _cmd_help(self, actor: Optional[Dict[str, Any]] = None) -> str:
         cmds = build_telegram_commands_for_user(actor) if actor is not None else [
@@ -2282,11 +2605,14 @@ class TelegramController:
         username: Optional[str] = None,
         first_name: Optional[str] = None,
         enforce_auth: bool = True,
+        chat_type: Optional[str] = None,
     ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
         """
         Process any incoming Telegram message (commands and plain text) with full RBAC.
         Returns `(reply_text, reply_markup)`.
         """
+        if chat_type is not None and str(chat_type).strip().lower() != "private":
+            return (None, None)
         cleaned = (text or "").strip()
         if not cleaned:
             return (None, None)
@@ -2386,7 +2712,7 @@ class TelegramController:
                 )
             return ("❌ Не удалось выполнить команду. Попробуйте позже.", None)
 
-        markup = self.get_command_reply_markup(cleaned)
+        markup = self.get_command_reply_markup(cleaned, chat_type=chat_type, chat_id=chat_id)
         return (reply, markup)
 
     def handle_command(
@@ -2498,13 +2824,23 @@ class TelegramController:
 
                     msg = update.get("message") or {}
                     text = msg.get("text")
-                    msg_chat_id = (msg.get("chat") or {}).get("id")
+                    msg_chat = msg.get("chat") or {}
+                    msg_chat_id = msg_chat.get("id")
+                    msg_chat_type = str(msg_chat.get("type") or "").strip().lower()
                     sender = msg.get("from") or {}
                     msg_user_id = sender.get("id")
                     msg_username = sender.get("username")
                     msg_first_name = sender.get("first_name")
                     msg_date = msg.get("date")
                     if not text:
+                        continue
+
+                    if msg_chat_type and msg_chat_type != "private":
+                        logger.debug(
+                            "Ignored Telegram message from non-private chat (type=%s, chat_id=%s)",
+                            msg_chat_type,
+                            msg_chat_id,
+                        )
                         continue
 
                     # Анти-replay: игнорируем команды старше MAX_COMMAND_AGE_SEC (120с)
@@ -2523,9 +2859,20 @@ class TelegramController:
                         username=msg_username,
                         first_name=msg_first_name,
                         enforce_auth=True,
+                        chat_type=msg_chat_type or None,
                     )
                     if reply and msg_chat_id is not None:
                         self.send_message(reply, parse_mode="HTML", reply_markup=markup, chat_id=msg_chat_id)
+                        # Opportunistic first-command menu sync for users not yet synced in this process lifetime
+                        aid = self._resolve_actor_id(chat_id=msg_chat_id, user_id=msg_user_id)
+                        if (
+                            aid is not None
+                            and aid > 0
+                            and aid not in self._synced_command_users
+                            and self.user_store is not None
+                            and self.user_store.get_user(aid) is not None
+                        ):
+                            self.sync_user_commands(aid)
 
             except requests.RequestException as exc:
                 if not self._stop_event.is_set():

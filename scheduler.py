@@ -464,6 +464,14 @@ class AutonomousRunner:
             self.live_telemetry_idle_sec: float = max(1.0, float(raw_tel_idle or "20.0"))
         except ValueError:
             self.live_telemetry_idle_sec = 20.0
+        raw_tel_timeout = os.getenv(
+            "LIVE_TELEMETRY_TIMEOUT_SEC",
+            str(getattr(config, "LIVE_TELEMETRY_TIMEOUT_SEC", 4.0)),
+        ).strip()
+        try:
+            self.live_telemetry_timeout_sec: float = max(0.2, min(float(raw_tel_timeout or "4.0"), 10.0))
+        except ValueError:
+            self.live_telemetry_timeout_sec = 4.0
         raw_daily_h = os.getenv(
             "DAILY_REPORT_UTC_HOUR",
             str(getattr(config, "DAILY_REPORT_UTC_HOUR", 21)),
@@ -482,8 +490,10 @@ class AutonomousRunner:
         self._last_scan_summary: Optional[Dict[str, Any]] = None
         self._skipped_scan_slots_logged: set = set()
         self._last_modal_symbols_loaded: int = 0
-        self._tick_state_lock = threading.Lock()
+        self._tick_state_lock = threading.RLock()
         self._tick_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._telemetry_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._scan_dispatch_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
         default_wait = min(
             max(1.0, float(self.tick_interval_sec) * 0.8),
             float(getattr(config, "MT5_BRIDGE_TIMEOUT_SEC", 20.0)) + 5.0,
@@ -491,6 +501,17 @@ class AutonomousRunner:
         self.tick_wait_timeout_sec: float = float(
             os.getenv("TICK_WAIT_TIMEOUT_SEC", "").strip() or default_wait
         )
+        default_scan_dispatch_wait = max(
+            30.0,
+            float(getattr(config, "MT5_BRIDGE_TIMEOUT_SEC", 45.0)) + 15.0,
+        )
+        try:
+            self.scan_dispatch_timeout_sec: float = max(
+                1.0,
+                float(os.getenv("SCAN_DISPATCH_TIMEOUT_SEC", "").strip() or default_scan_dispatch_wait),
+            )
+        except ValueError:
+            self.scan_dispatch_timeout_sec = default_scan_dispatch_wait
 
         # Lazily initialized components
         self._db: Any = None
@@ -610,20 +631,22 @@ class AutonomousRunner:
                     existing_db=acc.get("db"),
                     existing_rm=acc.get("risk_manager"),
                 )
-                acc["db"] = acc_db
-                acc["broker"] = acc_broker
-                acc["risk_manager"] = acc_rm
-                acc["trade_manager"] = acc_tm
-                acc["status"] = "available"
-                acc["available"] = True
-                acc["last_error"] = None
-                acc["data_provider"] = None
+                with self._tick_state_lock:
+                    acc["db"] = acc_db
+                    acc["broker"] = acc_broker
+                    acc["risk_manager"] = acc_rm
+                    acc["trade_manager"] = acc_tm
+                    acc["status"] = "available"
+                    acc["available"] = True
+                    acc["last_error"] = None
+                    acc["data_provider"] = None
                 logger.info("[ProfileRecovery] Профиль [%s] успешно восстановлен и подключён.", lbl)
                 self._refresh_primary_refs()
             except Exception as exc:
-                acc["status"] = "degraded"
-                acc["available"] = False
-                acc["last_error"] = str(exc)
+                with self._tick_state_lock:
+                    acc["status"] = "degraded"
+                    acc["available"] = False
+                    acc["last_error"] = str(exc)
                 logger.warning("[ProfileRecovery] Повторная инициализация [%s] не удалась: %s", lbl, exc)
 
     def _ensure_components(self) -> None:
@@ -1116,6 +1139,24 @@ class AutonomousRunner:
                 )
             return self._tick_executor
 
+    def _get_telemetry_executor(self, worker_count: int) -> concurrent.futures.ThreadPoolExecutor:
+        with self._tick_state_lock:
+            if self._telemetry_executor is None:
+                self._telemetry_executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=max(2, int(worker_count)),
+                    thread_name_prefix="LiveTelemetry",
+                )
+            return self._telemetry_executor
+
+    def _get_scan_dispatch_executor(self, worker_count: int) -> concurrent.futures.ThreadPoolExecutor:
+        with self._tick_state_lock:
+            if self._scan_dispatch_executor is None:
+                self._scan_dispatch_executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=max(2, int(worker_count)),
+                    thread_name_prefix="ScanDispatch",
+                )
+            return self._scan_dispatch_executor
+
     def _is_account_mt5_connected(self, acc: Dict[str, Any]) -> bool:
         """Неблокирующая проверка состояния подключения брокера для heartbeat."""
         broker = acc.get("broker")
@@ -1143,12 +1184,15 @@ class AutonomousRunner:
 
     def _compute_account_hb_status(self, acc: Dict[str, Any]) -> Tuple[str, bool]:
         mt5_conn = self._is_account_mt5_connected(acc)
-        raw_tick_status = acc.get("tick_status")
+        with self._tick_state_lock:
+            raw_tick_status = acc.get("tick_status")
+            acc_status = acc.get("status")
+            has_tm = acc.get("trade_manager") is not None
         if raw_tick_status in ("ok", "degraded", "error"):
             hb_status = str(raw_tick_status)
             if hb_status == "ok" and not mt5_conn:
                 hb_status = "degraded"
-        elif acc.get("status") == "degraded" or acc.get("trade_manager") is None:
+        elif acc_status == "degraded" or not has_tm:
             hb_status = "degraded"
         else:
             hb_status = "ok" if mt5_conn else "degraded"
@@ -1315,13 +1359,19 @@ class AutonomousRunner:
                 "opened_at_utc": pos.get("opened_at_utc"),
             })
 
+        with self._tick_state_lock:
+            last_error_val = acc.get("last_error")
+            last_tick_utc_val = acc.get("last_tick_utc")
+            telemetry_updated_at_val = acc.get("telemetry_updated_at_utc") or last_tick_utc_val
+
         return {
             "label": str(acc.get("label") or acc.get("name") or "account"),
             "server": server,
             "status": hb_status,
             "mt5_connected": bool(mt5_conn),
-            "last_error": acc.get("last_error"),
-            "last_tick_utc": acc.get("last_tick_utc"),
+            "last_error": last_error_val,
+            "last_tick_utc": last_tick_utc_val,
+            "telemetry_updated_at_utc": telemetry_updated_at_val,
             "balance": balance_f,
             "equity": equity_f,
             "floating_pnl": floating_pnl_f,
@@ -1433,11 +1483,34 @@ class AutonomousRunner:
             return float(self.live_telemetry_open_sec)
         return float(self.live_telemetry_idle_sec)
 
+    def _record_telemetry_failure(self, acc: Dict[str, Any], now_m: float, reason: str) -> None:
+        with self._tick_state_lock:
+            fails = int(acc.get("telemetry_fail_count") or 0) + 1
+            backoff_sec = min(15.0 * (2 ** (fails - 1)), 60.0)
+            acc["telemetry_fail_count"] = fails
+            acc["telemetry_backoff_until_monotonic"] = now_m + backoff_sec
+        logger.warning(
+            "Fast live telemetry refresh for [%s] failed (%s); backing off for %.0fs (attempt #%d).",
+            acc.get("name"),
+            reason,
+            backoff_sec,
+            fails,
+        )
+
+    def _record_telemetry_success(self, acc: Dict[str, Any], now_iso: str) -> None:
+        with self._tick_state_lock:
+            acc["telemetry_fail_count"] = 0
+            acc["telemetry_backoff_until_monotonic"] = 0.0
+            acc["telemetry_updated_at_utc"] = now_iso
+
     def refresh_live_telemetry(self, now_utc: Optional[datetime] = None) -> bool:
         """
-        Лёгкое последовательное read-only обновление .live_state.json между 60s тиками:
-        - не запускает новых потоков к RPyC;
+        Лёгкое ограниченное по времени (bounded timeout) read-only обновление .live_state.json
+        между 60s тиками:
+        - никогда не блокирует MainThread дольше live_telemetry_timeout_sec (~4с) при зависании RPyC;
+        - использует per-account backoff (15с -> 30с -> 60с) при повторяющихся сбоях RPyC;
         - пропускается, если идёт AI-Scan или тик конкретного профиля ещё занят;
+        - обновляет .live_state.json только если хотя бы один профиль реально обновил телеметрию;
         - не пишет в SQLite, не меняет статус счёта и не шлёт алерты в Telegram при сбое RPyC.
         """
         if not self._account_runtimes:
@@ -1446,11 +1519,35 @@ class AutonomousRunner:
             logger.debug("Skipping fast live telemetry refresh while AI-Scan is running.")
             return False
 
+        now = _normalize_utc(now_utc)
+        now_iso = now.isoformat()
+        now_m = time.monotonic()
+
+        def _worker(refresh_fn: Any, lock: threading.Lock) -> bool:
+            try:
+                return bool(refresh_fn())
+            finally:
+                lock.release()
+
+        submitted: List[Tuple[Dict[str, Any], concurrent.futures.Future]] = []
+        any_refreshed = False
+
         for acc in self._account_runtimes:
             hb_status, mt5_conn = self._compute_account_hb_status(acc)
             broker = acc.get("broker")
             if not (mt5_conn and hb_status == "ok" and broker is not None):
                 continue
+
+            with self._tick_state_lock:
+                backoff_until = float(acc.get("telemetry_backoff_until_monotonic") or 0.0)
+            if now_m < backoff_until:
+                logger.debug(
+                    "Skipping fast live telemetry refresh for [%s]: in failure backoff (%.1fs left).",
+                    acc.get("name"),
+                    backoff_until - now_m,
+                )
+                continue
+
             acc_lock = self._get_account_tick_lock(acc)
             if not acc_lock.acquire(blocking=False):
                 logger.debug(
@@ -1458,21 +1555,50 @@ class AutonomousRunner:
                     acc.get("name"),
                 )
                 continue
-            try:
-                refresh_fn = getattr(broker, "refresh_live_telemetry_cache", None)
-                if callable(refresh_fn):
-                    refresh_fn()
-            except Exception as exc:
-                logger.warning(
-                    "Transient RPyC error during fast live telemetry refresh for [%s]: %s",
-                    acc.get("name"),
-                    exc,
-                )
-            finally:
+
+            refresh_fn = getattr(broker, "refresh_live_telemetry_cache", None)
+            if not callable(refresh_fn):
                 acc_lock.release()
+                self._record_telemetry_success(acc, now_iso)
+                any_refreshed = True
+                continue
+
+            try:
+                executor = self._get_telemetry_executor(len(self._account_runtimes))
+                fut = executor.submit(_worker, refresh_fn, acc_lock)
+                submitted.append((acc, fut))
+            except Exception as exc:
+                acc_lock.release()
+                self._record_telemetry_failure(acc, now_m, f"submit error: {exc}")
+
+        if submitted:
+            timeout_sec = max(0.2, float(getattr(self, "live_telemetry_timeout_sec", 4.0)))
+            concurrent.futures.wait(
+                [f for _, f in submitted],
+                timeout=timeout_sec,
+                return_when=concurrent.futures.ALL_COMPLETED,
+            )
+            done_m = time.monotonic()
+            for acc, fut in submitted:
+                if fut.done():
+                    try:
+                        refreshed = bool(fut.result())
+                    except Exception as exc:
+                        self._record_telemetry_failure(acc, done_m, f"transient RPyC error: {exc}")
+                        continue
+                    if refreshed:
+                        self._record_telemetry_success(acc, now_iso)
+                        any_refreshed = True
+                    else:
+                        self._record_telemetry_failure(acc, done_m, "refresh_live_telemetry_cache returned False")
+                else:
+                    self._record_telemetry_failure(acc, done_m, f"timeout >{timeout_sec:.1f}s")
+
+        if not any_refreshed:
+            return True
 
         try:
-            self._write_live_state(now_utc=now_utc)
+            self._write_live_state(now_utc=now)
             return True
         except Exception as exc:
             logger.warning("Fast live telemetry write failed: %s", exc)
@@ -1881,13 +2007,16 @@ class AutonomousRunner:
         for idx, acc in enumerate(self._account_runtimes):
             name = str(acc.get("name") or f"account_{idx + 1}")
             hb_status, mt5_conn = self._compute_account_hb_status(acc)
+            with self._tick_state_lock:
+                last_tick_utc_val = acc.get("last_tick_utc")
+                last_error_val = acc.get("last_error")
 
             accounts_payload[name] = {
                 "label": str(acc.get("label") or name),
-                "last_tick_utc": acc.get("last_tick_utc"),
+                "last_tick_utc": last_tick_utc_val,
                 "status": hb_status,
                 "mt5_connected": bool(mt5_conn),
-                "last_error": acc.get("last_error"),
+                "last_error": last_error_val,
             }
 
         payload = {
@@ -1925,12 +2054,20 @@ class AutonomousRunner:
         try:
             tm = acc.get("trade_manager")
             if tm is None:
-                acc["tick_status"] = "degraded"
+                with self._tick_state_lock:
+                    acc["tick_status"] = "degraded"
                 return (False, events_out)
             raw_events = tm.tick()
-            acc["last_tick_utc"] = datetime.now(timezone.utc).isoformat()
-            acc["last_error"] = None
-            acc["tick_status"] = "ok" if self._is_account_mt5_connected(acc) else "degraded"
+            tick_iso = datetime.now(timezone.utc).isoformat()
+            mt5_ok = self._is_account_mt5_connected(acc)
+            with self._tick_state_lock:
+                acc["last_tick_utc"] = tick_iso
+                acc["last_error"] = None
+                acc["tick_status"] = "ok" if mt5_ok else "degraded"
+                if mt5_ok:
+                    acc["telemetry_updated_at_utc"] = tick_iso
+                    acc["telemetry_fail_count"] = 0
+                    acc["telemetry_backoff_until_monotonic"] = 0.0
             self._emit_events(raw_events, account_label=lbl)
             if isinstance(raw_events, list):
                 events_out.extend(raw_events)
@@ -1940,8 +2077,9 @@ class AutonomousRunner:
         except Exception as exc:
             tag = f"Tick [{lbl}]" if lbl else "TradeManager Tick (MT5/Broker)"
             self._last_error = f"[{tag}] {exc}"
-            acc["last_error"] = str(exc)
-            acc["tick_status"] = "error"
+            with self._tick_state_lock:
+                acc["last_error"] = str(exc)
+                acc["tick_status"] = "error"
             logger.error("Error during Contour 2 %s: %s", tag, exc, exc_info=True)
             if self._telegram is not None:
                 self._telegram.send_error_alert(component=tag, error=exc, cooldown_sec=300.0)
@@ -1975,11 +2113,13 @@ class AutonomousRunner:
                 for acc in self._account_runtimes:
                     lbl = acc.get("label") or acc.get("name") or "account"
                     if acc.get("trade_manager") is None:
-                        acc["tick_status"] = "degraded"
+                        with self._tick_state_lock:
+                            acc["tick_status"] = "degraded"
                         continue
                     acc_lock = self._get_account_tick_lock(acc)
                     if not acc_lock.acquire(blocking=False):
-                        acc["tick_status"] = "degraded"
+                        with self._tick_state_lock:
+                            acc["tick_status"] = "degraded"
                         logger.warning(
                             "Skipping overlapping tick for [%s]: previous tick is still running.",
                             lbl,
@@ -2012,12 +2152,14 @@ class AutonomousRunner:
                             except Exception as exc:
                                 tag = f"Tick [{lbl}]"
                                 self._last_error = f"[{tag}] {exc}"
-                                acc["last_error"] = str(exc)
-                                acc["tick_status"] = "error"
+                                with self._tick_state_lock:
+                                    acc["last_error"] = str(exc)
+                                    acc["tick_status"] = "error"
                                 logger.error("Unexpected error collecting %s: %s", tag, exc, exc_info=True)
                         else:
-                            acc["tick_status"] = "degraded"
-                            acc["last_error"] = f"tick timeout (>{timeout_sec:.1f}s)"
+                            with self._tick_state_lock:
+                                acc["tick_status"] = "degraded"
+                                acc["last_error"] = f"tick timeout (>{timeout_sec:.1f}s)"
                             logger.warning(
                                 "Tick [%s] still running after %.2fs; continuing without blocking other accounts.",
                                 lbl,
@@ -2102,9 +2244,7 @@ class AutonomousRunner:
         orders_opened_by_acc: Dict[str, int] = {}
         open_event_types = {"ORDER_PLACED", "ORDER_FILLED"}
 
-        for idx, acc in enumerate(self._account_runtimes):
-            name = str(acc.get("name") or f"account_{idx + 1}")
-            lbl = acc["label"] if multi else None
+        def _dispatch_to_account(acc: Dict[str, Any], name: str, lbl: Optional[str]) -> Tuple[List[Dict[str, Any]], int]:
             tm = acc.get("trade_manager")
             if tm is None:
                 logger.warning(
@@ -2113,8 +2253,7 @@ class AutonomousRunner:
                     acc.get("status", "degraded"),
                     acc.get("last_error") or "unavailable",
                 )
-                orders_opened_by_acc[name] = 0
-                continue
+                return ([], 0)
             try:
                 ev = tm.process_ai_signals(signals)
                 self._emit_events(ev, account_label=lbl)
@@ -2123,13 +2262,12 @@ class AutonomousRunner:
                     ev_list = ev
                 elif isinstance(ev, dict) and isinstance(ev.get("events"), list):
                     ev_list = ev["events"]
-                acc_events_by_name[name] = ev_list
-                orders_opened_by_acc[name] = sum(
+                opened_cnt = sum(
                     1
                     for e in ev_list
                     if isinstance(e, dict) and str(e.get("type", "")).upper() in open_event_types
                 )
-                all_trade_events.extend(ev_list)
+                return (ev_list, opened_cnt)
             except Exception as exc:
                 tag = f"AI-Dispatch [{lbl}]" if lbl else "AI-Dispatch"
                 self._last_error = f"[{tag}] {exc}"
@@ -2138,6 +2276,68 @@ class AutonomousRunner:
                     self._telegram.send_error_alert(component=tag, error=exc, cooldown_sec=120.0)
                 if not multi:
                     raise
+                return ([], 0)
+
+        if not multi:
+            for idx, acc in enumerate(self._account_runtimes):
+                name = str(acc.get("name") or f"account_{idx + 1}")
+                ev_list, opened_cnt = _dispatch_to_account(acc, name, None)
+                acc_events_by_name[name] = ev_list
+                orders_opened_by_acc[name] = opened_cnt
+                all_trade_events.extend(ev_list)
+        else:
+            executor = self._get_scan_dispatch_executor(len(self._account_runtimes))
+            submitted_dispatch: List[Tuple[str, Dict[str, Any], concurrent.futures.Future]] = []
+            for idx, acc in enumerate(self._account_runtimes):
+                name = str(acc.get("name") or f"account_{idx + 1}")
+                lbl = acc.get("label") or name
+                if acc.get("trade_manager") is None:
+                    logger.warning(
+                        "Skipping AI signal dispatch for [%s]: profile is currently %s (%s).",
+                        lbl,
+                        acc.get("status", "degraded"),
+                        acc.get("last_error") or "unavailable",
+                    )
+                    acc_events_by_name[name] = []
+                    orders_opened_by_acc[name] = 0
+                    continue
+                fut = executor.submit(_dispatch_to_account, acc, name, lbl)
+                submitted_dispatch.append((name, acc, fut))
+
+            if submitted_dispatch:
+                dispatch_timeout = max(1.0, float(getattr(self, "scan_dispatch_timeout_sec", 60.0)))
+                concurrent.futures.wait(
+                    [f for _, _, f in submitted_dispatch],
+                    timeout=dispatch_timeout,
+                    return_when=concurrent.futures.ALL_COMPLETED,
+                )
+                for name, acc, fut in submitted_dispatch:
+                    lbl = acc.get("label") or name
+                    if fut.done():
+                        try:
+                            ev_list, opened_cnt = fut.result()
+                            acc_events_by_name[name] = ev_list
+                            orders_opened_by_acc[name] = opened_cnt
+                            all_trade_events.extend(ev_list)
+                        except Exception as exc:
+                            tag = f"AI-Dispatch [{lbl}]"
+                            self._last_error = f"[{tag}] {exc}"
+                            acc_events_by_name[name] = []
+                            orders_opened_by_acc[name] = 0
+                            logger.error("Unexpected error collecting %s: %s", tag, exc, exc_info=True)
+                    else:
+                        tag = f"AI-Dispatch [{lbl}]"
+                        timeout_err = TimeoutError(f"AI-Dispatch timeout (>{dispatch_timeout:.1f}s)")
+                        self._last_error = f"[{tag}] {timeout_err}"
+                        acc_events_by_name[name] = []
+                        orders_opened_by_acc[name] = 0
+                        logger.warning(
+                            "%s still running after %.1fs; continuing without blocking other accounts.",
+                            tag,
+                            dispatch_timeout,
+                        )
+                        if self._telegram is not None:
+                            self._telegram.send_error_alert(component=tag, error=timeout_err, cooldown_sec=120.0)
 
         dur = time.monotonic() - t0
         symbols_loaded = int(
@@ -2220,7 +2420,17 @@ class AutonomousRunner:
 
     def _persist_scan_slot(self, slot: str) -> None:
         self.scheduler.mark_scanned(slot)
-        if self._db is not None and hasattr(self._db, "set_state"):
+        seen_dbs: set = set()
+        for acc in self._account_runtimes:
+            db = acc.get("db")
+            if db is None or id(db) in seen_dbs or not hasattr(db, "set_state"):
+                continue
+            seen_dbs.add(id(db))
+            try:
+                db.set_state("last_scan_slot", slot)
+            except Exception as exc:
+                logger.debug("Could not persist last_scan_slot to DB [%s]: %s", acc.get("name"), exc)
+        if not seen_dbs and self._db is not None and hasattr(self._db, "set_state"):
             try:
                 self._db.set_state("last_scan_slot", slot)
             except Exception as exc:
@@ -2234,11 +2444,20 @@ class AutonomousRunner:
         with self._tick_state_lock:
             tick_exec = self._tick_executor
             self._tick_executor = None
-        if tick_exec is not None:
-            try:
-                tick_exec.shutdown(wait=False, cancel_futures=True)
-            except Exception as exc:
-                logger.debug("Error shutting down tick executor: %s", exc)
+            telemetry_exec = self._telemetry_executor
+            self._telemetry_executor = None
+            scan_dispatch_exec = self._scan_dispatch_executor
+            self._scan_dispatch_executor = None
+        for exec_name, exec_obj in (
+            ("tick", tick_exec),
+            ("telemetry", telemetry_exec),
+            ("scan_dispatch", scan_dispatch_exec),
+        ):
+            if exec_obj is not None:
+                try:
+                    exec_obj.shutdown(wait=False, cancel_futures=True)
+                except Exception as exc:
+                    logger.debug("Error shutting down %s executor: %s", exec_name, exc)
         if self._telegram is not None:
             try:
                 self._telegram.stop_polling()
@@ -2335,7 +2554,7 @@ class AutonomousRunner:
                 elif self.kronos_api_url:
                     raw_mode = f"API ({self.kronos_api_url})"
                 else:
-                    raw_mode = f"Local Kronos ({self.broker_type})"
+                    raw_mode = f"Local Qweser ({self.broker_type})"
                 mode_label = html.escape(raw_mode)
                 startup_send = getattr(self._telegram, "send_tech_message", None) or self._telegram.send_message
                 startup_send(
@@ -2441,7 +2660,7 @@ class AutonomousRunner:
 def build_arg_parser() -> argparse.ArgumentParser:
     max_pairs = len(getattr(config, "FULL_TRADING_UNIVERSE", config.FOREX_PAIRS))
     parser = argparse.ArgumentParser(
-        description="Kronos Forex AI 24/7 Autonomous Scheduler & Trade Runner"
+        description="Qweser Forex AI 24/7 Autonomous Scheduler & Trade Runner"
     )
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument(
@@ -2489,7 +2708,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--api-url",
         type=str,
         default=None,
-        help="URL удалённого Kronos API сервера (например http://kronos-api:8000)",
+        help="URL удалённого Qweser API сервера (legacy, опционально)",
     )
     parser.add_argument(
         "--tick-interval",

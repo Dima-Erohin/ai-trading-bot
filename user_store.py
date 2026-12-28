@@ -16,6 +16,7 @@ import math
 import os
 import secrets
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Union
@@ -35,6 +36,8 @@ GRANULAR_FLAGS = (
 DEFAULT_INVITE_TTL_HOURS = 24.0
 DEFAULT_REQUEST_COOLDOWN_SEC = 60.0
 DEFAULT_REQUEST_BLOCK_HOURS = 24.0
+DEFAULT_PENDING_REQUEST_TTL_HOURS = 24.0
+MAX_ACTIVE_INVITES_PER_VIEWER = 5
 
 REQUEST_STATUS_PENDING = "pending"
 REQUEST_STATUS_APPROVED = "approved"
@@ -108,6 +111,10 @@ class NotFoundError(AccessError):
 
 class InviteError(AccessError):
     """Raised when an invite operation is invalid (expired, revoked, already used)."""
+
+
+class InviteLimitError(InviteError, ValueError):
+    """Raised when a non-admin user reaches the active invite cap."""
 
 
 def _utc_now(now_utc: Optional[datetime] = None) -> datetime:
@@ -300,7 +307,10 @@ class UserStore:
     ) -> None:
         self.db_path: Path = resolve_users_db_path(db_path=db_path, reports_dir=reports_dir)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._last_cleanup_monotonic: float = 0.0
+        self._cleanup_interval_sec: float = 3600.0
         self._init_schema()
+        self._maybe_cleanup_stale()
 
         explicit_sa = parse_telegram_id(super_admin_id)
         if explicit_sa is not None and explicit_sa > 0:
@@ -315,16 +325,20 @@ class UserStore:
             isolation_level=None,
             check_same_thread=False,
         )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 5000;")
-        conn.execute("PRAGMA foreign_keys = ON;")
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA busy_timeout = 5000;")
+            conn.execute("PRAGMA foreign_keys = ON;")
+            conn.execute("PRAGMA synchronous = NORMAL;")
+            return conn
+        except Exception:
+            conn.close()
+            raise
 
     def _init_schema(self) -> None:
         conn = self._connect()
         try:
             conn.execute("PRAGMA journal_mode = WAL;")
-            conn.execute("PRAGMA synchronous = NORMAL;")
             conn.execute("BEGIN IMMEDIATE;")
             conn.execute(
                 """
@@ -525,19 +539,118 @@ class UserStore:
             if u["role"] in (ROLE_ADMIN, ROLE_SUPER_ADMIN)
         ]
 
+    def cleanup_stale_records(
+        self,
+        expired_invite_grace_days: int = 30,
+        resolved_request_grace_days: int = 30,
+        pending_request_ttl_hours: int = 24,
+        now_utc: Optional[datetime] = None,
+    ) -> Dict[str, int]:
+        """
+        Prune stale invites and access requests:
+        - Delete expired, used, or revoked invites older than `expired_invite_grace_days`.
+        - Delete stale `pending` access requests older than `pending_request_ttl_hours`
+          so guests are never permanently stuck in `already_pending`.
+        - Delete old resolved (`approved`/`rejected`/`blocked`) access requests older
+          than `resolved_request_grace_days` (preserving any still-active blocks).
+        """
+        now = _utc_now(now_utc)
+        now_iso = _iso_utc(now)
+        invite_cutoff_iso = _iso_utc(now - timedelta(days=max(0, int(expired_invite_grace_days))))
+        pending_cutoff_iso = _iso_utc(now - timedelta(hours=max(1, int(pending_request_ttl_hours))))
+        resolved_cutoff_iso = _iso_utc(now - timedelta(days=max(0, int(resolved_request_grace_days))))
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            cur_inv = conn.execute(
+                """
+                DELETE FROM invites
+                WHERE expires_at < ?
+                   OR (used_by IS NOT NULL AND COALESCE(used_at, created_at) < ?)
+                   OR (revoked = 1 AND created_at < ?)
+                """,
+                (invite_cutoff_iso, invite_cutoff_iso, invite_cutoff_iso),
+            )
+            cur_pend = conn.execute(
+                """
+                DELETE FROM access_requests
+                WHERE status = ? AND requested_at < ?
+                """,
+                (REQUEST_STATUS_PENDING, pending_cutoff_iso),
+            )
+            cur_res = conn.execute(
+                """
+                DELETE FROM access_requests
+                WHERE status != ?
+                  AND COALESCE(resolved_at, requested_at) < ?
+                  AND (blocked_until IS NULL OR blocked_until <= ?)
+                """,
+                (REQUEST_STATUS_PENDING, resolved_cutoff_iso, now_iso),
+            )
+            conn.execute("COMMIT;")
+            return {
+                "deleted_invites": int(cur_inv.rowcount or 0),
+                "expired_pending_requests": int(cur_pend.rowcount or 0),
+                "deleted_resolved_requests": int(cur_res.rowcount or 0),
+            }
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def _maybe_cleanup_stale(self) -> None:
+        now_mono = time.monotonic()
+        if (
+            self._last_cleanup_monotonic > 0.0
+            and (now_mono - self._last_cleanup_monotonic) < self._cleanup_interval_sec
+        ):
+            return
+        self._last_cleanup_monotonic = now_mono
+        try:
+            self.cleanup_stale_records()
+        except sqlite3.Error:
+            pass
+
     def touch_user(
         self,
         user_id: Union[int, str],
         username: Optional[str] = None,
         first_name: Optional[str] = None,
         now_utc: Optional[datetime] = None,
+        min_touch_interval_sec: float = 60.0,
     ) -> Optional[Dict[str, Any]]:
         uid = parse_telegram_id(user_id)
         if uid is None:
             return None
-        now_iso = _iso_utc(_utc_now(now_utc))
+        now = _utc_now(now_utc)
+        now_iso = _iso_utc(now)
+        interval = max(0.0, float(min_touch_interval_sec))
+
         conn = self._connect()
         try:
+            # Fast read-only pre-check to avoid BEGIN IMMEDIATE WAL write amplification
+            row = conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
+            if row is None:
+                return None
+
+            clean_username = username.lstrip("@").strip() if isinstance(username, str) and username.strip() else row["username"]
+            clean_first = first_name.strip() if isinstance(first_name, str) and first_name.strip() else row["first_name"]
+            profile_changed = (clean_username != row["username"]) or (clean_first != row["first_name"])
+
+            last_seen_dt = _parse_iso_utc(row["last_seen_at"])
+            needs_time_update = (
+                last_seen_dt is None
+                or interval <= 0.0
+                or (now - last_seen_dt).total_seconds() >= interval
+            )
+            if not profile_changed and not needs_time_update:
+                return _row_to_user_dict(row)
+
             conn.execute("BEGIN IMMEDIATE;")
             row = conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
             if row is None:
@@ -588,6 +701,7 @@ class UserStore:
         - viewer without can_invite: empty list
         """
         now = _utc_now(now_utc)
+        now_iso = _iso_utc(now)
         filter_by_creator: Optional[int] = None
         if actor_id is not None:
             actor = self.get_user(actor_id)
@@ -604,10 +718,10 @@ class UserStore:
                     SELECT i.*, u.username AS creator_username, u.first_name AS creator_first_name
                     FROM invites i
                     LEFT JOIN users u ON u.user_id = i.created_by
-                    WHERE i.revoked = 0 AND i.used_by IS NULL AND i.created_by = ?
+                    WHERE i.revoked = 0 AND i.used_by IS NULL AND i.expires_at > ? AND i.created_by = ?
                     ORDER BY i.created_at DESC
                     """,
-                    (filter_by_creator,),
+                    (now_iso, filter_by_creator),
                 ).fetchall()
             else:
                 rows = conn.execute(
@@ -615,9 +729,10 @@ class UserStore:
                     SELECT i.*, u.username AS creator_username, u.first_name AS creator_first_name
                     FROM invites i
                     LEFT JOIN users u ON u.user_id = i.created_by
-                    WHERE i.revoked = 0 AND i.used_by IS NULL
+                    WHERE i.revoked = 0 AND i.used_by IS NULL AND i.expires_at > ?
                     ORDER BY i.created_at DESC
-                    """
+                    """,
+                    (now_iso,),
                 ).fetchall()
 
             active: List[Dict[str, Any]] = []
@@ -638,10 +753,14 @@ class UserStore:
         actor_id: Union[int, str],
         ttl_hours: float = DEFAULT_INVITE_TTL_HOURS,
         now_utc: Optional[datetime] = None,
+        max_viewer_active_invites: int = MAX_ACTIVE_INVITES_PER_VIEWER,
     ) -> Dict[str, Any]:
         aid = parse_telegram_id(actor_id)
         if aid is None:
             raise PermissionDeniedError("Недействительный идентификатор пользователя")
+
+        if now_utc is None:
+            self._maybe_cleanup_stale()
 
         ttl = max(0.1, float(ttl_hours))
         now = _utc_now(now_utc)
@@ -658,6 +777,22 @@ class UserStore:
             actor = _row_to_user_dict(actor_row)
             if not actor["permissions"]["can_invite"]:
                 raise PermissionDeniedError("Недостаточно прав для создания приглашений")
+
+            if actor["role"] == ROLE_VIEWER:
+                cap = max(1, int(max_viewer_active_invites))
+                cnt_row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt FROM invites
+                    WHERE created_by = ? AND revoked = 0 AND used_by IS NULL AND expires_at > ?
+                    """,
+                    (aid, created_iso),
+                ).fetchone()
+                active_cnt = int(cnt_row["cnt"] or 0) if cnt_row is not None else 0
+                if active_cnt >= cap:
+                    raise InviteLimitError(
+                        f"Достигнут лимит активных приглашений ({cap}). "
+                        "Дождитесь активации или отзовите старые ссылки."
+                    )
 
             conn.execute(
                 """
@@ -930,7 +1065,21 @@ class UserStore:
             if str(target_row["role"]) == ROLE_SUPER_ADMIN:
                 raise PermissionDeniedError("Нельзя изменять роль super_admin")
 
-            conn.execute("UPDATE users SET role = ? WHERE user_id = ?", (role, tid))
+            if role == ROLE_VIEWER:
+                conn.execute(
+                    """
+                    UPDATE users
+                    SET role = ?,
+                        can_invite = 0,
+                        can_pause = 0,
+                        can_close_all = 0,
+                        can_view_tech = 0
+                    WHERE user_id = ?
+                    """,
+                    (role, tid),
+                )
+            else:
+                conn.execute("UPDATE users SET role = ? WHERE user_id = ?", (role, tid))
             updated = conn.execute("SELECT * FROM users WHERE user_id = ?", (tid,)).fetchone()
             conn.execute("COMMIT;")
             return _row_to_user_dict(updated)
@@ -976,6 +1125,10 @@ class UserStore:
 
             removed = _row_to_user_dict(target_row)
             conn.execute("DELETE FROM users WHERE user_id = ?", (tid,))
+            conn.execute(
+                "UPDATE invites SET revoked = 1 WHERE created_by = ? AND used_by IS NULL AND revoked = 0",
+                (tid,),
+            )
             conn.execute("COMMIT;")
             return removed
         except Exception:
@@ -1064,6 +1217,9 @@ class UserStore:
         if uid is None or uid <= 0:
             raise ValueError(f"Invalid user_id for access request: {user_id!r}")
 
+        if now_utc is None:
+            self._maybe_cleanup_stale()
+
         now = _utc_now(now_utc)
         now_iso = _iso_utc(now)
         clean_username = username.lstrip("@").strip() if isinstance(username, str) and username.strip() else None
@@ -1104,12 +1260,18 @@ class UserStore:
                     rejection_count = 0
 
                 if str(req_row["status"]) == REQUEST_STATUS_PENDING:
-                    conn.execute("COMMIT;")
-                    return {
-                        "ok": False,
-                        "status": "already_pending",
-                        "request": req_dict,
-                    }
+                    req_dt = _parse_iso_utc(req_row["requested_at"])
+                    pending_expired = (
+                        req_dt is not None
+                        and (now - req_dt).total_seconds() >= DEFAULT_PENDING_REQUEST_TTL_HOURS * 3600.0
+                    )
+                    if not pending_expired:
+                        conn.execute("COMMIT;")
+                        return {
+                            "ok": False,
+                            "status": "already_pending",
+                            "request": req_dict,
+                        }
 
                 cooldown_dt = _parse_iso_utc(req_row["cooldown_until"])
                 if cooldown_dt is not None and cooldown_dt > now:
@@ -1165,6 +1327,50 @@ class UserStore:
                 "show_block_button": rejection_count >= 2,
                 "request": created_dict,
             }
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def cancel_pending_request(self, user_id: Union[int, str]) -> bool:
+        """
+        Roll back a newly created `pending` access request (e.g., when delivery to
+        all admins failed) so the guest is not stranded in `already_pending`.
+        Preserves prior `rejection_count` if the user had earlier rejections.
+        """
+        uid = parse_telegram_id(user_id)
+        if uid is None:
+            return False
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            row = conn.execute("SELECT * FROM access_requests WHERE user_id = ?", (uid,)).fetchone()
+            if row is None or str(row["status"]) != REQUEST_STATUS_PENDING:
+                conn.execute("COMMIT;")
+                return False
+            rej_cnt = int(row["rejection_count"] or 0)
+            if rej_cnt > 0:
+                conn.execute(
+                    """
+                    UPDATE access_requests
+                    SET status = ?,
+                        cooldown_until = NULL,
+                        admin_messages_json = '[]'
+                    WHERE user_id = ? AND status = ?
+                    """,
+                    (REQUEST_STATUS_REJECTED, uid, REQUEST_STATUS_PENDING),
+                )
+            else:
+                conn.execute(
+                    "DELETE FROM access_requests WHERE user_id = ? AND status = ?",
+                    (uid, REQUEST_STATUS_PENDING),
+                )
+            conn.execute("COMMIT;")
+            return True
         except Exception:
             try:
                 conn.execute("ROLLBACK;")

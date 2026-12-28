@@ -9,8 +9,9 @@
 import inspect
 import logging
 import os
+import socket
 import threading
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import config
 
@@ -85,17 +86,47 @@ def _apply_rpyc_timeout(client: Any, timeout_sec: float) -> None:
         client_cfg["sync_request_timeout"] = float(timeout_sec)
 
 
+def _close_rpyc_client(client: Any) -> None:
+    """Best-effort закрытие внутреннего RPyC-соединения клиента mt5linux без утечки сокетов."""
+    if client is None:
+        return
+    closed_ids: set = set()
+    for attr in ("conn", "_conn", "_MetaTrader5__conn", "_connection", "connection"):
+        conn = getattr(client, attr, None)
+        if conn is None or id(conn) in closed_ids:
+            continue
+        closed_ids.add(id(conn))
+        close_fn = getattr(conn, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+
+
+def _is_real_remote_mt5(remote_cls: Any) -> bool:
+    """Определяет настоящий класс mt5linux.MetaTrader5 (чтобы не ломать unit-тесты с фейками)."""
+    mod_name = getattr(remote_cls, "__module__", "") or ""
+    return mod_name == "mt5linux" or mod_name.startswith("mt5linux.")
+
+
 def reset_mt5_bridge(
     bridge_host: Optional[str] = None,
     bridge_port: Optional[int] = None,
 ) -> None:
     """Сбрасывает кэшированное RPyC-подключение для указанного (host, port) или всех мостов."""
+    clients_to_close: List[Any] = []
     with _clients_registry_lock:
         if bridge_host is None and bridge_port is None:
+            clients_to_close = list(_bridge_clients.values())
             _bridge_clients.clear()
-            return
-        key = _resolve_endpoint(bridge_host, bridge_port)
-        _bridge_clients.pop(key, None)
+        else:
+            key = _resolve_endpoint(bridge_host, bridge_port)
+            client = _bridge_clients.pop(key, None)
+            if client is not None:
+                clients_to_close.append(client)
+    for client in clients_to_close:
+        _close_rpyc_client(client)
 
 
 def get_mt5_module(
@@ -129,6 +160,10 @@ def get_mt5_module(
                     port,
                     timeout_sec,
                 )
+                if _is_real_remote_mt5(RemoteMT5):
+                    probe_timeout = min(float(timeout_sec), 10.0)
+                    with socket.create_connection((host, port), timeout=probe_timeout):
+                        pass
                 kwargs: Dict[str, Any] = {"host": host, "port": port}
                 try:
                     sig_params = inspect.signature(RemoteMT5.__init__).parameters

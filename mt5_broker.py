@@ -1532,9 +1532,15 @@ class MT5Broker(BaseBroker):
             return False
         if not self._ipc_lock.acquire(blocking=False):
             return False
-        updated = False
         try:
-            acc = self._mt5.account_info()
+            mt5 = getattr(self, "_mt5", None)
+            if not self._connected or mt5 is None:
+                return False
+
+            new_acc_cache: Optional[Dict[str, Any]] = None
+            new_pos_cache: Optional[Dict[int, Dict[str, Any]]] = None
+
+            acc = mt5.account_info()
             if acc is not None:
                 acc_login = int(getattr(acc, "login", 0) or 0)
                 bound_ok = (self._bound_account is None) or (acc_login == self._bound_account[0])
@@ -1544,7 +1550,7 @@ class MT5Broker(BaseBroker):
                     if balance is not None and equity is not None:
                         margin_free = self._safe_float_attr(acc, "margin_free", None)
                         prev_acc = self._cached_account_info if isinstance(self._cached_account_info, dict) else {}
-                        self._cached_account_info = {
+                        new_acc_cache = {
                             "balance": balance,
                             "equity": equity,
                             "floating_pnl": round(equity - balance, 2),
@@ -1553,7 +1559,6 @@ class MT5Broker(BaseBroker):
                             "login": acc_login or prev_acc.get("login"),
                             "server": getattr(acc, "server", None) or prev_acc.get("server") or self.server,
                         }
-                        updated = True
                 else:
                     logger.warning(
                         "[MT5Broker] refresh_live_telemetry_cache пропущен: login=%s не совпадает с привязанным %s",
@@ -1563,9 +1568,9 @@ class MT5Broker(BaseBroker):
             else:
                 logger.debug("[MT5Broker] refresh_live_telemetry_cache: account_info() вернул None (кеш сохранён).")
 
-            live_raw = self._mt5.positions_get()
+            live_raw = mt5.positions_get()
             if live_raw is not None:
-                new_cache: Dict[int, Dict[str, Any]] = {}
+                pos_cache: Dict[int, Dict[str, Any]] = {}
                 for lp in live_raw:
                     if hasattr(lp, "magic") and int(getattr(lp, "magic", 0) or 0) != self.magic_number:
                         continue
@@ -1573,19 +1578,28 @@ class MT5Broker(BaseBroker):
                     lp_ident = self._extract_position_identifier(lp)
                     cache_entry = self._build_live_position_cache_entry(lp)
                     if lp_ticket > 0:
-                        new_cache[lp_ticket] = cache_entry
+                        pos_cache[lp_ticket] = cache_entry
                     if lp_ident > 0:
-                        new_cache[lp_ident] = cache_entry
-                self._cached_live_positions = new_cache
-                updated = True
+                        pos_cache[lp_ident] = cache_entry
+                new_pos_cache = pos_cache
             else:
                 logger.debug("[MT5Broker] refresh_live_telemetry_cache: positions_get() вернул None (кеш сохранён).")
+
+            # Коммитим оба кеша только после успешного завершения обоих RPyC-вызовов
+            # (при ошибке на втором вызове предыдущее консистентное состояние не портится).
+            updated = False
+            if new_acc_cache is not None:
+                self._cached_account_info = new_acc_cache
+                updated = True
+            if new_pos_cache is not None:
+                self._cached_live_positions = new_pos_cache
+                updated = True
+            return updated
         except Exception as exc:
             logger.warning("[MT5Broker] Транзиентная ошибка RPyC в refresh_live_telemetry_cache: %s", exc)
             return False
         finally:
             self._ipc_lock.release()
-        return updated
 
     @staticmethod
     def _safe_float_attr(obj: Any, attr: str, default: Optional[float] = None) -> Optional[float]:
@@ -3792,7 +3806,7 @@ class MT5Broker(BaseBroker):
                     "price": close_px,
                     "deviation": self.deviation,
                     "magic": self.magic_number,
-                    "comment": f"Kronos_{exit_reason}"[:31],
+                    "comment": f"Qweser_{exit_reason}"[:31],
                     "type_time": self._mt5.ORDER_TIME_GTC,
                 }
 

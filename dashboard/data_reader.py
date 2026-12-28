@@ -28,6 +28,7 @@ def open_readonly_connection(db_path: Union[str, Path], timeout: float = 5.0) ->
     """
     resolved = Path(db_path).resolve()
     uri = f"{resolved.as_uri()}?mode=ro"
+    conn: Optional[sqlite3.Connection] = None
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=timeout, check_same_thread=False)
         conn.row_factory = sqlite3.Row
@@ -35,13 +36,42 @@ def open_readonly_connection(db_path: Union[str, Path], timeout: float = 5.0) ->
         conn.execute("SELECT 1 FROM sqlite_master LIMIT 1;").fetchone()
         return conn
     except sqlite3.OperationalError as exc:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conn = None
         msg = str(exc).lower()
-        if "readonly" in msg or "unable to open" in msg or "disk i/o" in msg:
+        is_ro_fs = (
+            "readonly" in msg
+            or "read-only" in msg
+            or "attempt to write a readonly database" in msg
+            or "erofs" in msg
+        )
+        if is_ro_fs:
             imm_uri = f"{resolved.as_uri()}?mode=ro&immutable=1"
-            conn = sqlite3.connect(imm_uri, uri=True, timeout=timeout, check_same_thread=False)
-            conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA query_only = ON;")
-            return conn
+            imm_conn: Optional[sqlite3.Connection] = None
+            try:
+                imm_conn = sqlite3.connect(imm_uri, uri=True, timeout=timeout, check_same_thread=False)
+                imm_conn.row_factory = sqlite3.Row
+                imm_conn.execute("PRAGMA query_only = ON;")
+                imm_conn.execute("SELECT 1 FROM sqlite_master LIMIT 1;").fetchone()
+                return imm_conn
+            except Exception:
+                if imm_conn is not None:
+                    try:
+                        imm_conn.close()
+                    except Exception:
+                        pass
+                raise
+        raise
+    except Exception:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
         raise
 
 

@@ -23,6 +23,7 @@ DEFAULT_CACHE_TTL_HOURS = 6.0
 DEFAULT_STALE_MAX_HOURS = 24.0
 DEFAULT_TIMEOUT_SECONDS = 8.0
 DEFAULT_MAX_RETRY_AFTER_SEC = 3600.0
+DEFAULT_NEXTWEEK_404_COOLDOWN_SEC = 21600.0  # 6 часов при 404 (фид следующей недели ещё не опубликован)
 
 # Сопоставление эквивалентных кодов валют в календаре (напр. новости CNY двигают USDCNH)
 _CURRENCY_ALIASES: Dict[str, Tuple[str, ...]] = {
@@ -409,7 +410,7 @@ class NewsFilter:
             "error": None,
         }
         try:
-            headers = {"User-Agent": "KronosForexBot/1.0"}
+            headers = {"User-Agent": "QweserTradingBot/1.0"}
             resp = requests.get(url, headers=headers, timeout=self.timeout)
             status_code = getattr(resp, "status_code", None)
             if status_code == 429:
@@ -423,6 +424,19 @@ class NewsFilter:
                 logger.warning(
                     f"ForexFactory API ({url}) вернул HTTP 429 (Retry-After={raw_ra!r}, "
                     f"отложенный повтор через {ra_sec if ra_sec is not None else 'backoff'}с)."
+                )
+                return None
+
+            if status_code == 404 and self.nextweek_url and url == self.nextweek_url:
+                cooldown_sec = float(DEFAULT_NEXTWEEK_404_COOLDOWN_SEC)
+                self._last_fetch_meta[url] = {
+                    "status_code": 404,
+                    "retry_after_sec": cooldown_sec,
+                    "error": "HTTP 404 Not Found (nextweek feed not published yet)",
+                }
+                logger.info(
+                    f"ForexFactory API ({url}) вернул HTTP 404 (фид следующей недели ещё не опубликован); "
+                    f"повторная попытка через {cooldown_sec / 3600.0:.1f}ч."
                 )
                 return None
 
@@ -448,6 +462,18 @@ class NewsFilter:
             ra_sec: Optional[float] = None
             if status_code == 429:
                 ra_sec = self._parse_retry_after(self._extract_retry_after_header(resp_obj), now)
+            elif status_code == 404 and self.nextweek_url and url == self.nextweek_url:
+                ra_sec = float(DEFAULT_NEXTWEEK_404_COOLDOWN_SEC)
+                self._last_fetch_meta[url] = {
+                    "status_code": 404,
+                    "retry_after_sec": ra_sec,
+                    "error": str(exc),
+                }
+                logger.info(
+                    f"ForexFactory API ({url}) вернул HTTP 404 (фид следующей недели ещё не опубликован); "
+                    f"повторная попытка через {ra_sec / 3600.0:.1f}ч."
+                )
+                return None
             self._last_fetch_meta[url] = {
                 "status_code": status_code,
                 "retry_after_sec": ra_sec,

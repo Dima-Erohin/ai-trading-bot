@@ -323,7 +323,7 @@ class ForexTradingBot:
 def main():
     _configure_cli_logging()
     max_pairs = len(config.FOREX_PAIRS)
-    parser = argparse.ArgumentParser(description="Kronos Forex AI Multi-Timeframe Trading Bot")
+    parser = argparse.ArgumentParser(description="Qweser Multi-Asset AI Trading Bot")
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--once", action="store_true", help="Выполнить один цикл анализа")
     mode_group.add_argument("--daemon", action="store_true", help="Запустить фоновый мониторинг по расписанию UTC")

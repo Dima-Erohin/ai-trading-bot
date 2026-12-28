@@ -117,20 +117,56 @@ class DataProvider:
         pip_size = cls.get_pip_size(symbol)
         return round(float(price_diff) / pip_size, 1)
 
+    @staticmethod
+    def _is_mt5_transport_error(exc: BaseException) -> bool:
+        """Определяет транспортную/сетевую ошибку RPyC-моста MT5 (в отличие от per-symbol ошибок данных)."""
+        if isinstance(exc, (EOFError, TimeoutError, OSError, ConnectionError)):
+            return True
+        exc_type = type(exc)
+        mod = (getattr(exc_type, "__module__", "") or "").lower()
+        name = (getattr(exc_type, "__name__", "") or "").lower()
+        if "rpyc" in mod or "rpyc" in name:
+            return True
+        if "asyncresulttimeout" in name or "eof" in name or "timeout" in name:
+            return True
+        return False
+
+    def _reset_current_mt5_bridge(self) -> None:
+        """Сбрасывает кэшированный RPyC-клиент текущего MT5-моста при транспортной ошибке."""
+        try:
+            from mt5_bridge import reset_mt5_bridge
+
+            b_host = self.mt5_bridge_host
+            b_port = self.mt5_bridge_port
+            if b_host is None and self.mt5_broker is not None:
+                b_host = getattr(self.mt5_broker, "bridge_host", None)
+                b_port = getattr(self.mt5_broker, "bridge_port", None)
+            if b_host is not None:
+                reset_mt5_bridge(bridge_host=b_host, bridge_port=b_port)
+            else:
+                reset_mt5_bridge()
+        except Exception as reset_exc:
+            logger.debug(f"[MT5] Ошибка сброса RPyC-моста после транспортного сбоя: {reset_exc}")
+
     def _ensure_mt5_ready(self) -> Any:
         """Возвращает модуль/мост MetaTrader5, инициализируя подключение при необходимости."""
         from mt5_bridge import get_mt5_module, is_mt5_bridge_mode
 
         mt5 = get_mt5_module(bridge_host=self.mt5_bridge_host, bridge_port=self.mt5_bridge_port)
-        with self._ipc_lock:
-            if mt5.terminal_info() is None:
-                if is_mt5_bridge_mode(bridge_host=self.mt5_bridge_host):
-                    ok = mt5.initialize()
-                else:
-                    term_path = os.getenv("MT5_TERMINAL_PATH", "").strip() or getattr(config, "MT5_TERMINAL_PATH", None)
-                    ok = mt5.initialize(path=term_path) if term_path else mt5.initialize()
-                if not ok:
-                    raise RuntimeError(f"Не удалось инициализировать MT5 для загрузки свечей: {mt5.last_error()}")
+        try:
+            with self._ipc_lock:
+                if mt5.terminal_info() is None:
+                    if is_mt5_bridge_mode(bridge_host=self.mt5_bridge_host):
+                        ok = mt5.initialize()
+                    else:
+                        term_path = os.getenv("MT5_TERMINAL_PATH", "").strip() or getattr(config, "MT5_TERMINAL_PATH", None)
+                        ok = mt5.initialize(path=term_path) if term_path else mt5.initialize()
+                    if not ok:
+                        raise RuntimeError(f"Не удалось инициализировать MT5 для загрузки свечей: {mt5.last_error()}")
+        except Exception as exc:
+            if self._is_mt5_transport_error(exc):
+                self._reset_current_mt5_bridge()
+            raise
         return mt5
 
     def _sync_broker_utc_offset(self, offset: float, cached_at: Optional[float] = None) -> None:
@@ -610,32 +646,41 @@ class DataProvider:
         # чтобы newly_selected корректно учитывал холодные символы.
         resolved_map: Dict[str, str] = {}
         newly_selected_syms: List[str] = []
-        for ticker in symbols:
-            broker_sym, was_newly_selected = self._resolve_mt5_symbol_with_status(mt5, ticker)
-            if broker_sym:
-                resolved_map[ticker] = broker_sym
-                if was_newly_selected:
-                    newly_selected_syms.append(broker_sym)
-                else:
-                    with self._ipc_lock:
-                        info = mt5.symbol_info(broker_sym)
-                        if info is not None and not getattr(info, "visible", True):
-                            mt5.symbol_select(broker_sym, True)
-                            newly_selected_syms.append(broker_sym)
+        try:
+            for ticker in symbols:
+                broker_sym, was_newly_selected = self._resolve_mt5_symbol_with_status(mt5, ticker)
+                if broker_sym:
+                    resolved_map[ticker] = broker_sym
+                    if was_newly_selected:
+                        newly_selected_syms.append(broker_sym)
+                    else:
+                        with self._ipc_lock:
+                            info = mt5.symbol_info(broker_sym)
+                            if info is not None and not getattr(info, "visible", True):
+                                mt5.symbol_select(broker_sym, True)
+                                newly_selected_syms.append(broker_sym)
 
-        self._last_newly_selected_symbols = list(dict.fromkeys(newly_selected_syms))
-        self._last_newly_selected_count = len(self._last_newly_selected_symbols)
-        self._last_incomplete_symbols = {}
+            self._last_newly_selected_symbols = list(dict.fromkeys(newly_selected_syms))
+            self._last_newly_selected_count = len(self._last_newly_selected_symbols)
+            self._last_incomplete_symbols = {}
 
-        if self._last_newly_selected_symbols:
-            self._poll_newly_selected_mt5_symbols(
-                mt5,
-                self._last_newly_selected_symbols,
-                mt5_tf,
-                min_bars=lookback,
-                max_polls=min(3, attempts),
-                poll_interval_sec=min(0.25, max(0.0, float(retry_delay_sec))),
-            )
+            if self._last_newly_selected_symbols:
+                self._poll_newly_selected_mt5_symbols(
+                    mt5,
+                    self._last_newly_selected_symbols,
+                    mt5_tf,
+                    min_bars=lookback,
+                    max_polls=min(3, attempts),
+                    poll_interval_sec=min(0.25, max(0.0, float(retry_delay_sec))),
+                )
+        except Exception as exc:
+            if self._is_mt5_transport_error(exc):
+                logger.error(
+                    f"[MT5] Транспортная ошибка RPyC на прогреве Market Watch ({timeframe}): {exc} "
+                    f"— сброс моста и прерывание загрузки."
+                )
+                self._reset_current_mt5_bridge()
+            raise
 
         results: Dict[str, pd.DataFrame] = {}
         now_naive_utc = datetime.fromtimestamp(time.time(), tz=timezone.utc).replace(tzinfo=None)
@@ -754,6 +799,13 @@ class DataProvider:
                 df[feature_cols] = df[feature_cols].astype(np.float64)
                 results[ticker] = df
             except Exception as exc:
+                if self._is_mt5_transport_error(exc):
+                    logger.error(
+                        f"[MT5] Транспортная ошибка RPyC при загрузке {ticker} ({timeframe}): {exc} "
+                        f"— сброс моста и прерывание цикла загрузки."
+                    )
+                    self._reset_current_mt5_bridge()
+                    raise
                 logger.error(f"[MT5] Ошибка загрузки {ticker} ({timeframe}): {exc}")
 
         logger.info(f"[MT5] Успешно обработано {len(results)}/{len(symbols)} пар на таймфрейме {timeframe}.")

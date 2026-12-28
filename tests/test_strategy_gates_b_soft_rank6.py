@@ -832,12 +832,27 @@ def test_mt5_broker_live_spread_gate_blocks_market_retry_and_limit(monkeypatch: 
 # ==============================================================================
 # 4. Backtest run_sig (T28) and run_metadata (T33) include all 5 strategy gates
 # ==============================================================================
-def test_backtest_run_sig_and_metadata_include_strategy_gates(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_backtest_run_sig_and_metadata_include_strategy_gates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """
     Изменение любого из 5 порогов пакета B-soft + Rank <= 6 в config автоматически меняет
     compute_run_signature() (T28) и отражается в build_run_metadata() (T33).
     """
     _, _, gpu_backtest = _load_strategy_modules(monkeypatch)
+
+    dummy_small = tmp_path / "Kronos-small"
+    dummy_base = tmp_path / "Kronos-base"
+    dummy_tok = tmp_path / "Kronos-Tokenizer-base"
+    for d, payload in ((dummy_small, b"small"), (dummy_base, b"base"), (dummy_tok, b"tok")):
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "model.safetensors").write_bytes(payload)
+
+    meta_weight_kwargs = dict(
+        small_model_path=str(dummy_small),
+        base_model_path=str(dummy_base),
+        tokenizer_path=str(dummy_tok),
+    )
 
     sig_kwargs = dict(
         top_pct=0.25,
@@ -857,6 +872,7 @@ def test_backtest_run_sig_and_metadata_include_strategy_gates(monkeypatch: pytes
         run_sig=base_sig,
         git_commit="testsha",
         started_at_utc="2026-03-01T00:00:00+00:00",
+        **meta_weight_kwargs,
     )
 
     params = base_meta["params"]
@@ -883,6 +899,7 @@ def test_backtest_run_sig_and_metadata_include_strategy_gates(monkeypatch: pytes
                 run_sig=new_sig,
                 git_commit="testsha",
                 started_at_utc="2026-03-01T00:00:00+00:00",
+                **meta_weight_kwargs,
             )
             assert new_meta["params"][param_key] == pytest.approx(mutated_val)
 

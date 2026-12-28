@@ -789,6 +789,7 @@ def test_rbac_me_events_403_and_overview_sanitization_for_viewer(
 def test_rbac_access_endpoints_and_ws_4003_on_user_removal(
     seeded_reports_dir: Path, monkeypatch: pytest.MonkeyPatch
 ):
+    import httpx
     from starlette.websockets import WebSocketDisconnect
     from user_store import UserStore
 
@@ -800,6 +801,28 @@ def test_rbac_access_endpoints_and_ws_4003_on_user_removal(
     monkeypatch.setenv("TELEGRAM_ALLOWED_USER_IDS", "")
     monkeypatch.setenv("TELEGRAM_BOT_USERNAME", "kronos_bot")
     monkeypatch.setenv("DASHBOARD_DEV_MODE", "0")
+
+    class _FastNoNetAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url, **kwargs):
+            if url.endswith("/getMe"):
+                return httpx.Response(200, json={"ok": True, "result": {"username": "kronos_bot"}})
+            return httpx.Response(200, json={"ok": True, "result": {}})
+
+        async def post(self, url, json=None, **kwargs):
+            if url.endswith("/savePreparedInlineMessage"):
+                return httpx.Response(200, json={"ok": True, "result": {"id": "prep_mock_id"}})
+            return httpx.Response(200, json={"ok": True, "result": True})
+
+    monkeypatch.setattr("dashboard.api.httpx.AsyncClient", _FastNoNetAsyncClient)
 
     store = UserStore(reports_dir=seeded_reports_dir, auto_seed_env=True)
     for uid, uname in ((admin_id, "adm"), (viewer_id, "usr")):

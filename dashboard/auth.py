@@ -202,12 +202,13 @@ def authenticate_dashboard_init_data(
     init_data: Optional[str],
     user_store: Optional[UserStore] = None,
     reports_dir: Optional[Union[str, Path]] = None,
+    touch: bool = True,
 ) -> Dict[str, Any]:
     """
     Validate Telegram Mini App initData against `reports/users.db` (with explicit dev-mode bypass).
     - Missing/bad/expired HMAC signature -> 401
     - Valid signature but user_id not present in `users.db` -> 403
-    - Valid registered user -> updates username/first_name/last_seen_at and returns full RBAC context.
+    - Valid registered user -> updates username/first_name/last_seen_at (throttled in UserStore) and returns full RBAC context.
     """
     if is_dev_mode() and not (init_data or "").strip():
         return _dev_super_admin_payload()
@@ -221,11 +222,14 @@ def authenticate_dashboard_init_data(
     )
 
     store = user_store if user_store is not None else UserStore(reports_dir=reports_dir, auto_seed_env=True)
-    record = store.touch_user(
-        user_id=parsed["id"],
-        username=parsed.get("username"),
-        first_name=parsed.get("first_name"),
-    )
+    if touch:
+        record = store.touch_user(
+            user_id=parsed["id"],
+            username=parsed.get("username"),
+            first_name=parsed.get("first_name"),
+        )
+    else:
+        record = store.get_user(parsed["id"])
     if record is None:
         raise HTTPException(status_code=403, detail="Telegram user is not authorized")
 

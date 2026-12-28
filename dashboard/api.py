@@ -17,6 +17,7 @@ import copy
 import html
 import logging
 import os
+import sqlite3
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,6 +39,7 @@ from dashboard.data_reader import DashboardDataReader
 from user_store import (
     AccessError,
     InviteError,
+    InviteLimitError,
     NotFoundError,
     PermissionDeniedError,
     UserStore,
@@ -52,6 +54,9 @@ DEFAULT_STATIC_DIR = PACKAGE_DIR / "web" / "dist"
 WS_AUTH_TIMEOUT_SEC = 5.0
 WS_POLL_INTERVAL_SEC = 0.5
 WS_KEEPALIVE_INTERVAL_SEC = 25.0
+WS_SEND_TIMEOUT_SEC = 5.0
+WS_CLOSE_TIMEOUT_SEC = 5.0
+WS_WATCHER_MAX_CONSECUTIVE_ERRORS = 5
 WS_CLOSE_UNAUTHORIZED = 4001
 WS_CLOSE_ACCESS_REVOKED = 4003
 
@@ -245,9 +250,19 @@ def _build_ws_live_data(
 
 async def _safe_ws_close(websocket: WebSocket, code: int = WS_CLOSE_UNAUTHORIZED, reason: str = "Unauthorized") -> None:
     try:
-        await websocket.close(code=code, reason=reason)
+        await asyncio.wait_for(
+            websocket.close(code=code, reason=reason),
+            timeout=WS_CLOSE_TIMEOUT_SEC,
+        )
     except Exception:
         pass
+
+
+def _mask_token(exc: Any, token: str) -> str:
+    text = str(exc)
+    if token:
+        text = text.replace(token, "<REDACTED_TOKEN>")
+    return text
 
 
 class _TelegramBridgeHelper:
@@ -255,32 +270,41 @@ class _TelegramBridgeHelper:
 
     def __init__(self) -> None:
         self._cached_bot_username: Optional[str] = None
+        self._cached_for_token: Optional[str] = None
+
+    @staticmethod
+    def _mask_token(exc: Any, token: str) -> str:
+        return _mask_token(exc, token)
 
     def _bot_token(self) -> str:
         return os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 
     async def get_bot_username(self) -> Optional[str]:
-        env_uname = os.getenv("TELEGRAM_BOT_USERNAME", "").strip().lstrip("@")
-        if env_uname:
-            return env_uname
-        if self._cached_bot_username:
-            return self._cached_bot_username
         token = self._bot_token()
-        if not token:
-            return None
-        url = f"https://api.telegram.org/bot{token}/getMe"
-        try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
-                resp = await client.get(url)
-            if resp.is_success:
-                data = resp.json()
-                uname = ((data.get("result") or {}).get("username") or "").strip().lstrip("@")
-                if uname:
-                    self._cached_bot_username = uname
-                    return uname
-        except Exception as exc:
-            logger.debug("Dashboard Telegram getMe skipped: %s", exc)
-        return None
+        env_uname = os.getenv("TELEGRAM_BOT_USERNAME", "").strip().lstrip("@") or None
+        if token:
+            if self._cached_bot_username and self._cached_for_token == token:
+                return self._cached_bot_username
+            url = f"https://api.telegram.org/bot{token}/getMe"
+            try:
+                async with httpx.AsyncClient(timeout=3.0) as client:
+                    resp = await client.get(url)
+                if resp.is_success:
+                    data = resp.json()
+                    uname = ((data.get("result") or {}).get("username") or "").strip().lstrip("@")
+                    if uname:
+                        self._cached_bot_username = uname
+                        self._cached_for_token = token
+                        return uname
+                else:
+                    logger.warning(
+                        "Dashboard Telegram getMe failed (HTTP %s): %s",
+                        resp.status_code,
+                        self._mask_token(resp.text[:200], token),
+                    )
+            except Exception as exc:
+                logger.debug("Dashboard Telegram getMe skipped: %s", self._mask_token(exc, token))
+        return env_uname
 
     async def sync_user_commands(self, user: Dict[str, Any]) -> None:
         token = self._bot_token()
@@ -295,9 +319,20 @@ class _TelegramBridgeHelper:
         }
         try:
             async with httpx.AsyncClient(timeout=3.0) as client:
-                await client.post(url, json=payload)
+                resp = await client.post(url, json=payload)
+            if not resp.is_success:
+                logger.warning(
+                    "Dashboard Telegram setMyCommands(chat=%s) failed (HTTP %s): %s",
+                    uid,
+                    resp.status_code,
+                    self._mask_token(resp.text[:200], token),
+                )
         except Exception as exc:
-            logger.debug("Dashboard Telegram setMyCommands(chat=%s) skipped: %s", uid, exc)
+            logger.warning(
+                "Dashboard Telegram setMyCommands(chat=%s) error: %s",
+                uid,
+                self._mask_token(exc, token),
+            )
 
     async def delete_user_commands(self, user_id: int) -> None:
         token = self._bot_token()
@@ -307,9 +342,20 @@ class _TelegramBridgeHelper:
         payload = {"scope": {"type": "chat", "chat_id": int(user_id)}}
         try:
             async with httpx.AsyncClient(timeout=3.0) as client:
-                await client.post(url, json=payload)
+                resp = await client.post(url, json=payload)
+            if not resp.is_success:
+                logger.warning(
+                    "Dashboard Telegram deleteMyCommands(chat=%s) failed (HTTP %s): %s",
+                    user_id,
+                    resp.status_code,
+                    self._mask_token(resp.text[:200], token),
+                )
         except Exception as exc:
-            logger.debug("Dashboard Telegram deleteMyCommands(chat=%s) skipped: %s", user_id, exc)
+            logger.warning(
+                "Dashboard Telegram deleteMyCommands(chat=%s) error: %s",
+                user_id,
+                self._mask_token(exc, token),
+            )
 
     async def send_notice(self, user_id: int, text: str) -> None:
         token = self._bot_token()
@@ -324,9 +370,20 @@ class _TelegramBridgeHelper:
         }
         try:
             async with httpx.AsyncClient(timeout=3.0) as client:
-                await client.post(url, json=payload)
+                resp = await client.post(url, json=payload)
+            if not resp.is_success:
+                logger.warning(
+                    "Dashboard Telegram sendMessage(chat=%s) failed (HTTP %s): %s",
+                    user_id,
+                    resp.status_code,
+                    self._mask_token(resp.text[:200], token),
+                )
         except Exception as exc:
-            logger.debug("Dashboard Telegram sendMessage(chat=%s) skipped: %s", user_id, exc)
+            logger.warning(
+                "Dashboard Telegram sendMessage(chat=%s) error: %s",
+                user_id,
+                self._mask_token(exc, token),
+            )
 
     async def save_prepared_invite_message_detailed(
         self,
@@ -383,7 +440,7 @@ class _TelegramBridgeHelper:
                 if isinstance(data, dict) and data.get("description")
                 else resp.text[:200]
             )
-            safe_desc = str(raw_desc).replace(token, "<REDACTED_TOKEN>")
+            safe_desc = self._mask_token(raw_desc, token)
             logger.warning(
                 "Telegram savePreparedInlineMessage failed (HTTP %s): %s",
                 resp.status_code,
@@ -396,7 +453,7 @@ class _TelegramBridgeHelper:
                 )
             return None, "Telegram временно не смог подготовить сообщение. Скопируйте ссылку кнопкой рядом."
         except Exception as exc:
-            safe_err = str(exc).replace(token, "<REDACTED_TOKEN>")
+            safe_err = self._mask_token(exc, token)
             logger.warning("Telegram savePreparedInlineMessage error: %s", safe_err)
             return None, "Не удалось связаться с Telegram для отправки. Скопируйте ссылку кнопкой рядом."
 
@@ -502,25 +559,29 @@ def create_app(
 
     async def _push_ws_permission_refresh(target_user_id: int, updated_user: Dict[str, Any]) -> None:
         handles = list(ws_registry.get(int(target_user_id), ()))
-        for h in handles:
-            try:
-                await h.refresh(updated_user)
-            except Exception:
-                pass
+        if not handles:
+            return
+        await asyncio.gather(
+            *(asyncio.wait_for(h.refresh(updated_user), timeout=WS_SEND_TIMEOUT_SEC) for h in handles),
+            return_exceptions=True,
+        )
 
     async def _close_ws_for_revoked_user(target_user_id: int) -> None:
         handles = list(ws_registry.get(int(target_user_id), ()))
-        for h in handles:
-            try:
-                await h.revoke()
-            except Exception:
-                pass
+        if not handles:
+            return
+        await asyncio.gather(
+            *(asyncio.wait_for(h.revoke(), timeout=WS_CLOSE_TIMEOUT_SEC) for h in handles),
+            return_exceptions=True,
+        )
 
     def _map_access_error(exc: Exception) -> HTTPException:
         if isinstance(exc, PermissionDeniedError):
             return HTTPException(status_code=403, detail=str(exc))
         if isinstance(exc, NotFoundError):
             return HTTPException(status_code=404, detail=str(exc))
+        if isinstance(exc, InviteLimitError):
+            return HTTPException(status_code=429, detail=str(exc))
         if isinstance(exc, (InviteError, AccessError, ValueError)):
             return HTTPException(status_code=400, detail=str(exc))
         return HTTPException(status_code=500, detail="Internal access error")
@@ -613,11 +674,15 @@ def create_app(
         if not perms.get("can_invite") and not perms.get("can_manage_users"):
             raise HTTPException(status_code=403, detail="Insufficient permissions for access management")
 
-        store = _ensure_dev_actor_in_store(user)
+        store = await asyncio.to_thread(_ensure_dev_actor_in_store, user)
         bot_uname = await tg_bridge.get_bot_username() if perms.get("can_invite") else None
-        raw_invites = store.list_active_invites(actor_id=user["user_id"]) if perms.get("can_invite") else []
+        raw_invites = (
+            await asyncio.to_thread(store.list_active_invites, actor_id=user["user_id"])
+            if perms.get("can_invite")
+            else []
+        )
         invites_out = [_format_invite_response(inv, bot_uname) for inv in raw_invites]
-        users_out = store.list_users() if perms.get("can_manage_users") else []
+        users_out = await asyncio.to_thread(store.list_users) if perms.get("can_manage_users") else []
 
         return {
             "me": build_me_payload(user),
@@ -632,9 +697,9 @@ def create_app(
         if not user["permissions"].get("can_invite"):
             raise HTTPException(status_code=403, detail="Insufficient permissions to create invites")
 
-        store = _ensure_dev_actor_in_store(user)
+        store = await asyncio.to_thread(_ensure_dev_actor_in_store, user)
         try:
-            inv = store.create_invite(user["user_id"], ttl_hours=24.0)
+            inv = await asyncio.to_thread(store.create_invite, user["user_id"], ttl_hours=24.0)
         except Exception as exc:
             raise _map_access_error(exc) from exc
 
@@ -659,8 +724,8 @@ def create_app(
         if not user["permissions"].get("can_invite"):
             raise HTTPException(status_code=403, detail="Insufficient permissions to share invites")
 
-        store = _ensure_dev_actor_in_store(user)
-        inv = store.get_invite(token)
+        store = await asyncio.to_thread(_ensure_dev_actor_in_store, user)
+        inv = await asyncio.to_thread(store.get_invite, token)
         if inv is None:
             raise HTTPException(status_code=404, detail="Приглашение не найдено")
 
@@ -712,9 +777,9 @@ def create_app(
         token: str,
         user: Dict[str, Any] = Depends(_auth_dep),
     ) -> Dict[str, Any]:
-        store = _ensure_dev_actor_in_store(user)
+        store = await asyncio.to_thread(_ensure_dev_actor_in_store, user)
         try:
-            inv = store.revoke_invite(user["user_id"], token)
+            inv = await asyncio.to_thread(store.revoke_invite, user["user_id"], token)
         except Exception as exc:
             raise _map_access_error(exc) from exc
         return {"status": "revoked", "token": inv["token"]}
@@ -728,9 +793,11 @@ def create_app(
         if not user["permissions"].get("can_manage_users"):
             raise HTTPException(status_code=403, detail="Insufficient permissions to manage user flags")
 
-        store = _ensure_dev_actor_in_store(user)
+        store = await asyncio.to_thread(_ensure_dev_actor_in_store, user)
         try:
-            updated = store.set_user_flag(user["user_id"], target_user_id, body.flag, body.enabled)
+            updated = await asyncio.to_thread(
+                store.set_user_flag, user["user_id"], target_user_id, body.flag, body.enabled
+            )
         except Exception as exc:
             raise _map_access_error(exc) from exc
 
@@ -747,9 +814,11 @@ def create_app(
         if not user["permissions"].get("can_manage_admins"):
             raise HTTPException(status_code=403, detail="Only super_admin can change user roles")
 
-        store = _ensure_dev_actor_in_store(user)
+        store = await asyncio.to_thread(_ensure_dev_actor_in_store, user)
         try:
-            updated = store.set_user_role(user["user_id"], target_user_id, body.role)
+            updated = await asyncio.to_thread(
+                store.set_user_role, user["user_id"], target_user_id, body.role
+            )
         except Exception as exc:
             raise _map_access_error(exc) from exc
 
@@ -765,9 +834,9 @@ def create_app(
         if not user["permissions"].get("can_manage_users"):
             raise HTTPException(status_code=403, detail="Insufficient permissions to remove users")
 
-        store = _ensure_dev_actor_in_store(user)
+        store = await asyncio.to_thread(_ensure_dev_actor_in_store, user)
         try:
-            removed = store.remove_user(user["user_id"], target_user_id)
+            removed = await asyncio.to_thread(store.remove_user, user["user_id"], target_user_id)
         except Exception as exc:
             raise _map_access_error(exc) from exc
 
@@ -802,11 +871,13 @@ def create_app(
         init_data_str = raw_init if isinstance(raw_init, str) else ""
         try:
             if is_dev_mode() and not init_data_str.strip():
-                auth_user = authenticate_dashboard_init_data(None)
+                auth_user = await asyncio.to_thread(authenticate_dashboard_init_data, None)
             else:
-                auth_user = authenticate_dashboard_init_data(
+                store = await asyncio.to_thread(_get_user_store)
+                auth_user = await asyncio.to_thread(
+                    authenticate_dashboard_init_data,
                     init_data_str,
-                    user_store=_get_user_store(),
+                    user_store=store,
                     reports_dir=_resolve_reports_dir(reports_dir),
                 )
         except HTTPException:
@@ -846,12 +917,17 @@ def create_app(
         resolved_reports = _resolve_reports_dir(reports_dir)
         send_lock = asyncio.Lock()
         sig_state: Dict[str, Any] = {"live": None, "db": None, "users": None}
+        activity_state: Dict[str, float] = {"last": time.monotonic()}
         poll_interval = max(0.05, float(ws_poll_interval_sec))
         keepalive_interval = max(1.0, float(ws_keepalive_sec))
+        activity_deadline = max(keepalive_interval * 2.5, 5.0)
 
         async def _send_json_safe(payload: Dict[str, Any]) -> None:
             async with send_lock:
-                await websocket.send_json(payload)
+                await asyncio.wait_for(
+                    websocket.send_json(payload),
+                    timeout=WS_SEND_TIMEOUT_SEC,
+                )
 
         async def _send_full_snapshot(msg_type: str = "snapshot") -> None:
             if user_state["revoked"]:
@@ -896,89 +972,137 @@ def create_app(
         # 2. Send initial full snapshot right after successful auth
         try:
             await _send_full_snapshot("snapshot")
-        except (WebSocketDisconnect, RuntimeError, ConnectionResetError):
-            ws_registry.get(uid, set()).discard(ws_handle)
+        except (WebSocketDisconnect, RuntimeError, ConnectionResetError, asyncio.TimeoutError):
+            handles = ws_registry.get(uid)
+            if handles is not None:
+                handles.discard(ws_handle)
+                if not handles:
+                    ws_registry.pop(uid, None)
             return
 
         # 3. Background watcher for real-time trading updates + cross-process RBAC sync + keepalive
         async def _watcher_loop() -> None:
             last_ping_at = time.monotonic()
+            consecutive_errors = 0
             while not user_state["revoked"]:
-                await asyncio.sleep(poll_interval)
-                if user_state["revoked"]:
-                    return
-                cur_live, cur_db, cur_users = await asyncio.to_thread(_stat_reports_signatures, resolved_reports)
+                try:
+                    await asyncio.sleep(poll_interval)
+                    if user_state["revoked"]:
+                        return
 
-                # Detect cross-process user/role/kick changes in reports/users.db
-                if not user_state["dev_mode"] and cur_users != sig_state["users"]:
-                    sig_state["users"] = cur_users
-                    fresh_user = await asyncio.to_thread(_get_user_store().get_user, uid)
-                    if fresh_user is None:
+                    now_m = time.monotonic()
+                    if (now_m - activity_state["last"]) >= activity_deadline:
+                        logger.warning(
+                            "Closing stale WebSocket for user %s (no client activity for %.1fs)",
+                            uid,
+                            now_m - activity_state["last"],
+                        )
+                        user_state["revoked"] = True
+                        await _safe_ws_close(websocket, code=1001, reason="Keepalive timeout")
+                        return
+
+                    cur_live, cur_db, cur_users = await asyncio.to_thread(_stat_reports_signatures, resolved_reports)
+
+                    # Detect cross-process user/role/kick changes in reports/users.db
+                    if not user_state["dev_mode"] and cur_users != sig_state["users"]:
+                        sig_state["users"] = cur_users
+                        fresh_user = await asyncio.to_thread(_get_user_store().get_user, uid)
+                        if fresh_user is None:
+                            await _handle_revoke()
+                            return
+                        new_me = build_me_payload(fresh_user)
+                        if new_me["role"] != user_state["me"]["role"] or new_me["permissions"] != user_state["me"]["permissions"]:
+                            user_state["me"] = new_me
+                            await _send_full_snapshot("snapshot")
+                            consecutive_errors = 0
+                            continue
+
+                    snap_cfg = dict(sub_state)
+                    can_view_tech = bool(user_state["me"]["permissions"].get("can_view_tech", False))
+
+                    if cur_db != sig_state["db"]:
+                        data = await asyncio.to_thread(
+                            _build_ws_full_data,
+                            DashboardDataReader(resolved_reports),
+                            snap_cfg,
+                            can_view_tech,
+                        )
+                        _, db_sig_after, _ = await asyncio.to_thread(_stat_reports_signatures, resolved_reports)
+                        sig_state["db"] = db_sig_after
+                        sig_state["live"] = cur_live
+                        await _send_json_safe({
+                            "type": "db_update",
+                            "account": snap_cfg["account"],
+                            "server_time": _server_time_iso(),
+                            "me": dict(user_state["me"]),
+                            "data": data,
+                        })
+                    elif cur_live != sig_state["live"]:
+                        sig_state["live"] = cur_live
+                        data = await asyncio.to_thread(
+                            _build_ws_live_data,
+                            DashboardDataReader(resolved_reports),
+                            snap_cfg,
+                            can_view_tech,
+                        )
+                        await _send_json_safe({
+                            "type": "live",
+                            "account": snap_cfg["account"],
+                            "server_time": _server_time_iso(),
+                            "data": data,
+                        })
+
+                    now_m = time.monotonic()
+                    if (now_m - last_ping_at) >= keepalive_interval:
+                        last_ping_at = now_m
+                        await _send_json_safe({
+                            "type": "ping",
+                            "server_time": _server_time_iso(),
+                        })
+
+                    consecutive_errors = 0
+                except asyncio.CancelledError:
+                    raise
+                except (WebSocketDisconnect, RuntimeError, ConnectionResetError, asyncio.TimeoutError):
+                    return
+                except (sqlite3.Error, OSError, Exception) as exc:
+                    consecutive_errors += 1
+                    logger.warning(
+                        "WebSocket watcher error for user %s (%d/%d): %s",
+                        uid,
+                        consecutive_errors,
+                        WS_WATCHER_MAX_CONSECUTIVE_ERRORS,
+                        exc,
+                    )
+                    if consecutive_errors >= WS_WATCHER_MAX_CONSECUTIVE_ERRORS:
+                        logger.error(
+                            "WebSocket watcher failed closed for user %s after %d consecutive errors",
+                            uid,
+                            consecutive_errors,
+                        )
                         await _handle_revoke()
                         return
-                    new_me = build_me_payload(fresh_user)
-                    if new_me["role"] != user_state["me"]["role"] or new_me["permissions"] != user_state["me"]["permissions"]:
-                        user_state["me"] = new_me
-                        await _send_full_snapshot("snapshot")
-                        continue
-
-                snap_cfg = dict(sub_state)
-                can_view_tech = bool(user_state["me"]["permissions"].get("can_view_tech", False))
-
-                if cur_db != sig_state["db"]:
-                    data = await asyncio.to_thread(
-                        _build_ws_full_data,
-                        DashboardDataReader(resolved_reports),
-                        snap_cfg,
-                        can_view_tech,
-                    )
-                    _, db_sig_after, _ = await asyncio.to_thread(_stat_reports_signatures, resolved_reports)
-                    sig_state["db"] = db_sig_after
-                    sig_state["live"] = cur_live
-                    await _send_json_safe({
-                        "type": "db_update",
-                        "account": snap_cfg["account"],
-                        "server_time": _server_time_iso(),
-                        "me": dict(user_state["me"]),
-                        "data": data,
-                    })
-                elif cur_live != sig_state["live"]:
-                    sig_state["live"] = cur_live
-                    data = await asyncio.to_thread(
-                        _build_ws_live_data,
-                        DashboardDataReader(resolved_reports),
-                        snap_cfg,
-                        can_view_tech,
-                    )
-                    await _send_json_safe({
-                        "type": "live",
-                        "account": snap_cfg["account"],
-                        "server_time": _server_time_iso(),
-                        "data": data,
-                    })
-
-                now_m = time.monotonic()
-                if (now_m - last_ping_at) >= keepalive_interval:
-                    last_ping_at = now_m
-                    await _send_json_safe({
-                        "type": "ping",
-                        "server_time": _server_time_iso(),
-                    })
 
         watcher_task = asyncio.create_task(_watcher_loop())
         try:
-            while not user_state["revoked"]:
+            while not user_state["revoked"] and not watcher_task.done():
                 try:
                     msg = await websocket.receive_json()
                 except ValueError:
                     continue
+                if user_state["revoked"] or watcher_task.done():
+                    break
                 if not isinstance(msg, dict):
                     continue
+                activity_state["last"] = time.monotonic()
                 msg_type = str(msg.get("type") or "").strip().lower()
-                if msg_type == "subscribe":
-                    _apply_optional_filters(msg)
-                    await _send_full_snapshot("snapshot")
-                elif msg_type == "refresh":
+                if msg_type in ("subscribe", "refresh"):
+                    if not user_state["dev_mode"]:
+                        fresh_user = await asyncio.to_thread(_get_user_store().get_user, uid)
+                        if fresh_user is None:
+                            await _handle_revoke()
+                            break
+                        user_state["me"] = build_me_payload(fresh_user)
                     _apply_optional_filters(msg)
                     await _send_full_snapshot("snapshot")
                 elif msg_type == "ping":
@@ -988,7 +1112,7 @@ def create_app(
                     })
                 elif msg_type == "pong":
                     continue
-        except (WebSocketDisconnect, RuntimeError, ConnectionResetError):
+        except (WebSocketDisconnect, RuntimeError, ConnectionResetError, asyncio.TimeoutError):
             pass
         finally:
             ws_registry.get(uid, set()).discard(ws_handle)
