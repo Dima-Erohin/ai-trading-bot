@@ -1522,6 +1522,71 @@ class MT5Broker(BaseBroker):
         cached = getattr(self, "_cached_live_positions", None)
         return {k: dict(v) for k, v in cached.items()} if isinstance(cached, dict) else {}
 
+    def refresh_live_telemetry_cache(self) -> bool:
+        """
+        Лёгкий read-only опрос MT5 (account_info + positions_get) для обновления
+        in-memory кеша телеметрии (.live_state.json) без записи в SQLite, без сброса моста
+        и без вмешательства в торговую логику.
+        """
+        if not self._connected or getattr(self, "_mt5", None) is None:
+            return False
+        if not self._ipc_lock.acquire(blocking=False):
+            return False
+        updated = False
+        try:
+            acc = self._mt5.account_info()
+            if acc is not None:
+                acc_login = int(getattr(acc, "login", 0) or 0)
+                bound_ok = (self._bound_account is None) or (acc_login == self._bound_account[0])
+                if bound_ok:
+                    balance = self._safe_float_attr(acc, "balance", None)
+                    equity = self._safe_float_attr(acc, "equity", None)
+                    if balance is not None and equity is not None:
+                        margin_free = self._safe_float_attr(acc, "margin_free", None)
+                        prev_acc = self._cached_account_info if isinstance(self._cached_account_info, dict) else {}
+                        self._cached_account_info = {
+                            "balance": balance,
+                            "equity": equity,
+                            "floating_pnl": round(equity - balance, 2),
+                            "margin_free": round(margin_free, 2) if margin_free is not None else prev_acc.get("margin_free"),
+                            "currency": getattr(acc, "currency", None) or prev_acc.get("currency"),
+                            "login": acc_login or prev_acc.get("login"),
+                            "server": getattr(acc, "server", None) or prev_acc.get("server") or self.server,
+                        }
+                        updated = True
+                else:
+                    logger.warning(
+                        "[MT5Broker] refresh_live_telemetry_cache пропущен: login=%s не совпадает с привязанным %s",
+                        acc_login,
+                        self._bound_account,
+                    )
+            else:
+                logger.debug("[MT5Broker] refresh_live_telemetry_cache: account_info() вернул None (кеш сохранён).")
+
+            live_raw = self._mt5.positions_get()
+            if live_raw is not None:
+                new_cache: Dict[int, Dict[str, Any]] = {}
+                for lp in live_raw:
+                    if hasattr(lp, "magic") and int(getattr(lp, "magic", 0) or 0) != self.magic_number:
+                        continue
+                    lp_ticket = int(getattr(lp, "ticket", 0) or 0)
+                    lp_ident = self._extract_position_identifier(lp)
+                    cache_entry = self._build_live_position_cache_entry(lp)
+                    if lp_ticket > 0:
+                        new_cache[lp_ticket] = cache_entry
+                    if lp_ident > 0:
+                        new_cache[lp_ident] = cache_entry
+                self._cached_live_positions = new_cache
+                updated = True
+            else:
+                logger.debug("[MT5Broker] refresh_live_telemetry_cache: positions_get() вернул None (кеш сохранён).")
+        except Exception as exc:
+            logger.warning("[MT5Broker] Транзиентная ошибка RPyC в refresh_live_telemetry_cache: %s", exc)
+            return False
+        finally:
+            self._ipc_lock.release()
+        return updated
+
     @staticmethod
     def _safe_float_attr(obj: Any, attr: str, default: Optional[float] = None) -> Optional[float]:
         raw = getattr(obj, attr, None)

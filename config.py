@@ -209,6 +209,8 @@ MODAL_READ_TIMEOUT_SEC = float(os.getenv("MODAL_READ_TIMEOUT_SEC", "145.0"))
 
 # Отчётность, дашборд и внешний мониторинг (Этапы 1–2)
 EQUITY_SNAPSHOT_INTERVAL_MIN = float(os.getenv("EQUITY_SNAPSHOT_INTERVAL_MIN", "15") or "15")
+LIVE_TELEMETRY_OPEN_SEC = float(os.getenv("LIVE_TELEMETRY_OPEN_SEC", "4.0") or "4.0")
+LIVE_TELEMETRY_IDLE_SEC = float(os.getenv("LIVE_TELEMETRY_IDLE_SEC", "20.0") or "20.0")
 DAILY_REPORT_UTC_HOUR = int(os.getenv("DAILY_REPORT_UTC_HOUR", "21") or "21")
 DASHBOARD_URL = os.getenv("DASHBOARD_URL", "").strip()
 HEALTHCHECKS_PING_URL = os.getenv("HEALTHCHECKS_PING_URL", "").strip()

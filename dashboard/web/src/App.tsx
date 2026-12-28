@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
 import { AccessDeniedView } from './components/AccessDeniedView';
 import { AccountCardCarousel } from './components/AccountCardCarousel';
 import {
@@ -12,7 +11,8 @@ import { GlassAccountCard } from './components/GlassAccountCard';
 import { useDashboardData } from './hooks/useDashboardData';
 import { formatAge, formatR, formatShortUtc, formatUsd } from './lib/format';
 import { buildAccountCards, darkPnlTone, getAccountMetrics } from './lib/selectors';
-import type { StatsResponse } from './types/api';
+import { triggerLightHaptic } from './lib/telegram';
+import type { ConnectionStatus, StatsResponse } from './types/api';
 
 type DashboardTab = 'overview' | 'positions' | 'history' | 'events';
 
@@ -55,6 +55,42 @@ export function App() {
         : 'bg-zinc-500';
 
   const lastScan = data.overview?.last_scan;
+
+  const pillMeta: Record<
+    ConnectionStatus,
+    { label: string; dotClass: string; textClass: string; title: string }
+  > = {
+    live: {
+      label: 'LIVE',
+      dotClass: 'bg-emerald-400/90 kronos-live-dot',
+      textClass: 'text-zinc-100',
+      title: 'Реал-тайм WebSocket активен · Нажмите для обновления',
+    },
+    connecting: {
+      label: 'SYNC',
+      dotClass: 'bg-amber-300/80 kronos-sync-dot',
+      textClass: 'text-zinc-300',
+      title: 'Подключение к потоку обновлений · Нажмите для обновления',
+    },
+    reconnecting: {
+      label: 'RETRY',
+      dotClass: 'bg-amber-400/85 kronos-sync-dot',
+      textClass: 'text-amber-200/90',
+      title: 'Переподключение WebSocket · Нажмите для обновления',
+    },
+    fallback: {
+      label: 'POLL',
+      dotClass: 'bg-zinc-400/80',
+      textClass: 'text-zinc-300',
+      title: 'Резервный опрос REST (20с) · Нажмите для обновления',
+    },
+  };
+  const currentPill = pillMeta[data.connectionStatus];
+
+  const handleStatusPillClick = () => {
+    triggerLightHaptic();
+    void data.refresh();
+  };
 
   const isAccessDenied =
     data.errorStatus === 401 ||
@@ -124,15 +160,27 @@ export function App() {
 
           <button
             type="button"
-            onClick={() => void data.refresh()}
-            disabled={data.isRefreshing}
-            className="inline-flex items-center gap-1.5 rounded-full bg-white px-3.5 py-1.5 text-xs font-semibold text-black transition-opacity duration-150 hover:opacity-90 disabled:opacity-50"
+            onClick={handleStatusPillClick}
+            aria-busy={data.isRefreshing}
+            aria-label={`Статус потока: ${currentPill.label}. Нажмите для обновления данных`}
+            title={currentPill.title}
+            className={`kronos-status-pill inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-full px-3 py-1.5 font-mono text-[11px] font-medium tracking-[0.12em] transition-[transform,opacity,background] duration-150 active:scale-[0.96] ${
+              currentPill.textClass
+            } ${data.isRefreshing ? 'opacity-70' : 'opacity-100'}`}
           >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${data.isRefreshing ? 'animate-spin' : ''}`}
-              aria-hidden="true"
-            />
-            <span>Обновить</span>
+            <span className="relative flex h-2 w-2 items-center justify-center" aria-hidden="true">
+              {data.connectionStatus === 'live' && !data.isRefreshing && (
+                <span className="kronos-live-ring absolute inset-0 rounded-full bg-emerald-400/60" />
+              )}
+              <span
+                className={`relative h-1.5 w-1.5 rounded-full transition-transform duration-150 ${
+                  data.isRefreshing
+                    ? 'scale-75 bg-white/85 kronos-sync-dot'
+                    : currentPill.dotClass
+                }`}
+              />
+            </span>
+            <span>{data.isRefreshing ? 'SYNC' : currentPill.label}</span>
           </button>
         </header>
 

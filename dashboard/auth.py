@@ -131,11 +131,9 @@ def verify_telegram_init_data(
     }
 
 
-def require_dashboard_auth(
-    x_telegram_init_data: Optional[str] = Header(default=None, alias="X-Telegram-Init-Data"),
-) -> Dict[str, Any]:
-    """FastAPI dependency enforcing Telegram Mini App auth (with explicit dev-mode bypass)."""
-    if is_dev_mode() and not (x_telegram_init_data or "").strip():
+def authenticate_dashboard_init_data(init_data: Optional[str]) -> Dict[str, Any]:
+    """Validate Telegram Mini App initData for REST or WebSocket auth (with explicit dev-mode bypass)."""
+    if is_dev_mode() and not (init_data or "").strip():
         return {
             "id": 0,
             "username": "dev",
@@ -148,8 +146,15 @@ def require_dashboard_auth(
     allowed_ids = get_allowed_user_ids_from_env()
     max_age = int(os.getenv("DASHBOARD_AUTH_MAX_AGE_SEC", str(DEFAULT_AUTH_MAX_AGE_SEC)) or DEFAULT_AUTH_MAX_AGE_SEC)
     return verify_telegram_init_data(
-        init_data=x_telegram_init_data or "",
+        init_data=init_data or "",
         bot_token=bot_token,
         allowed_user_ids=allowed_ids,
         max_age_sec=max_age,
     )
+
+
+def require_dashboard_auth(
+    x_telegram_init_data: Optional[str] = Header(default=None, alias="X-Telegram-Init-Data"),
+) -> Dict[str, Any]:
+    """FastAPI dependency enforcing Telegram Mini App auth (with explicit dev-mode bypass)."""
+    return authenticate_dashboard_init_data(x_telegram_init_data)

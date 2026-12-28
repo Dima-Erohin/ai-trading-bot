@@ -174,3 +174,47 @@ export interface EventsResponse {
   count: number;
   events: DashboardEvent[];
 }
+
+export type ConnectionStatus = 'live' | 'connecting' | 'reconnecting' | 'fallback';
+
+export interface WsFullDataPayload {
+  overview: OverviewResponse;
+  positions: PositionsResponse;
+  equity: EquityResponse;
+  history: HistoryResponse;
+  stats: StatsResponse;
+  events: EventsResponse;
+}
+
+export interface WsLiveDataPayload {
+  overview: OverviewResponse;
+  positions: PositionsResponse;
+}
+
+export type WsServerMessage =
+  | {
+      type: 'snapshot';
+      account: string;
+      server_time: string;
+      data: WsFullDataPayload;
+    }
+  | {
+      type: 'live';
+      account: string;
+      server_time: string;
+      data: WsLiveDataPayload;
+    }
+  | {
+      type: 'db_update';
+      account: string;
+      server_time: string;
+      data: WsFullDataPayload;
+    }
+  | {
+      type: 'ping';
+      server_time?: string;
+    }
+  | {
+      type: 'pong';
+      server_time?: string;
+    };

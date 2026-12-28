@@ -10,6 +10,9 @@ interface TelegramWebAppInstance {
   colorScheme?: 'light' | 'dark';
   ready?: () => void;
   expand?: () => void;
+  HapticFeedback?: {
+    impactOccurred?: (style: 'light' | 'medium' | 'heavy' | 'rigid' | 'soft') => void;
+  };
 }
 
 declare global {
@@ -47,4 +50,13 @@ export function getInitData(): string {
 
 export function isInsideTelegram(): boolean {
   return Boolean(getInitData());
+}
+
+export function triggerLightHaptic(): void {
+  const webApp = getWebApp();
+  try {
+    webApp?.HapticFeedback?.impactOccurred?.('light');
+  } catch {
+    // Ignore outside Telegram Mini App
+  }
 }

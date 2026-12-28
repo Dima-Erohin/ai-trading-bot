@@ -526,3 +526,178 @@ def test_spa_static_serving_and_api_404_isolation(
     missing_api = client.get("/api/does-not-exist")
     assert missing_api.status_code == 404
 
+
+# ---------------------------------------------------------------------------
+# 4. Real-Time WebSocket Streaming (WS /api/ws)
+# ---------------------------------------------------------------------------
+
+def test_ws_rejects_unauthorized_when_dev_mode_off(
+    seeded_reports_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from starlette.websockets import WebSocketDisconnect
+
+    monkeypatch.setenv("REPORTS_DIR", str(seeded_reports_dir))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", BOT_TOKEN)
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", str(ALLOWED_USER_ID))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USER_IDS", "")
+    monkeypatch.setenv("DASHBOARD_DEV_MODE", "0")
+    client = TestClient(create_app(reports_dir=seeded_reports_dir, ws_poll_interval_sec=0.05))
+
+    # 1. Missing / empty init_data
+    with client.websocket_connect("/api/ws") as ws:
+        ws.send_json({"type": "auth", "init_data": "", "account": "all"})
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws.receive_json()
+        assert exc_info.value.code == 4001
+
+    # 2. Tampered signature
+    with client.websocket_connect("/api/ws") as ws:
+        ws.send_json({
+            "type": "auth",
+            "init_data": build_telegram_init_data(tamper_hash=True),
+            "account": "all",
+        })
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws.receive_json()
+        assert exc_info.value.code == 4001
+
+    # 3. Expired auth_date
+    with client.websocket_connect("/api/ws") as ws:
+        ws.send_json({
+            "type": "auth",
+            "init_data": build_telegram_init_data(auth_date=int(time.time()) - 30 * 3600),
+            "account": "all",
+        })
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws.receive_json()
+        assert exc_info.value.code == 4001
+
+    # 4. Unauthorized Telegram user ID
+    with client.websocket_connect("/api/ws") as ws:
+        ws.send_json({
+            "type": "auth",
+            "init_data": build_telegram_init_data(user_id=OTHER_USER_ID),
+            "account": "all",
+        })
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws.receive_json()
+        assert exc_info.value.code == 4001
+
+    # 5. Wrong first message type (must be "auth")
+    with client.websocket_connect("/api/ws") as ws:
+        ws.send_json({"type": "ping"})
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws.receive_json()
+        assert exc_info.value.code == 4001
+
+
+def test_ws_auth_snapshot_subscribe_refresh_and_ping(
+    seeded_reports_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setenv("REPORTS_DIR", str(seeded_reports_dir))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", BOT_TOKEN)
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", str(ALLOWED_USER_ID))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USER_IDS", "")
+    monkeypatch.setenv("DASHBOARD_DEV_MODE", "0")
+    client = TestClient(create_app(reports_dir=seeded_reports_dir, ws_poll_interval_sec=0.05))
+
+    valid_init = build_telegram_init_data()
+    with client.websocket_connect("/api/ws") as ws:
+        ws.send_json({"type": "auth", "init_data": valid_init, "account": "all"})
+        snap = ws.receive_json()
+        assert snap["type"] == "snapshot"
+        assert snap["account"] == "all"
+        assert isinstance(snap["server_time"], str)
+        assert set(snap["data"].keys()) == {"overview", "positions", "equity", "history", "stats", "events"}
+        assert snap["data"]["overview"]["service_status"] == "online"
+        assert len(snap["data"]["history"]["trades"]) <= 50
+        assert len(snap["data"]["events"]["events"]) <= 50
+
+        # Subscribe to a single account -> immediate filtered snapshot
+        ws.send_json({"type": "subscribe", "account": "demo_1pct"})
+        sub_snap = ws.receive_json()
+        assert sub_snap["type"] == "snapshot"
+        assert sub_snap["account"] == "demo_1pct"
+        assert sub_snap["data"]["positions"]["account"] == "demo_1pct"
+        assert all(p["account"] == "demo_1pct" for p in sub_snap["data"]["positions"]["positions"])
+        assert set(sub_snap["data"]["stats"]["accounts"].keys()) == {"demo_1pct"}
+
+        # Forced refresh -> immediate fresh snapshot
+        ws.send_json({"type": "refresh"})
+        ref_snap = ws.receive_json()
+        assert ref_snap["type"] == "snapshot"
+        assert ref_snap["account"] == "demo_1pct"
+
+        # Client ping -> pong
+        ws.send_json({"type": "ping"})
+        pong = ws.receive_json()
+        assert pong["type"] == "pong"
+        assert isinstance(pong["server_time"], str)
+
+
+def test_ws_pushes_live_event_on_atomic_live_state_update(
+    seeded_reports_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import os
+
+    monkeypatch.setenv("REPORTS_DIR", str(seeded_reports_dir))
+    monkeypatch.setenv("DASHBOARD_DEV_MODE", "1")
+    client = TestClient(create_app(reports_dir=seeded_reports_dir, ws_poll_interval_sec=0.05))
+
+    ls_path = seeded_reports_dir / ".live_state.json"
+
+    with client.websocket_connect("/api/ws") as ws:
+        ws.send_json({"type": "auth", "init_data": "", "account": "all"})
+        snap = ws.receive_json()
+        assert snap["type"] == "snapshot"
+        old_eq = snap["data"]["overview"]["totals"]["equity"]
+
+        # Atomically replace .live_state.json (temp file + os.replace)
+        live_obj = json.loads(ls_path.read_text(encoding="utf-8"))
+        live_obj["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
+        live_obj["accounts"]["demo_1pct"]["equity"] = round(
+            float(live_obj["accounts"]["demo_1pct"]["equity"]) + 123.45, 2
+        )
+        live_obj["accounts"]["demo_1pct"]["floating_pnl"] = round(
+            float(live_obj["accounts"]["demo_1pct"]["floating_pnl"]) + 123.45, 2
+        )
+        tmp_ls = seeded_reports_dir / ".live_state.json.tmp.ws_test"
+        tmp_ls.write_text(json.dumps(live_obj, indent=2), encoding="utf-8")
+        os.replace(tmp_ls, ls_path)
+
+        pushed = ws.receive_json()
+        assert pushed["type"] == "live"
+        assert pushed["account"] == "all"
+        assert set(pushed["data"].keys()) == {"overview", "positions"}
+        assert pushed["data"]["overview"]["totals"]["equity"] == pytest.approx(old_eq + 123.45, abs=0.05)
+
+
+def test_ws_pushes_db_update_on_sqlite_write(
+    seeded_reports_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from storage import TradeDatabase
+
+    monkeypatch.setenv("REPORTS_DIR", str(seeded_reports_dir))
+    monkeypatch.setenv("DASHBOARD_DEV_MODE", "1")
+    client = TestClient(create_app(reports_dir=seeded_reports_dir, ws_poll_interval_sec=0.05))
+
+    with client.websocket_connect("/api/ws") as ws:
+        ws.send_json({"type": "auth", "init_data": "", "account": "demo_1pct"})
+        snap = ws.receive_json()
+        assert snap["type"] == "snapshot"
+        old_events_count = snap["data"]["events"]["count"]
+
+        db = TradeDatabase(seeded_reports_dir / "mt5_demo_1pct.db", initial_balance=10000.0, account_profile="demo_1pct")
+        try:
+            db.log_event("WS_TEST_EVENT", "Triggered realtime db_update")
+        finally:
+            db.close()
+
+        pushed = ws.receive_json()
+        assert pushed["type"] == "db_update"
+        assert pushed["account"] == "demo_1pct"
+        assert set(pushed["data"].keys()) == {"overview", "positions", "equity", "history", "stats", "events"}
+        event_types = [e["event_type"] for e in pushed["data"]["events"]["events"]]
+        assert "WS_TEST_EVENT" in event_types
+        assert pushed["data"]["events"]["count"] >= old_events_count
+

@@ -1380,3 +1380,251 @@ def test_telegram_set_my_commands_network_error_does_not_interrupt_polling(monke
 
     assert "setMyCommands" in caplog.text
     assert "SUPER_SECRET_TOKEN" not in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# 8. Adaptive Live Telemetry (OPEN vs IDLE vs WEEKEND), Atomicity & RPyC Safety
+# ---------------------------------------------------------------------------
+
+def test_adaptive_live_telemetry_interval_open_idle_and_weekend(tmp_path, monkeypatch):
+    monkeypatch.setenv("LIVE_TELEMETRY_OPEN_SEC", "4.0")
+    monkeypatch.setenv("LIVE_TELEMETRY_IDLE_SEC", "20.0")
+
+    db1 = TradeDatabase(tmp_path / "tel_1pct.db", initial_balance=10000.0, account_profile="demo_1pct")
+    db2 = TradeDatabase(tmp_path / "tel_2pct.db", initial_balance=10000.0, account_profile="demo_2pct")
+
+    runner = AutonomousRunner(broker_type="paper", dual_demo=True, tick_interval_sec=60)
+    runner._account_runtimes = [
+        {
+            "name": "demo_1pct",
+            "label": "DEMO 1%",
+            "risk_pct": 1.0,
+            "profile": AccountProfile(name="demo_1pct", label="DEMO 1%"),
+            "db": db1,
+            "broker": None,
+            "risk_manager": None,
+            "trade_manager": None,
+            "status": "available",
+            "available": True,
+            "last_error": None,
+            "last_tick_utc": None,
+        },
+        {
+            "name": "demo_2pct",
+            "label": "DEMO 2%",
+            "risk_pct": 2.0,
+            "profile": AccountProfile(name="demo_2pct", label="DEMO 2%"),
+            "db": db2,
+            "broker": None,
+            "risk_manager": None,
+            "trade_manager": None,
+            "status": "available",
+            "available": True,
+            "last_error": None,
+            "last_tick_utc": None,
+        },
+    ]
+
+    weekday_open = datetime(2026, 12, 23, 10, 0, 0, tzinfo=timezone.utc)  # Wednesday
+    weekend_sat = datetime(2026, 12, 26, 12, 0, 0, tzinfo=timezone.utc)   # Saturday
+
+    try:
+        # 1. Idle weekday (no open positions, no pending orders) -> 20s
+        assert runner.get_live_telemetry_interval_sec(now_utc=weekday_open) == pytest.approx(20.0)
+
+        # 2. Pending LIMIT order on any profile -> 4s
+        oid = db2.create_order(
+            ticker="EURUSD=X",
+            symbol="EUR/USD",
+            direction="LONG",
+            order_type="LIMIT",
+            status="PENDING",
+            entry_price=1.0800,
+            stop_loss=1.0750,
+            take_profit=1.0950,
+            lot_size=0.20,
+            risk_amount=200.0,
+            risk_pips=50.0,
+            spread_pips=0.8,
+            created_at_utc=weekday_open,
+        )
+        assert runner.get_live_telemetry_interval_sec(now_utc=weekday_open) == pytest.approx(4.0)
+
+        # Cancel pending order -> back to idle 20s
+        db2.update_order_status(oid, "CANCELLED", cancel_reason="TEST")
+        assert runner.get_live_telemetry_interval_sec(now_utc=weekday_open) == pytest.approx(20.0)
+
+        # 3. Open position on demo_1pct -> 4s
+        db1.create_position(
+            order_id=None,
+            ticker="XAUUSD",
+            symbol="XAU/USD",
+            direction="LONG",
+            entry_price=2650.0,
+            initial_sl=2640.0,
+            take_profit=2680.0,
+            lot_size=0.10,
+            risk_amount=100.0,
+            risk_pips=100.0,
+            spread_pips=2.0,
+            opened_at_utc=weekday_open,
+        )
+        assert runner.get_live_telemetry_interval_sec(now_utc=weekday_open) == pytest.approx(4.0)
+
+        # 4. WEEKEND -> disabled (None), even when overnight position exists
+        assert runner.get_live_telemetry_interval_sec(now_utc=weekend_sat) is None
+    finally:
+        runner.close()
+
+
+def test_fast_live_telemetry_atomic_write_rpyc_resilience_and_lock_safety(tmp_path, monkeypatch):
+    import logging
+    from mt5_broker import MT5Broker
+
+    ls_path = tmp_path / "reports" / ".live_state.json"
+    monkeypatch.setenv("TRADER_LIVE_STATE_PATH", str(ls_path))
+
+    db = TradeDatabase(tmp_path / "fast_tel.db", initial_balance=10000.0, account_profile="demo_1pct")
+    t0 = datetime(2026, 12, 23, 8, 0, 0, tzinfo=timezone.utc)
+    db.create_position(
+        order_id=None,
+        ticker="EURUSD=X",
+        symbol="EUR/USD",
+        direction="LONG",
+        entry_price=1.1000,
+        initial_sl=1.0950,
+        take_profit=1.1150,
+        lot_size=0.20,
+        risk_amount=100.0,
+        risk_pips=50.0,
+        spread_pips=1.0,
+        opened_at_utc=t0,
+        broker_symbol="EURUSDm",
+        meta={"mt5_ticket": 77001, "broker_symbol": "EURUSDm"},
+    )
+
+    # Construct a lightweight MT5Broker instance without live MT5 terminal (bypassing connect)
+    broker = MT5Broker.__new__(MT5Broker)
+    broker._ipc_lock = threading.RLock()
+    broker._connected = True
+    broker._bound_account = (12345, "Demo-Server", 0)
+    broker.magic_number = 20261201
+    broker.server = "Demo-Server"
+    broker.db = db
+    broker._cached_account_info = {
+        "balance": 10000.0,
+        "equity": 10000.0,
+        "floating_pnl": 0.0,
+        "margin_free": 9800.0,
+        "server": "Demo-Server",
+    }
+    broker._cached_live_positions = {}
+
+    # Fail if fast telemetry ever attempts to write to SQLite
+    monkeypatch.setattr(
+        db,
+        "update_account_state",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Fast telemetry MUST NOT write to SQLite")),
+    )
+
+    state = {"fail": False, "equity": 10065.5, "price": 1.1033, "profit": 65.5}
+
+    class _FakeMT5:
+        def account_info(self):
+            if state["fail"]:
+                raise EOFError("RPyC stream closed transiently")
+            return SimpleNamespace(
+                login=12345,
+                server="Demo-Server",
+                balance=10000.0,
+                equity=state["equity"],
+                margin_free=9750.0,
+                currency="USD",
+            )
+
+        def positions_get(self):
+            if state["fail"]:
+                raise EOFError("RPyC stream closed transiently")
+            return (
+                SimpleNamespace(
+                    ticket=77001,
+                    identifier=77001,
+                    magic=20261201,
+                    symbol="EURUSDm",
+                    price_current=state["price"],
+                    profit=state["profit"],
+                    swap=-0.5,
+                    commission=-1.0,
+                ),
+            )
+
+    broker._mt5 = _FakeMT5()
+    tg_alerts: List[Any] = []
+
+    runner = AutonomousRunner(broker_type="mt5", dual_demo=False, tick_interval_sec=60)
+    runner._account_runtimes = [
+        {
+            "name": "demo_1pct",
+            "label": "DEMO 1%",
+            "risk_pct": 1.0,
+            "profile": AccountProfile(name="demo_1pct", label="DEMO 1%", server="Demo-Server"),
+            "db": db,
+            "broker": broker,
+            "risk_manager": None,
+            "trade_manager": SimpleNamespace(),
+            "status": "available",
+            "available": True,
+            "tick_status": "ok",
+            "last_error": None,
+            "last_tick_utc": t0.isoformat(),
+        }
+    ]
+    runner._refresh_primary_refs()
+    runner._telegram = SimpleNamespace(
+        send_error_alert=lambda *a, **kw: tg_alerts.append((a, kw)),
+        send_message=lambda *a, **kw: tg_alerts.append((a, kw)),
+        stop_polling=lambda: None,
+    )
+
+    try:
+        # 1. Successful fast refresh -> updates cache & writes atomic .live_state.json without SQLite writes
+        t1 = t0 + timedelta(seconds=4)
+        assert runner.refresh_live_telemetry(now_utc=t1) is True
+        assert ls_path.is_file()
+        assert list(ls_path.parent.glob(".live_state.json.tmp.*")) == []
+
+        data = json.loads(ls_path.read_text(encoding="utf-8"))
+        assert data["updated_at_utc"] == t1.isoformat()
+        acc = data["accounts"]["demo_1pct"]
+        assert acc["equity"] == pytest.approx(10065.5)
+        assert acc["floating_pnl"] == pytest.approx(65.5)
+        assert len(acc["open_positions"]) == 1
+        assert acc["open_positions"][0]["current_price"] == pytest.approx(1.1033)
+        assert acc["open_positions"][0]["floating_pnl_usd"] == pytest.approx(65.0)  # profit 65.5 + swap -0.5
+
+        # 2. Transient RPyC error -> logged softly, no crash, no Telegram spam, cached state preserved
+        state["fail"] = True
+        t2 = t1 + timedelta(seconds=4)
+        assert runner.refresh_live_telemetry(now_utc=t2) is True
+        assert broker._connected is True
+        assert runner._account_runtimes[0]["tick_status"] == "ok"
+        assert runner._account_runtimes[0]["last_error"] is None
+        assert tg_alerts == []
+        data2 = json.loads(ls_path.read_text(encoding="utf-8"))
+        assert data2["accounts"]["demo_1pct"]["equity"] == pytest.approx(10065.5)
+
+        # 3. Race protection: skipped completely while AI-Scan lock is held
+        state["fail"] = False
+        state["equity"] = 10200.0
+        with runner._scan_lock:
+            assert runner.refresh_live_telemetry(now_utc=t2 + timedelta(seconds=4)) is False
+        # Cache was NOT touched during AI-Scan
+        assert broker.get_cached_account_info()["equity"] == pytest.approx(10065.5)
+
+        # 4. Race protection: skipped for account when its tick_lock is busy
+        acc_lock = runner._get_account_tick_lock(runner._account_runtimes[0])
+        with acc_lock:
+            assert runner.refresh_live_telemetry(now_utc=t2 + timedelta(seconds=8)) is True
+        assert broker.get_cached_account_info()["equity"] == pytest.approx(10065.5)
+    finally:
+        runner.close()

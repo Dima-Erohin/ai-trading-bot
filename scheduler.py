@@ -18,7 +18,7 @@ import pandas as pd
 import requests
 
 import config
-from market_regime import is_tradable_session
+from market_regime import is_forex_weekend_closed, is_tradable_session
 from telegram_bot import TelegramController
 
 logger = logging.getLogger("AutonomousScheduler")
@@ -448,6 +448,22 @@ class AutonomousRunner:
             str(getattr(config, "EQUITY_SNAPSHOT_INTERVAL_MIN", 15)),
         ).strip()
         self.equity_snapshot_interval_sec: float = max(60.0, float(raw_eq_min or "15") * 60.0)
+        raw_tel_open = os.getenv(
+            "LIVE_TELEMETRY_OPEN_SEC",
+            str(getattr(config, "LIVE_TELEMETRY_OPEN_SEC", 4.0)),
+        ).strip()
+        raw_tel_idle = os.getenv(
+            "LIVE_TELEMETRY_IDLE_SEC",
+            str(getattr(config, "LIVE_TELEMETRY_IDLE_SEC", 20.0)),
+        ).strip()
+        try:
+            self.live_telemetry_open_sec: float = max(1.0, float(raw_tel_open or "4.0"))
+        except ValueError:
+            self.live_telemetry_open_sec = 4.0
+        try:
+            self.live_telemetry_idle_sec: float = max(1.0, float(raw_tel_idle or "20.0"))
+        except ValueError:
+            self.live_telemetry_idle_sec = 20.0
         raw_daily_h = os.getenv(
             "DAILY_REPORT_UTC_HOUR",
             str(getattr(config, "DAILY_REPORT_UTC_HOUR", 21)),
@@ -1376,6 +1392,112 @@ class AutonomousRunner:
                 pass
         return payload
 
+    def _has_active_positions_or_orders(self) -> bool:
+        """Проверяет (read-only), есть ли открытые позиции или активные лимитки на любом профиле."""
+        for acc in self._account_runtimes:
+            db = acc.get("db")
+            if db is not None:
+                if callable(getattr(db, "get_open_positions", None)):
+                    try:
+                        if db.get_open_positions():
+                            return True
+                    except Exception:
+                        pass
+                if callable(getattr(db, "get_pending_orders", None)):
+                    try:
+                        if db.get_pending_orders():
+                            return True
+                    except Exception:
+                        pass
+            broker = acc.get("broker")
+            cached_pos_fn = getattr(broker, "get_cached_live_positions", None) if broker is not None else None
+            if callable(cached_pos_fn):
+                try:
+                    if cached_pos_fn():
+                        return True
+                except Exception:
+                    pass
+        return False
+
+    def get_live_telemetry_interval_sec(self, now_utc: Optional[datetime] = None) -> Optional[float]:
+        """
+        Возвращает адаптивный интервал (сек) быстрого обновления .live_state.json:
+        - None в WEEKEND (быстрый опрос отключён, остаётся стандартный цикл 60s);
+        - LIVE_TELEMETRY_OPEN_SEC (4.0s) при наличии открытых позиций или активных лимиток;
+        - LIVE_TELEMETRY_IDLE_SEC (20.0s) в простое при открытом рынке.
+        """
+        now = _normalize_utc(now_utc)
+        if is_forex_weekend_closed(now):
+            return None
+        if self._has_active_positions_or_orders():
+            return float(self.live_telemetry_open_sec)
+        return float(self.live_telemetry_idle_sec)
+
+    def refresh_live_telemetry(self, now_utc: Optional[datetime] = None) -> bool:
+        """
+        Лёгкое последовательное read-only обновление .live_state.json между 60s тиками:
+        - не запускает новых потоков к RPyC;
+        - пропускается, если идёт AI-Scan или тик конкретного профиля ещё занят;
+        - не пишет в SQLite, не меняет статус счёта и не шлёт алерты в Telegram при сбое RPyC.
+        """
+        if not self._account_runtimes:
+            return False
+        if self._scan_lock.locked():
+            logger.debug("Skipping fast live telemetry refresh while AI-Scan is running.")
+            return False
+
+        for acc in self._account_runtimes:
+            hb_status, mt5_conn = self._compute_account_hb_status(acc)
+            broker = acc.get("broker")
+            if not (mt5_conn and hb_status == "ok" and broker is not None):
+                continue
+            acc_lock = self._get_account_tick_lock(acc)
+            if not acc_lock.acquire(blocking=False):
+                logger.debug(
+                    "Skipping fast live telemetry refresh for [%s]: account tick lock busy.",
+                    acc.get("name"),
+                )
+                continue
+            try:
+                refresh_fn = getattr(broker, "refresh_live_telemetry_cache", None)
+                if callable(refresh_fn):
+                    refresh_fn()
+            except Exception as exc:
+                logger.warning(
+                    "Transient RPyC error during fast live telemetry refresh for [%s]: %s",
+                    acc.get("name"),
+                    exc,
+                )
+            finally:
+                acc_lock.release()
+
+        try:
+            self._write_live_state(now_utc=now_utc)
+            return True
+        except Exception as exc:
+            logger.warning("Fast live telemetry write failed: %s", exc)
+            return False
+
+    def _wait_between_ticks(self, loop_start: float) -> None:
+        """
+        Нарезает ожидание до следующего 60s тика на адаптивные шаги быстрого
+        обновления .live_state.json без создания конкурирующих потоков.
+        """
+        next_tick_at = max(loop_start + float(self.tick_interval_sec), time.monotonic() + 1.0)
+        while not self._stop_event.is_set():
+            remaining = next_tick_at - time.monotonic()
+            if remaining <= 0.0:
+                break
+            interval = self.get_live_telemetry_interval_sec()
+            if interval is None or remaining <= interval:
+                self._stop_event.wait(timeout=max(0.05, remaining))
+                break
+            if self._stop_event.wait(timeout=interval):
+                break
+            if (next_tick_at - time.monotonic()) <= 1.0:
+                continue
+            self.refresh_live_telemetry()
+
     def _maybe_record_equity_snapshots(
         self,
         acc_events_by_name: Optional[Dict[str, List[Dict[str, Any]]]] = None,
@@ -2296,9 +2418,7 @@ class AutonomousRunner:
                 except Exception as exc:
                     logger.error("Error sending daily summary report: %s", exc, exc_info=True)
 
-                elapsed = time.monotonic() - loop_start
-                sleep_for = max(1.0, self.tick_interval_sec - elapsed)
-                self._stop_event.wait(timeout=sleep_for)
+                self._wait_between_ticks(loop_start)
         finally:
             if self._scan_thread is not None and self._scan_thread.is_alive():
                 self._scan_thread.join(timeout=5.0)
