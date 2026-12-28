@@ -1,20 +1,26 @@
-import { useEffect, useMemo, useState } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { Users } from 'lucide-react';
 import { AccessDeniedView } from './components/AccessDeniedView';
-import { AccessDrawerModal } from './components/AccessDrawerModal';
 import { AccountCardCarousel } from './components/AccountCardCarousel';
 import {
   EventsFeedSection,
   OpenPositionsSection,
   TradeHistorySection,
 } from './components/DashboardSections';
-import { EquityChart } from './components/EquityChart';
 import { GlassAccountCard } from './components/GlassAccountCard';
 import { useDashboardData } from './hooks/useDashboardData';
 import { formatAge, formatR, formatShortUtc, formatUsd } from './lib/format';
 import { buildAccountCards, darkPnlTone, getAccountMetrics } from './lib/selectors';
 import { triggerLightHaptic } from './lib/telegram';
 import type { ConnectionStatus, StatsResponse } from './types/api';
+
+const EquityChart = lazy(() =>
+  import('./components/EquityChart').then((m) => ({ default: m.EquityChart })),
+);
+
+const AccessDrawerModal = lazy(() =>
+  import('./components/AccessDrawerModal').then((m) => ({ default: m.AccessDrawerModal })),
+);
 
 type DashboardTab = 'overview' | 'positions' | 'history' | 'events';
 
@@ -24,6 +30,25 @@ const ALL_NAV_TABS: Array<{ id: DashboardTab; label: string; techOnly?: boolean 
   { id: 'history', label: 'История' },
   { id: 'events', label: 'События', techOnly: true },
 ];
+
+function EquityChartSkeleton() {
+  return (
+    <section
+      aria-label="Загрузка графика эквити"
+      className="relative overflow-hidden rounded-[24px] bg-[#08080A] p-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.08),inset_0_0_0_1px_rgba(255,255,255,0.05),0_18px_44px_rgba(0,0,0,0.6)]"
+    >
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="space-y-2">
+          <div className="h-3 w-28 rounded-full bg-white/[0.06]" />
+          <div className="h-7 w-36 rounded-lg bg-white/[0.08]" />
+          <div className="h-3 w-44 rounded-full bg-white/[0.05]" />
+        </div>
+        <div className="h-8 w-44 rounded-full bg-white/[0.05]" />
+      </div>
+      <div className="mt-4 h-64 w-full rounded-2xl bg-white/[0.03] sm:h-72" />
+    </section>
+  );
+}
 
 export function App() {
   const [activeTab, setActiveTab] = useState<DashboardTab>('overview');
@@ -68,9 +93,12 @@ export function App() {
     [data.overview, data.stats, cachedAllStats],
   );
 
+  const matchingStats =
+    !data.stats || !data.stats.account || data.stats.account === data.account ? data.stats : null;
+
   const metrics = useMemo(
-    () => getAccountMetrics(data.account, data.overview, data.stats),
-    [data.account, data.overview, data.stats],
+    () => getAccountMetrics(data.account, data.overview, matchingStats),
+    [data.account, data.overview, matchingStats],
   );
 
   const status = data.overview?.service_status ?? 'offline';
@@ -157,7 +185,7 @@ export function App() {
 
   return (
     <div className="min-h-screen bg-black text-zinc-50">
-      <div className="mx-auto max-w-6xl px-3 pb-10 pt-3 sm:px-6 sm:pt-5">
+      <div className="app-safe-shell mx-auto max-w-6xl">
         {/* Floating Liquid Glass Pill Header */}
         <header className="relative z-20 flex items-center justify-between gap-2 rounded-full bg-zinc-950/75 px-3 py-2 shadow-[inset_0_1px_0_rgba(255,255,255,0.12),inset_0_0_0_1px_rgba(255,255,255,0.06)] backdrop-blur-md sm:px-4">
           <div className="flex min-w-0 items-center gap-2.5 pl-1">
@@ -260,7 +288,7 @@ export function App() {
         {/* Mobile pill navigation bar */}
         <nav
           aria-label="Разделы дашборда (мобильный)"
-          className="mt-4 flex items-center gap-1 overflow-x-auto rounded-full bg-[#08080A] p-1 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.08)] no-scrollbar md:hidden"
+          className="mt-4 flex items-center gap-0.5 overflow-x-auto rounded-full bg-[#08080A] p-1 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.08)] no-scrollbar sm:gap-1 md:hidden"
         >
           {navTabs.map((tab) => {
             const active = activeTab === tab.id;
@@ -277,7 +305,7 @@ export function App() {
                 type="button"
                 aria-current={active ? 'page' : undefined}
                 onClick={() => setActiveTab(tab.id)}
-                className={`inline-flex flex-1 shrink-0 items-center justify-center gap-1.5 rounded-full px-3 py-2 text-xs font-medium transition-colors duration-150 ${
+                className={`inline-flex flex-1 shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-full px-2 py-2 text-[11px] font-medium transition-colors duration-150 sm:gap-1.5 sm:px-3 sm:text-xs ${
                   active ? 'bg-white font-semibold text-black' : 'text-zinc-400 hover:text-white'
                 }`}
               >
@@ -314,9 +342,20 @@ export function App() {
         {data.error && (
           <div
             role="alert"
-            className="mt-4 rounded-2xl border border-rose-500/30 bg-rose-950/30 px-4 py-3 text-xs text-rose-300"
+            className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-rose-500/30 bg-rose-950/30 px-4 py-3 text-xs text-rose-300"
           >
-            Ошибка загрузки данных: {data.error}
+            <span className="min-w-0 flex-1 break-words">Ошибка загрузки данных: {data.error}</span>
+            <button
+              type="button"
+              disabled={data.isRefreshing}
+              onClick={() => {
+                triggerLightHaptic();
+                void data.refresh();
+              }}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-rose-500/20 px-3 py-1.5 text-[11px] font-semibold text-rose-100 transition-colors hover:bg-rose-500/30 disabled:opacity-50"
+            >
+              {data.isRefreshing ? 'Обновление...' : 'Повторить'}
+            </button>
           </div>
         )}
 
@@ -332,59 +371,72 @@ export function App() {
                   aria-label="Ключевые метрики"
                   className="grid grid-cols-2 gap-3 lg:grid-cols-4"
                 >
-                  <div className="rounded-[22px] bg-[#0A0A0D] p-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.07),inset_0_0_0_1px_rgba(255,255,255,0.05)]">
+                  <div className="min-w-0 rounded-[22px] bg-[#0A0A0D] p-3.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.07),inset_0_0_0_1px_rgba(255,255,255,0.05)] sm:p-4">
                     <p className="text-xs text-zinc-400">Чистая прибыль</p>
                     <p
-                      className={`mt-1.5 text-xl font-bold tracking-tight tabular-nums ${darkPnlTone(
+                      className={`mt-1.5 truncate text-lg font-bold tracking-tight tabular-nums sm:text-xl ${darkPnlTone(
                         metrics.totalUsd,
                       )}`}
                     >
                       {formatUsd(metrics.totalUsd, true)}
                     </p>
-                    <p className="mt-1 font-mono text-[11px] tabular-nums text-zinc-500">
-                      {metrics.tradesCount > 0 ? formatR(metrics.totalR) : '0.00R'} ·{' '}
-                      {metrics.tradesCount} сд.
+                    <p className="mt-1 font-mono text-[10px] leading-snug tabular-nums text-zinc-500 sm:text-[11px]">
+                      {metrics.totalR === null
+                        ? '—'
+                        : `${metrics.tradesCount > 0 ? formatR(metrics.totalR) : '0.00R'} · ${metrics.tradesCount} сд.`}
                     </p>
                   </div>
 
-                  <div className="rounded-[22px] bg-[#0A0A0D] p-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.07),inset_0_0_0_1px_rgba(255,255,255,0.05)]">
+                  <div className="min-w-0 rounded-[22px] bg-[#0A0A0D] p-3.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.07),inset_0_0_0_1px_rgba(255,255,255,0.05)] sm:p-4">
                     <p className="text-xs text-zinc-400">Винрейт и PF</p>
-                    <p className="mt-1.5 text-xl font-bold tracking-tight tabular-nums text-white">
+                    <p className="mt-1.5 truncate text-lg font-bold tracking-tight tabular-nums text-white sm:text-xl">
                       {metrics.winrateDisplay}
                     </p>
-                    <p className="mt-1 font-mono text-[11px] tabular-nums text-zinc-500">
-                      PF {metrics.profitFactorDisplay} · {metrics.wins}W / {metrics.losses}L
+                    <p className="mt-1 font-mono text-[10px] leading-snug tabular-nums text-zinc-500 sm:text-[11px]">
+                      {metrics.totalR === null
+                        ? 'PF —'
+                        : `PF ${metrics.profitFactorDisplay} · ${metrics.wins}W / ${metrics.losses}L`}
                     </p>
                   </div>
 
-                  <div className="rounded-[22px] bg-[#0A0A0D] p-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.07),inset_0_0_0_1px_rgba(255,255,255,0.05)]">
+                  <div className="min-w-0 rounded-[22px] bg-[#0A0A0D] p-3.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.07),inset_0_0_0_1px_rgba(255,255,255,0.05)] sm:p-4">
                     <p className="text-xs text-zinc-400">Макс. просадка</p>
-                    <p className="mt-1.5 text-xl font-bold tracking-tight tabular-nums text-white">
-                      {metrics.maxDrawdownPct.toFixed(2)}%
+                    <p className="mt-1.5 truncate text-lg font-bold tracking-tight tabular-nums text-white sm:text-xl">
+                      {metrics.maxDrawdownPct !== null
+                        ? `${metrics.maxDrawdownPct.toFixed(2)}%`
+                        : '—'}
                     </p>
-                    <p className="mt-1 font-mono text-[11px] tabular-nums text-zinc-500">
-                      {formatUsd(metrics.maxDrawdownUsd)} · {metrics.maxDrawdownR.toFixed(2)}R
+                    <p className="mt-1 font-mono text-[10px] leading-snug tabular-nums text-zinc-500 sm:text-[11px]">
+                      {metrics.maxDrawdownUsd !== null || metrics.maxDrawdownR !== null
+                        ? `${formatUsd(metrics.maxDrawdownUsd)} · ${
+                            metrics.maxDrawdownR !== null
+                              ? `${metrics.maxDrawdownR.toFixed(2)}R`
+                              : '—'
+                          }`
+                        : '—'}
                     </p>
                   </div>
 
-                  <div className="rounded-[22px] bg-[#0A0A0D] p-4 shadow-[inset_0_1px_0_rgba(255,255,255,0.07),inset_0_0_0_1px_rgba(255,255,255,0.05)]">
+                  <div className="min-w-0 rounded-[22px] bg-[#0A0A0D] p-3.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.07),inset_0_0_0_1px_rgba(255,255,255,0.05)] sm:p-4">
                     <p className="text-xs text-zinc-400">Свободная маржа</p>
-                    <p className="mt-1.5 text-xl font-bold tracking-tight tabular-nums text-white">
+                    <p className="mt-1.5 truncate text-lg font-bold tracking-tight tabular-nums text-white sm:text-xl">
                       {formatUsd(metrics.marginFree)}
                     </p>
-                    <p className="mt-1 font-mono text-[11px] tabular-nums text-zinc-500">
+                    <p className="mt-1 font-mono text-[10px] leading-snug tabular-nums text-zinc-500 sm:text-[11px]">
                       Спред {metrics.avgSpreadDisplay} · Ком.{' '}
                       {formatUsd(metrics.totalCommission, true)}
                     </p>
                   </div>
                 </section>
 
-                <EquityChart
-                  account={data.account}
-                  days={data.equityDays}
-                  onDaysChange={data.setEquityDays}
-                  equity={data.equity}
-                />
+                <Suspense fallback={<EquityChartSkeleton />}>
+                  <EquityChart
+                    account={data.account}
+                    days={data.equityDays}
+                    onDaysChange={data.setEquityDays}
+                    equity={data.equity}
+                  />
+                </Suspense>
 
                 <OpenPositionsSection positions={data.positions?.positions ?? []} />
               </>
@@ -413,15 +465,15 @@ export function App() {
         )}
       </div>
 
-      {canOpenAccess && data.me && (
-        <AccessDrawerModal
-          open={accessOpen}
-          me={data.me}
-          onClose={() => setAccessOpen(false)}
-        />
+      {canOpenAccess && data.me && accessOpen && (
+        <Suspense fallback={null}>
+          <AccessDrawerModal
+            open={accessOpen}
+            me={data.me}
+            onClose={() => setAccessOpen(false)}
+          />
+        </Suspense>
       )}
     </div>
   );
 }
-
-export default App;

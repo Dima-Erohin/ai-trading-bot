@@ -6,6 +6,25 @@
 }
 
 @layer base {
+  :root {
+    --safe-top: calc(
+      max(var(--tg-safe-area-inset-top, 0px), env(safe-area-inset-top, 0px)) +
+      var(--tg-content-safe-area-inset-top, 0px)
+    );
+    --safe-bottom: calc(
+      max(var(--tg-safe-area-inset-bottom, 0px), env(safe-area-inset-bottom, 0px)) +
+      var(--tg-content-safe-area-inset-bottom, 0px)
+    );
+    --safe-left: max(
+      var(--tg-safe-area-inset-left, 0px),
+      env(safe-area-inset-left, 0px)
+    );
+    --safe-right: max(
+      var(--tg-safe-area-inset-right, 0px),
+      env(safe-area-inset-right, 0px)
+    );
+  }
+
   html {
     color-scheme: dark;
     background-color: #000000;
@@ -21,6 +40,21 @@
     color: #fafafa;
     min-height: 100%;
     overflow-x: clip;
+  }
+}
+
+.app-safe-shell {
+  padding-top: calc(0.75rem + var(--safe-top));
+  padding-bottom: calc(2.5rem + var(--safe-bottom));
+  padding-left: calc(0.75rem + var(--safe-left));
+  padding-right: calc(0.75rem + var(--safe-right));
+}
+
+@media (min-width: 640px) {
+  .app-safe-shell {
+    padding-top: calc(1.25rem + var(--safe-top));
+    padding-left: calc(1.5rem + var(--safe-left));
+    padding-right: calc(1.5rem + var(--safe-right));
   }
 }
 

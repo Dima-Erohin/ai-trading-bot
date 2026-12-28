@@ -12,6 +12,8 @@ interface TelegramWebAppInstance {
   expand?: () => void;
   openTelegramLink?: (url: string) => void;
   shareMessage?: (msgId: string, callback?: (sent: boolean) => void) => void;
+  onEvent?: (eventType: string, eventHandler: () => void) => void;
+  offEvent?: (eventType: string, eventHandler: () => void) => void;
   HapticFeedback?: {
     impactOccurred?: (style: 'light' | 'medium' | 'heavy' | 'rigid' | 'soft') => void;
   };
@@ -48,10 +50,6 @@ export function initTelegramWebApp(): void {
 export function getInitData(): string {
   const webApp = getWebApp();
   return typeof webApp?.initData === 'string' ? webApp.initData : '';
-}
-
-export function isInsideTelegram(): boolean {
-  return Boolean(getInitData());
 }
 
 export function triggerLightHaptic(): void {

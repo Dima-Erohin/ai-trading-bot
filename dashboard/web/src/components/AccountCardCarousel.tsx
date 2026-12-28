@@ -27,6 +27,7 @@ export function AccountCardCarousel({
   const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const programmaticScrollRef = useRef(false);
   const programmaticTimeoutRef = useRef<number | null>(null);
+  const lastSwipedAccountRef = useRef<AccountFilterValue | null>(null);
   const activeRef = useRef<AccountFilterValue>(activeAccount);
 
   activeRef.current = activeAccount;
@@ -60,6 +61,7 @@ export function AccountCardCarousel({
 
   const handleSelect = useCallback(
     (accountId: AccountFilterValue) => {
+      lastSwipedAccountRef.current = null;
       if (accountId !== activeRef.current) {
         onSelectAccount(accountId);
       }
@@ -69,6 +71,10 @@ export function AccountCardCarousel({
   );
 
   useEffect(() => {
+    if (lastSwipedAccountRef.current === activeAccount) {
+      lastSwipedAccountRef.current = null;
+      return;
+    }
     scrollCardIntoView(activeAccount, true);
   }, [activeAccount, scrollCardIntoView]);
 
@@ -80,6 +86,7 @@ export function AccountCardCarousel({
       if (!el || programmaticScrollRef.current) return;
       const id = el.getAttribute('data-account-id');
       if (id && id !== activeRef.current) {
+        lastSwipedAccountRef.current = id;
         onSelectAccount(id);
       }
     };
@@ -118,6 +125,7 @@ export function AccountCardCarousel({
       });
 
       if (closestId && closestId !== activeRef.current) {
+        lastSwipedAccountRef.current = closestId;
         onSelectAccount(closestId);
       }
     };
@@ -230,17 +238,17 @@ export function AccountCardCarousel({
               type="button"
               aria-label="Предыдущий счёт"
               onClick={() => stepAccount(-1)}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-white/10 bg-zinc-950/80 text-zinc-400 transition-colors duration-150 hover:border-white/25 hover:text-white"
+              className="inline-flex h-9 w-9 min-h-9 min-w-9 items-center justify-center rounded-lg border border-white/10 bg-zinc-950/80 text-zinc-400 transition-colors duration-150 hover:border-white/25 hover:text-white"
             >
-              <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              <ChevronLeft className="h-4 w-4" aria-hidden="true" />
             </button>
             <button
               type="button"
               aria-label="Следующий счёт"
               onClick={() => stepAccount(1)}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md border border-white/10 bg-zinc-950/80 text-zinc-400 transition-colors duration-150 hover:border-white/25 hover:text-white"
+              className="inline-flex h-9 w-9 min-h-9 min-w-9 items-center justify-center rounded-lg border border-white/10 bg-zinc-950/80 text-zinc-400 transition-colors duration-150 hover:border-white/25 hover:text-white"
             >
-              <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+              <ChevronRight className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
         </div>

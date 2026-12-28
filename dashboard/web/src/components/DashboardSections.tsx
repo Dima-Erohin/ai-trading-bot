@@ -1,3 +1,4 @@
+import { useEffect } from 'react';
 import { Radio, Zap } from 'lucide-react';
 import { formatPrice, formatR, formatShortUtc, formatUsd } from '../lib/format';
 import { darkPnlTone, safeFixed } from '../lib/selectors';
@@ -15,7 +16,8 @@ const RESULT_OPTIONS: Array<{ id: HistoryResultFilter; label: string }> = [
 ];
 
 function DirectionBadge({ direction }: { direction: string }) {
-  const isLong = direction === 'LONG';
+  const normalized = direction?.toUpperCase() ?? '';
+  const isLong = normalized === 'LONG';
   return (
     <span
       className={`inline-flex shrink-0 items-center rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold tracking-wide ${
@@ -24,7 +26,7 @@ function DirectionBadge({ direction }: { direction: string }) {
           : 'bg-rose-500/15 text-rose-400'
       }`}
     >
-      {direction}
+      {normalized || direction}
     </span>
   );
 }
@@ -116,6 +118,13 @@ export function TradeHistorySection({
   onPageChange,
 }: TradeHistorySectionProps) {
   const totalPages = Math.max(1, Math.ceil(total / Math.max(1, limit)));
+  const safePage = Math.min(Math.max(0, page), totalPages - 1);
+
+  useEffect(() => {
+    if (page > totalPages - 1) {
+      onPageChange(Math.max(0, totalPages - 1));
+    }
+  }, [page, totalPages, onPageChange]);
 
   return (
     <section
@@ -210,21 +219,21 @@ export function TradeHistorySection({
 
           <div className="mt-4 flex items-center justify-between border-t border-white/10 pt-3.5 text-xs text-zinc-400">
             <span className="font-mono tabular-nums">
-              {page + 1} / {totalPages}
+              {safePage + 1} / {totalPages}
             </span>
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                disabled={page <= 0}
-                onClick={() => onPageChange(page - 1)}
+                disabled={safePage <= 0}
+                onClick={() => onPageChange(safePage - 1)}
                 className="rounded-full border border-white/15 px-4 py-1.5 text-xs font-medium text-zinc-200 transition-colors duration-150 hover:border-white/35 hover:bg-white/5 disabled:opacity-35"
               >
                 Назад
               </button>
               <button
                 type="button"
-                disabled={page + 1 >= totalPages}
-                onClick={() => onPageChange(page + 1)}
+                disabled={safePage + 1 >= totalPages}
+                onClick={() => onPageChange(safePage + 1)}
                 className="rounded-full bg-white px-4 py-1.5 text-xs font-semibold text-black transition-opacity duration-150 hover:opacity-90 disabled:opacity-35"
               >
                 Вперёд

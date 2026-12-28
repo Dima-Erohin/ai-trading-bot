@@ -58,6 +58,16 @@ function formatRemainingTime(expiresAtIso: string, nowMs: number): string {
   return `${Math.max(1, m)}м`;
 }
 
+function formatCompactInviteUrl(invite: AccessInviteRecord): string {
+  const suffix = invite.token.slice(-8);
+  try {
+    const u = new URL(invite.url);
+    return `${u.host}${u.pathname}?…${suffix}`;
+  } catch {
+    return `…${suffix}`;
+  }
+}
+
 function getRoleMeta(role: UserRole): { label: string; className: string } {
   if (role === 'super_admin') {
     return {
@@ -112,6 +122,9 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
   const titleId = useId();
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const pressedOutsideRef = useRef(false);
+  const summaryAbortRef = useRef<AbortController | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+  const revokeConfirmTimerRef = useRef<number | null>(null);
 
   const [invites, setInvites] = useState<AccessInviteRecord[]>([]);
   const [users, setUsers] = useState<AccessUserRecord[]>([]);
@@ -120,23 +133,65 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
   const [isCreatingInvite, setIsCreatingInvite] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [copiedToken, setCopiedToken] = useState<string | null>(null);
+  const [confirmRevokeToken, setConfirmRevokeToken] = useState<string | null>(null);
   const [confirmRemoveId, setConfirmRemoveId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
+  const clearRevokeConfirmTimer = useCallback(() => {
+    if (revokeConfirmTimerRef.current !== null) {
+      window.clearTimeout(revokeConfirmTimerRef.current);
+      revokeConfirmTimerRef.current = null;
+    }
+  }, []);
+
   const loadSummary = useCallback(async () => {
+    summaryAbortRef.current?.abort();
+    const controller = new AbortController();
+    summaryAbortRef.current = controller;
+
     setIsLoading(true);
     setError(null);
     try {
-      const res = await fetchAccessSummary();
+      const res = await fetchAccessSummary(controller.signal);
+      if (controller.signal.aborted) {
+        return;
+      }
       setInvites(res.invites);
       setUsers(res.users);
     } catch (err) {
+      if (controller.signal.aborted) {
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Не удалось загрузить настройки доступа');
     } finally {
-      setIsLoading(false);
+      if (!controller.signal.aborted) {
+        setIsLoading(false);
+      }
     }
   }, []);
+
+  // Lock body scroll while open (prevents iOS WKWebView background scroll-through)
+  useEffect(() => {
+    if (!open) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [open]);
+
+  // Cleanup timers and in-flight requests on unmount
+  useEffect(() => {
+    return () => {
+      summaryAbortRef.current?.abort();
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+      clearRevokeConfirmTimer();
+    };
+  }, [clearRevokeConfirmTimer]);
 
   // Sync native <dialog> showModal() / close() lifecycle
   useEffect(() => {
@@ -148,12 +203,19 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
         dialog.showModal();
       }
       setConfirmRemoveId(null);
+      setConfirmRevokeToken(null);
+      clearRevokeConfirmTimer();
       setLatestInvite(null);
       void loadSummary();
-    } else if (dialog.open) {
-      dialog.close();
+    } else {
+      summaryAbortRef.current?.abort();
+      clearRevokeConfirmTimer();
+      setConfirmRevokeToken(null);
+      if (dialog.open) {
+        dialog.close();
+      }
     }
-  }, [open, loadSummary]);
+  }, [open, loadSummary, clearRevokeConfirmTimer]);
 
   // Live countdown tick while modal is open
   useEffect(() => {
@@ -223,7 +285,11 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
     const ok = await copyTextToClipboard(invite.url);
     if (ok) {
       setCopiedToken(invite.token);
-      window.setTimeout(() => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
         setCopiedToken((cur) => (cur === invite.token ? null : cur));
       }, 2000);
     }
@@ -256,9 +322,25 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
     }
   };
 
-  const handleRevokeInvite = async (token: string) => {
+  const handleRevokeClick = (token: string) => {
     triggerLightHaptic();
-    setBusyKey(`inv:${token}`);
+    if (confirmRevokeToken !== token) {
+      setConfirmRevokeToken(token);
+      clearRevokeConfirmTimer();
+      revokeConfirmTimerRef.current = window.setTimeout(() => {
+        revokeConfirmTimerRef.current = null;
+        setConfirmRevokeToken((cur) => (cur === token ? null : cur));
+      }, 4_000);
+      return;
+    }
+    clearRevokeConfirmTimer();
+    setConfirmRevokeToken(null);
+    void handleRevokeInvite(token);
+  };
+
+  const handleRevokeInvite = async (token: string) => {
+    const key = `inv:${token}`;
+    setBusyKey(key);
     setError(null);
     try {
       await revokeAccessInvite(token);
@@ -267,11 +349,15 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не удалось отозвать приглашение');
     } finally {
-      setBusyKey(null);
+      setBusyKey((cur) => (cur === key ? null : cur));
     }
   };
 
-  const handleToggleFlag = async (targetUser: AccessUserRecord, flag: GranularFlag, enabled: boolean) => {
+  const handleToggleFlag = async (
+    targetUser: AccessUserRecord,
+    flag: GranularFlag,
+    enabled: boolean,
+  ) => {
     triggerLightHaptic();
     const key = `flag:${targetUser.user_id}:${flag}`;
     setBusyKey(key);
@@ -282,13 +368,14 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не удалось обновить право');
     } finally {
-      setBusyKey(null);
+      setBusyKey((cur) => (cur === key ? null : cur));
     }
   };
 
   const handleChangeRole = async (targetUser: AccessUserRecord, nextRole: 'admin' | 'viewer') => {
     triggerLightHaptic();
-    setBusyKey(`role:${targetUser.user_id}`);
+    const key = `role:${targetUser.user_id}`;
+    setBusyKey(key);
     setError(null);
     try {
       const { user: updated } = await updateAccessUserRole(targetUser.user_id, nextRole);
@@ -296,13 +383,14 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не удалось изменить роль');
     } finally {
-      setBusyKey(null);
+      setBusyKey((cur) => (cur === key ? null : cur));
     }
   };
 
   const handleConfirmRemove = async (targetUserId: number) => {
     triggerLightHaptic();
-    setBusyKey(`del:${targetUserId}`);
+    const key = `del:${targetUserId}`;
+    setBusyKey(key);
     setError(null);
     try {
       await removeAccessUser(targetUserId);
@@ -311,7 +399,7 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Не удалось удалить пользователя');
     } finally {
-      setBusyKey(null);
+      setBusyKey((cur) => (cur === key ? null : cur));
     }
   };
 
@@ -326,22 +414,22 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
       {...({ closedby: 'any' } as Record<string, string>)}
       className="kronos-access-dialog m-auto w-[calc(100%-1rem)] max-w-xl overflow-visible bg-transparent p-0 text-zinc-50"
     >
-      <div className="kronos-liquid-card-active relative flex max-h-[86dvh] flex-col overflow-hidden rounded-[26px]">
+      <div className="kronos-liquid-card-active relative flex max-h-[min(86dvh,calc(var(--tg-viewport-stable-height,100dvh)-32px))] flex-col overflow-hidden rounded-[26px]">
         <div
           aria-hidden="true"
           className="pointer-events-none absolute inset-x-0 top-0 h-24 bg-gradient-to-b from-white/[0.08] via-white/[0.02] to-transparent"
         />
 
         {/* Header */}
-        <div className="relative z-10 flex items-center justify-between gap-3 border-b border-white/[0.08] px-5 py-4">
+        <div className="relative z-10 flex items-center justify-between gap-3 border-b border-white/[0.08] px-4 py-3.5 sm:px-5 sm:py-4">
           <div className="flex min-w-0 items-center gap-2.5">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl bg-white/[0.08] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.18)]">
               <Users className="h-4 w-4" aria-hidden="true" />
             </div>
             <div className="min-w-0">
-              <h1 id={titleId} className="truncate text-base font-bold tracking-tight text-white">
+              <h2 id={titleId} className="truncate text-base font-bold tracking-tight text-white">
                 Управление доступом
-              </h1>
+              </h2>
               <p className="text-[11px] text-zinc-400">
                 Приглашения и права пользователей Qweser
               </p>
@@ -352,14 +440,14 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
             type="button"
             onClick={() => dialogRef.current?.close()}
             aria-label="Закрыть панель доступа"
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-white/[0.07] text-zinc-300 transition-colors hover:bg-white/[0.14] hover:text-white"
+            className="flex h-9 w-9 min-h-9 min-w-9 shrink-0 items-center justify-center rounded-full bg-white/[0.07] text-zinc-300 transition-colors hover:bg-white/[0.14] hover:text-white"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
 
         {/* Scrollable Content */}
-        <div className="relative z-10 flex-1 space-y-5 overflow-y-auto px-5 py-4">
+        <div className="relative z-10 flex-1 space-y-5 overflow-y-auto overscroll-contain px-4 py-4 sm:px-5">
           {error && (
             <div
               role="alert"
@@ -372,11 +460,11 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
           {/* Invite Section */}
           {canInvite && (
             <section aria-label="Приглашения" className="space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+              <div className="flex flex-wrap items-center justify-between gap-2.5">
+                <div className="min-w-0 flex-1 basis-48">
+                  <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
                     Пригласить друга
-                  </h2>
+                  </h3>
                   <p className="mt-0.5 text-[11px] text-zinc-500">
                     Одноразовая ссылка действует 24 часа · роль USER без тех. данных
                   </p>
@@ -386,7 +474,7 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
                   type="button"
                   onClick={() => void handleCreateInvite()}
                   disabled={isCreatingInvite}
-                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-white px-4 py-2 text-xs font-semibold text-black transition-opacity hover:opacity-90 disabled:opacity-50"
+                  className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-full bg-white px-4 py-2 text-xs font-semibold text-black transition-opacity hover:opacity-90 disabled:opacity-50"
                 >
                   <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>{isCreatingInvite ? 'Создаём...' : 'Пригласить друга'}</span>
@@ -414,7 +502,7 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
                       type="button"
                       disabled={busyKey === `share:${latestInvite.token}`}
                       onClick={() => void handleShareInvite(latestInvite)}
-                      className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-full bg-white px-3.5 py-2 text-xs font-semibold text-black transition-opacity hover:opacity-90 disabled:opacity-50"
+                      className="inline-flex min-h-9 flex-1 items-center justify-center gap-1.5 rounded-full bg-white px-3.5 py-2 text-xs font-semibold text-black transition-opacity hover:opacity-90 disabled:opacity-50"
                     >
                       <Send className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>
@@ -427,7 +515,7 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
                     <button
                       type="button"
                       onClick={() => void handleCopyInvite(latestInvite)}
-                      className="inline-flex items-center justify-center gap-1.5 rounded-full bg-white/[0.09] px-3.5 py-2 text-xs font-medium text-white shadow-[inset_0_0_0_1px_rgba(255,255,255,0.14)] transition-colors hover:bg-white/[0.15]"
+                      className="inline-flex min-h-9 items-center justify-center gap-1.5 rounded-full bg-white/[0.09] px-3.5 py-2 text-xs font-medium text-white shadow-[inset_0_0_0_1px_rgba(255,255,255,0.14)] transition-colors hover:bg-white/[0.15]"
                     >
                       {copiedToken === latestInvite.token ? (
                         <>
@@ -453,26 +541,30 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
                   <ul className="space-y-2">
                     {invites.map((inv) => {
                       const isRevoking = busyKey === `inv:${inv.token}`;
+                      const isConfirmingRevoke = confirmRevokeToken === inv.token;
                       return (
                         <li
                           key={inv.token}
                           className="flex flex-wrap items-center justify-between gap-2 rounded-2xl bg-black/45 px-3.5 py-2.5 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)]"
                         >
-                          <div className="min-w-0 flex-1">
-                            <p className="truncate font-mono text-[11px] text-zinc-300">
-                              {inv.url}
+                          <div className="min-w-0 flex-1 basis-36">
+                            <p
+                              title={inv.url}
+                              className="truncate font-mono text-[11px] text-zinc-200"
+                            >
+                              {formatCompactInviteUrl(inv)}
                             </p>
                             <p className="mt-0.5 text-[10px] text-zinc-500">
                               Истекает через {formatRemainingTime(inv.expires_at, nowMs)}
                             </p>
                           </div>
 
-                          <div className="flex items-center gap-1.5">
+                          <div className="flex shrink-0 items-center gap-1.5">
                             <button
                               type="button"
                               onClick={() => void handleCopyInvite(inv)}
                               aria-label="Скопировать ссылку"
-                              className="flex h-7 w-7 items-center justify-center rounded-full bg-white/[0.07] text-zinc-300 hover:bg-white/[0.14] hover:text-white"
+                              className="flex h-9 w-9 min-h-9 min-w-9 items-center justify-center rounded-full bg-white/[0.07] text-zinc-300 hover:bg-white/[0.14] hover:text-white"
                             >
                               {copiedToken === inv.token ? (
                                 <Check className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
@@ -485,17 +577,29 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
                               disabled={busyKey === `share:${inv.token}`}
                               onClick={() => void handleShareInvite(inv)}
                               aria-label="Отправить в Telegram"
-                              className="flex h-7 w-7 items-center justify-center rounded-full bg-white/[0.07] text-zinc-300 hover:bg-white/[0.14] hover:text-white disabled:opacity-40"
+                              className="flex h-9 w-9 min-h-9 min-w-9 items-center justify-center rounded-full bg-white/[0.07] text-zinc-300 hover:bg-white/[0.14] hover:text-white disabled:opacity-40"
                             >
                               <Send className="h-3.5 w-3.5" aria-hidden="true" />
                             </button>
+                            <span
+                              aria-hidden="true"
+                              className="mx-0.5 h-4 w-px bg-white/[0.08]"
+                            />
                             <button
                               type="button"
                               disabled={isRevoking}
-                              onClick={() => void handleRevokeInvite(inv.token)}
-                              className="rounded-full bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-300 transition-colors hover:bg-rose-500/25 disabled:opacity-40"
+                              onClick={() => handleRevokeClick(inv.token)}
+                              className={`min-h-9 rounded-full px-3 py-1.5 text-[11px] font-medium transition-colors disabled:opacity-40 ${
+                                isConfirmingRevoke
+                                  ? 'bg-rose-500 font-semibold text-white hover:bg-rose-600'
+                                  : 'bg-rose-500/15 text-rose-300 hover:bg-rose-500/25'
+                              }`}
                             >
-                              Отозвать
+                              {isRevoking
+                                ? '...'
+                                : isConfirmingRevoke
+                                  ? 'Точно?'
+                                  : 'Отозвать'}
                             </button>
                           </div>
                         </li>
@@ -511,9 +615,9 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
           {canManageUsers && (
             <section aria-label="Пользователи" className="space-y-3 border-t border-white/[0.08] pt-4">
               <div className="flex items-center justify-between">
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
                   Пользователи ({users.length})
-                </h2>
+                </h3>
                 {isLoading && <span className="text-[11px] text-zinc-500">Обновление...</span>}
               </div>
 
@@ -573,7 +677,7 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
                                 onClick={() =>
                                   void handleChangeRole(u, isAdmin ? 'viewer' : 'admin')
                                 }
-                                className="inline-flex items-center gap-1 rounded-full bg-white/[0.08] px-3 py-1.5 text-[11px] font-medium text-zinc-200 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.1)] transition-colors hover:bg-white/[0.15] disabled:opacity-45"
+                                className="inline-flex min-h-9 items-center gap-1 rounded-full bg-white/[0.08] px-3 py-1.5 text-[11px] font-medium text-zinc-200 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.1)] transition-colors hover:bg-white/[0.15] disabled:opacity-45"
                               >
                                 {isAdmin ? (
                                   <>
@@ -594,7 +698,7 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
                                 type="button"
                                 onClick={() => setConfirmRemoveId(u.user_id)}
                                 aria-label={`Удалить доступ для ${getUserDisplayName(u)}`}
-                                className="flex h-7 w-7 items-center justify-center rounded-full bg-rose-500/12 text-rose-300 transition-colors hover:bg-rose-500/25"
+                                className="flex h-9 w-9 min-h-9 min-w-9 items-center justify-center rounded-full bg-rose-500/12 text-rose-300 transition-colors hover:bg-rose-500/25"
                               >
                                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                               </button>
@@ -612,14 +716,14 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
                                 type="button"
                                 disabled={busyKey === `del:${u.user_id}`}
                                 onClick={() => void handleConfirmRemove(u.user_id)}
-                                className="rounded-full bg-rose-500 px-3 py-1 text-[11px] font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                                className="min-h-8 rounded-full bg-rose-500 px-3 py-1 text-[11px] font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-50"
                               >
                                 Удалить
                               </button>
                               <button
                                 type="button"
                                 onClick={() => setConfirmRemoveId(null)}
-                                className="rounded-full bg-white/[0.1] px-3 py-1 text-[11px] font-medium text-zinc-200 hover:bg-white/[0.16]"
+                                className="min-h-8 rounded-full bg-white/[0.1] px-3 py-1 text-[11px] font-medium text-zinc-200 hover:bg-white/[0.16]"
                               >
                                 Отмена
                               </button>

@@ -51,7 +51,6 @@ export interface DashboardDataState {
   error: string | null;
   errorStatus: number | null;
   connectionStatus: ConnectionStatus;
-  lastUpdatedAt: Date | null;
   refresh: () => Promise<void>;
 }
 
@@ -74,13 +73,15 @@ export function useDashboardData(): DashboardDataState {
   const [error, setError] = useState<string | null>(null);
   const [errorStatus, setErrorStatus] = useState<number | null>(null);
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('connecting');
-  const [lastUpdatedAt, setLastUpdatedAt] = useState<Date | null>(null);
 
+  const mountedRef = useRef<boolean>(true);
   const abortRef = useRef<AbortController | null>(null);
+  const probeAbortRef = useRef<AbortController | null>(null);
   const wsClientRef = useRef<DashboardWsClient | null>(null);
   const refreshTimerRef = useRef<number | null>(null);
   const hasLoadedOnceRef = useRef<boolean>(false);
   const errorStatusRef = useRef<number | null>(null);
+  const connectionStatusRef = useRef<ConnectionStatus>(connectionStatus);
   const paramsRef = useRef({
     account,
     equityDays,
@@ -99,6 +100,7 @@ export function useDashboardData(): DashboardDataState {
     eventsLimit: DEFAULT_EVENTS_LIMIT,
   };
   errorStatusRef.current = errorStatus;
+  connectionStatusRef.current = connectionStatus;
 
   const clearRefreshFeedbackTimer = useCallback(() => {
     if (refreshTimerRef.current !== null) {
@@ -109,6 +111,9 @@ export function useDashboardData(): DashboardDataState {
 
   const applyFullPayload = useCallback(
     (payload: WsFullDataPayload, nextMe?: MeResponse) => {
+      if (!mountedRef.current) {
+        return;
+      }
       if (nextMe) {
         setMe(nextMe);
       }
@@ -118,9 +123,9 @@ export function useDashboardData(): DashboardDataState {
       setStats(payload.stats);
       setEquity(payload.equity);
       setEvents(payload.events);
+      errorStatusRef.current = null;
       setError(null);
       setErrorStatus(null);
-      setLastUpdatedAt(new Date());
       setIsLoading(false);
       setIsRefreshing(false);
       clearRefreshFeedbackTimer();
@@ -130,11 +135,14 @@ export function useDashboardData(): DashboardDataState {
   );
 
   const applyLivePayload = useCallback((payload: WsLiveDataPayload) => {
+    if (!mountedRef.current) {
+      return;
+    }
     setOverview(payload.overview);
     setPositions(payload.positions);
+    errorStatusRef.current = null;
     setError(null);
     setErrorStatus(null);
-    setLastUpdatedAt(new Date());
   }, []);
 
   const setAccount = useCallback((next: AccountFilterValue) => {
@@ -148,7 +156,7 @@ export function useDashboardData(): DashboardDataState {
   }, []);
 
   const loadAllRest = useCallback(
-    async (silent = false) => {
+    async (silent = false): Promise<boolean> => {
       abortRef.current?.abort();
       const controller = new AbortController();
       abortRef.current = controller;
@@ -164,8 +172,8 @@ export function useDashboardData(): DashboardDataState {
       const p = paramsRef.current;
       try {
         const meProfile = await fetchMe(controller.signal);
-        if (controller.signal.aborted) {
-          return;
+        if (controller.signal.aborted || !mountedRef.current) {
+          return false;
         }
 
         const canViewTech = Boolean(meProfile.permissions.can_view_tech);
@@ -192,8 +200,8 @@ export function useDashboardData(): DashboardDataState {
               }),
         ]);
 
-        if (controller.signal.aborted) {
-          return;
+        if (controller.signal.aborted || !mountedRef.current) {
+          return false;
         }
 
         applyFullPayload(
@@ -207,9 +215,10 @@ export function useDashboardData(): DashboardDataState {
           },
           meProfile,
         );
+        return true;
       } catch (err) {
-        if (controller.signal.aborted) {
-          return;
+        if (controller.signal.aborted || !mountedRef.current) {
+          return false;
         }
         const message = err instanceof Error ? err.message : 'Не удалось загрузить данные дашборда';
         const status = err instanceof DashboardApiError ? err.status : null;
@@ -217,19 +226,25 @@ export function useDashboardData(): DashboardDataState {
           setMe(null);
           setOverview(null);
         }
+        errorStatusRef.current = status;
         setError(message);
         setErrorStatus(status);
         setIsLoading(false);
         setIsRefreshing(false);
+        return false;
       }
     },
     [applyFullPayload],
   );
 
   const probeUnauthorizedDetail = useCallback(async (fallbackReason: string, closeCode?: number) => {
+    if (!mountedRef.current) {
+      return;
+    }
     if (closeCode === 4003) {
       setMe(null);
       setOverview(null);
+      errorStatusRef.current = 403;
       setError(fallbackReason || 'Access revoked');
       setErrorStatus(403);
       setIsLoading(false);
@@ -237,36 +252,71 @@ export function useDashboardData(): DashboardDataState {
       return;
     }
 
+    probeAbortRef.current?.abort();
+    const controller = new AbortController();
+    probeAbortRef.current = controller;
+
     try {
-      await fetchMe();
+      await fetchMe(controller.signal);
+      if (controller.signal.aborted || !mountedRef.current) {
+        return;
+      }
+      errorStatusRef.current = 401;
       setError(fallbackReason);
       setErrorStatus(401);
     } catch (err) {
+      if (controller.signal.aborted || !mountedRef.current) {
+        return;
+      }
       const message = err instanceof Error ? err.message : fallbackReason;
       const status = err instanceof DashboardApiError ? err.status : 401;
       setMe(null);
       setOverview(null);
+      errorStatusRef.current = status;
       setError(message);
       setErrorStatus(status);
     } finally {
-      setIsLoading(false);
-      setIsRefreshing(false);
+      if (!controller.signal.aborted && mountedRef.current) {
+        setIsLoading(false);
+        setIsRefreshing(false);
+      }
     }
   }, []);
 
-  // Lifecycle: WebSocket primary transport + Telegram WebView visibility/online reconnection
+  // Lifecycle: WebSocket primary transport + Telegram WebView visibility/resume recovery
   useEffect(() => {
+    mountedRef.current = true;
+
     const client = new DashboardWsClient(paramsRef.current, {
       onStatusChange: (nextStatus) => {
+        if (!mountedRef.current) {
+          return;
+        }
+        connectionStatusRef.current = nextStatus;
         setConnectionStatus(nextStatus);
       },
-      onSnapshot: (payload, _serverTime, nextMe) => {
+      onSnapshot: (payload, _serverTime, nextMe, msgAccount) => {
+        if (msgAccount && msgAccount !== paramsRef.current.account) {
+          return;
+        }
+        abortRef.current?.abort();
+        abortRef.current = null;
         applyFullPayload(payload, nextMe);
       },
-      onLive: (payload) => {
+      onLive: (payload, _serverTime, msgAccount) => {
+        if (msgAccount && msgAccount !== paramsRef.current.account) {
+          return;
+        }
+        abortRef.current?.abort();
+        abortRef.current = null;
         applyLivePayload(payload);
       },
-      onDbUpdate: (payload, _serverTime, nextMe) => {
+      onDbUpdate: (payload, _serverTime, nextMe, msgAccount) => {
+        if (msgAccount && msgAccount !== paramsRef.current.account) {
+          return;
+        }
+        abortRef.current?.abort();
+        abortRef.current = null;
         applyFullPayload(payload, nextMe);
       },
       onUnauthorized: (reason, closeCode) => {
@@ -277,42 +327,66 @@ export function useDashboardData(): DashboardDataState {
     wsClientRef.current = client;
     client.start();
 
-    const handleVisibilityOrOnline = () => {
-      if (document.visibilityState === 'hidden') {
+    const handleResume = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
         return;
       }
       if (errorStatusRef.current === 401 || errorStatusRef.current === 403) {
         return;
       }
-      client.reconnectNow(false);
+      client.probeOrReconnect();
     };
 
-    document.addEventListener('visibilitychange', handleVisibilityOrOnline);
-    window.addEventListener('online', handleVisibilityOrOnline);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        handleResume();
+      }
+    };
+
+    const tgWebApp = typeof window !== 'undefined' ? window.Telegram?.WebApp : undefined;
+
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('focus', handleResume);
+    window.addEventListener('online', handleResume);
+    window.addEventListener('pageshow', handleResume);
+    tgWebApp?.onEvent?.('activated', handleResume);
 
     return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityOrOnline);
-      window.removeEventListener('online', handleVisibilityOrOnline);
+      mountedRef.current = false;
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('focus', handleResume);
+      window.removeEventListener('online', handleResume);
+      window.removeEventListener('pageshow', handleResume);
+      tgWebApp?.offEvent?.('activated', handleResume);
       clearRefreshFeedbackTimer();
       abortRef.current?.abort();
+      probeAbortRef.current?.abort();
       client.stop();
       wsClientRef.current = null;
     };
   }, [applyFullPayload, applyLivePayload, clearRefreshFeedbackTimer, probeUnauthorizedDetail]);
 
-  // Push account/filter changes immediately over WS (or REST when in fallback)
-  const isFirstFilterEffectRef = useRef(true);
+  // Push account/filter changes immediately over WS (or REST only when in fallback mode)
+  const filterKey = JSON.stringify({ account, equityDays, historyResult, historyPage });
+  const prevFilterKeyRef = useRef<string>(filterKey);
+
   useEffect(() => {
-    if (isFirstFilterEffectRef.current) {
-      isFirstFilterEffectRef.current = false;
+    if (prevFilterKeyRef.current === filterKey) {
       return;
     }
+    prevFilterKeyRef.current = filterKey;
+
     const client = wsClientRef.current;
     const sent = client?.updateSubscription(paramsRef.current) ?? false;
-    if (!sent && errorStatusRef.current !== 401 && errorStatusRef.current !== 403) {
+    if (
+      !sent &&
+      connectionStatusRef.current === 'fallback' &&
+      errorStatusRef.current !== 401 &&
+      errorStatusRef.current !== 403
+    ) {
       void loadAllRest(true);
     }
-  }, [account, equityDays, historyResult, historyPage, loadAllRest]);
+  }, [filterKey, loadAllRest]);
 
   // Quiet REST fallback polling when WS is temporarily unavailable
   useEffect(() => {
@@ -323,8 +397,13 @@ export function useDashboardData(): DashboardDataState {
       return;
     }
 
-    void loadAllRest(hasLoadedOnceRef.current);
+    if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+      void loadAllRest(hasLoadedOnceRef.current);
+    }
     const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
       if (errorStatusRef.current === 401 || errorStatusRef.current === 403) {
         return;
       }
@@ -351,9 +430,9 @@ export function useDashboardData(): DashboardDataState {
     }
 
     const wasAuthError = errorStatusRef.current === 401 || errorStatusRef.current === 403;
-    await loadAllRest(false);
-    if (client) {
-      client.reconnectNow(wasAuthError);
+    const ok = await loadAllRest(false);
+    if (client && errorStatusRef.current !== 401 && errorStatusRef.current !== 403) {
+      client.reconnectNow(wasAuthError && ok);
     }
   }, [clearRefreshFeedbackTimer, loadAllRest]);
 
@@ -379,7 +458,6 @@ export function useDashboardData(): DashboardDataState {
     error,
     errorStatus,
     connectionStatus,
-    lastUpdatedAt,
     refresh,
   };
 }

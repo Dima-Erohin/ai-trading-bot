@@ -36,23 +36,79 @@ function formatAxisDate(iso: string): string {
   )}`;
 }
 
+function formatTooltipUsd(value: unknown): string {
+  if (value === null || value === undefined || value === '') {
+    return '—';
+  }
+  const num = Number(value);
+  return Number.isFinite(num) ? formatUsd(num) : '—';
+}
+
+function pluralizeSnapshots(count: number): string {
+  const mod100 = Math.abs(count) % 100;
+  const mod10 = mod100 % 10;
+  if (mod100 >= 11 && mod100 <= 19) return `${count} снимков`;
+  if (mod10 === 1) return `${count} снимок`;
+  if (mod10 >= 2 && mod10 <= 4) return `${count} снимка`;
+  return `${count} снимков`;
+}
+
 export function EquityChart({ account, days, onDaysChange, equity }: EquityChartProps) {
   const uid = useId().replace(/:/g, '');
   const bundle = useMemo(() => getActiveEquityBundle(equity, account), [equity, account]);
-  const isMultiProfile = account === 'all' && bundle.seriesKeys.length > 1;
-  const chartData = isMultiProfile ? equity?.combined ?? [] : bundle.points;
+  const combinedRows = useMemo(
+    () => (equity?.combined ?? []).filter((pt) => Number.isFinite(Number(pt.total_equity))),
+    [equity?.combined],
+  );
+  const isMultiProfile = bundle.isCombined;
+  const chartData = isMultiProfile ? combinedRows : bundle.points;
   const latestPoint = bundle.points[bundle.latestIndex] ?? null;
   const isSparse = chartData.length > 0 && chartData.length <= 2;
 
-  // Safe Y-axis domain even when there are only 1–2 identical equity snapshots
+  // Safe Y-axis domain covering ALL plotted series (including individual account lines in multi-profile mode)
   const yDomain = useMemo<[number | 'auto', number | 'auto']>(() => {
-    if (bundle.points.length === 0) return ['auto', 'auto'];
-    if (bundle.maxValue - bundle.minValue < 1) {
-      const pad = Math.max(Math.abs(bundle.maxValue) * 0.01, 50);
-      return [Math.floor(bundle.minValue - pad), Math.ceil(bundle.maxValue + pad)];
+    if (chartData.length === 0) return ['auto', 'auto'];
+
+    let minVal = Number.POSITIVE_INFINITY;
+    let maxVal = Number.NEGATIVE_INFINITY;
+
+    if (isMultiProfile) {
+      const keys = ['total_equity', ...bundle.seriesKeys];
+      for (const row of combinedRows) {
+        for (const key of keys) {
+          const raw = row[key];
+          if (raw === null || raw === undefined || raw === '') continue;
+          const num = Number(raw);
+          if (Number.isFinite(num)) {
+            if (num < minVal) minVal = num;
+            if (num > maxVal) maxVal = num;
+          }
+        }
+      }
+    } else {
+      for (const pt of bundle.points) {
+        if (Number.isFinite(pt.equity)) {
+          if (pt.equity < minVal) minVal = pt.equity;
+          if (pt.equity > maxVal) maxVal = pt.equity;
+        }
+        if (pt.balance !== null && Number.isFinite(pt.balance)) {
+          if (pt.balance < minVal) minVal = pt.balance;
+          if (pt.balance > maxVal) maxVal = pt.balance;
+        }
+      }
     }
-    return ['auto', 'auto'];
-  }, [bundle.points.length, bundle.minValue, bundle.maxValue]);
+
+    if (!Number.isFinite(minVal) || !Number.isFinite(maxVal)) {
+      return ['auto', 'auto'];
+    }
+    const span = maxVal - minVal;
+    if (span < 1) {
+      const pad = Math.max(Math.abs(maxVal) * 0.01, 50);
+      return [Math.floor(minVal - pad), Math.ceil(maxVal + pad)];
+    }
+    const pad = Math.max(span * 0.06, 10);
+    return [Math.floor(minVal - pad), Math.ceil(maxVal + pad)];
+  }, [chartData.length, isMultiProfile, bundle.seriesKeys, bundle.points, combinedRows]);
 
   const sparseDot = isSparse
     ? { r: 3.5, fill: '#ffffff', stroke: '#08080a', strokeWidth: 1.5 }
@@ -85,7 +141,7 @@ export function EquityChart({ account, days, onDaysChange, equity }: EquityChart
             {latestPoint
               ? `${latestPoint.fullUtc}${
                   isSparse
-                    ? ` · ${chartData.length} снимок (накопление)`
+                    ? ` · ${pluralizeSnapshots(chartData.length)} (накопление)`
                     : isMultiProfile
                       ? ' · Сравнение профилей MT5'
                       : latestPoint.balance !== null
@@ -158,7 +214,7 @@ export function EquityChart({ account, days, onDaysChange, equity }: EquityChart
                         : `${d.toISOString().replace('T', ' ').slice(0, 16)} UTC`;
                     }}
                     formatter={(value: unknown, name: string) => [
-                      formatUsd(Number(value)),
+                      formatTooltipUsd(value),
                       name === 'total_equity' ? 'Total Equity' : name,
                     ]}
                     contentStyle={{
@@ -227,7 +283,7 @@ export function EquityChart({ account, days, onDaysChange, equity }: EquityChart
                       payload?.[0]?.payload?.fullUtc ? String(payload[0].payload.fullUtc) : ''
                     }
                     formatter={(value: unknown, name: string) => [
-                      formatUsd(Number(value)),
+                      formatTooltipUsd(value),
                       name === 'equity' ? 'Эквити' : 'Баланс',
                     ]}
                     contentStyle={{

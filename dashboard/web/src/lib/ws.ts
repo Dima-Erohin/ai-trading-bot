@@ -20,15 +20,30 @@ export interface WsSubscriptionParams {
 
 export interface DashboardWsCallbacks {
   onStatusChange: (status: ConnectionStatus) => void;
-  onSnapshot: (data: WsFullDataPayload, serverTime: string, me?: MeResponse) => void;
-  onLive: (data: WsLiveDataPayload, serverTime: string) => void;
-  onDbUpdate: (data: WsFullDataPayload, serverTime: string, me?: MeResponse) => void;
+  onSnapshot: (
+    data: WsFullDataPayload,
+    serverTime: string,
+    me?: MeResponse,
+    account?: string,
+  ) => void;
+  onLive: (data: WsLiveDataPayload, serverTime: string, account?: string) => void;
+  onDbUpdate: (
+    data: WsFullDataPayload,
+    serverTime: string,
+    me?: MeResponse,
+    account?: string,
+  ) => void;
   onUnauthorized: (reason: string, closeCode?: number) => void;
 }
 
 const BACKOFF_DELAYS_MS = [1_000, 2_000, 5_000, 10_000] as const;
 const WS_CLOSE_UNAUTHORIZED = 4001;
 const WS_CLOSE_ACCESS_REVOKED = 4003;
+const HEARTBEAT_SILENCE_MS = 40_000;
+const HANDSHAKE_TIMEOUT_MS = 8_000;
+const PROBE_TIMEOUT_MS = 3_500;
+const STALE_ACTIVITY_MS = 15_000;
+const PROBE_DEBOUNCE_MS = 1_500;
 
 export function buildDashboardWsUrl(): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -38,7 +53,12 @@ export function buildDashboardWsUrl(): string {
 export class DashboardWsClient {
   private ws: WebSocket | null = null;
   private reconnectTimer: number | null = null;
+  private heartbeatTimer: number | null = null;
+  private handshakeTimer: number | null = null;
+  private probeTimer: number | null = null;
   private reconnectAttempt = 0;
+  private lastActivityAt = 0;
+  private lastProbeCompletedAt = 0;
   private isAuthenticated = false;
   private hasEverConnected = false;
   private closedManually = false;
@@ -112,10 +132,67 @@ export class DashboardWsClient {
     if (this.authRejected) {
       return;
     }
-    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+    if (
+      this.ws &&
+      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
+    ) {
       return;
     }
     this.clearReconnectTimer();
+    this.reconnectAttempt = 0;
+    this.connect();
+  }
+
+  public probeOrReconnect(): void {
+    if (this.closedManually || this.authRejected) {
+      return;
+    }
+    if (
+      !this.ws ||
+      this.ws.readyState === WebSocket.CLOSED ||
+      this.ws.readyState === WebSocket.CLOSING
+    ) {
+      this.reconnectNow(false);
+      return;
+    }
+    if (this.ws.readyState === WebSocket.CONNECTING || !this.isAuthenticated) {
+      // Handshake timeout guards stalled CONNECTING / auth sockets
+      return;
+    }
+
+    if (this.probeTimer !== null) {
+      return;
+    }
+
+    const now = Date.now();
+    const isStale = now - this.lastActivityAt > STALE_ACTIVITY_MS;
+    if (!isStale && now - this.lastProbeCompletedAt < PROBE_DEBOUNCE_MS) {
+      return;
+    }
+
+    const socket = this.ws;
+    const sent = this.sendJson({ type: 'ping' });
+    if (!sent) {
+      this.forceReconnectImmediate();
+      return;
+    }
+
+    this.probeTimer = window.setTimeout(() => {
+      this.probeTimer = null;
+      if (this.ws !== socket || this.closedManually || this.authRejected) {
+        return;
+      }
+      this.forceReconnectImmediate();
+    }, PROBE_TIMEOUT_MS);
+  }
+
+  private forceReconnectImmediate(): void {
+    if (this.closedManually || this.authRejected) {
+      return;
+    }
+    this.clearReconnectTimer();
+    this.closeSocket();
+    this.isAuthenticated = false;
     this.reconnectAttempt = 0;
     this.connect();
   }
@@ -143,11 +220,14 @@ export class DashboardWsClient {
     }
 
     this.ws = socket;
+    this.startHandshakeTimeout(socket);
 
     socket.onopen = () => {
       if (this.ws !== socket) {
         return;
       }
+      this.lastActivityAt = Date.now();
+      this.resetHeartbeatWatchdog(socket);
       this.sendJson({
         type: 'auth',
         init_data: getInitData(),
@@ -164,40 +244,79 @@ export class DashboardWsClient {
       if (this.ws !== socket || typeof event.data !== 'string') {
         return;
       }
+      this.lastActivityAt = Date.now();
+      this.resetHeartbeatWatchdog(socket);
+
+      const hadPendingProbe = this.probeTimer !== null;
+      if (hadPendingProbe) {
+        this.clearProbeTimer();
+        this.lastProbeCompletedAt = Date.now();
+      }
+
       let msg: WsServerMessage;
       try {
         msg = JSON.parse(event.data) as WsServerMessage;
       } catch {
+        if (hadPendingProbe) {
+          this.requestRefresh();
+        }
         return;
       }
       if (!msg || typeof msg !== 'object') {
+        if (hadPendingProbe) {
+          this.requestRefresh();
+        }
         return;
       }
 
       if (msg.type === 'ping') {
         this.sendJson({ type: 'pong' });
+        if (hadPendingProbe) {
+          this.requestRefresh();
+        }
         return;
       }
       if (msg.type === 'pong') {
+        if (hadPendingProbe) {
+          this.requestRefresh();
+        }
         return;
       }
 
       if (msg.type === 'snapshot') {
+        this.clearHandshakeTimer();
         this.isAuthenticated = true;
         this.hasEverConnected = true;
         this.reconnectAttempt = 0;
         this.callbacks.onStatusChange('live');
-        this.callbacks.onSnapshot(msg.data, msg.server_time, msg.me);
+
+        if (msg.account && msg.account !== this.params.account) {
+          // User switched accounts while auth/snapshot was in flight; re-subscribe cleanly
+          this.updateSubscription(this.params);
+          return;
+        }
+        this.callbacks.onSnapshot(msg.data, msg.server_time, msg.me, msg.account);
         return;
       }
 
       if (msg.type === 'live') {
-        this.callbacks.onLive(msg.data, msg.server_time);
+        if (!msg.account || msg.account === this.params.account) {
+          this.callbacks.onLive(msg.data, msg.server_time, msg.account);
+        }
+        if (hadPendingProbe) {
+          this.requestRefresh();
+        }
         return;
       }
 
       if (msg.type === 'db_update') {
-        this.callbacks.onDbUpdate(msg.data, msg.server_time, msg.me);
+        if (msg.account && msg.account !== this.params.account) {
+          if (hadPendingProbe) {
+            this.requestRefresh();
+          }
+          return;
+        }
+        this.callbacks.onDbUpdate(msg.data, msg.server_time, msg.me, msg.account);
       }
     };
 
@@ -211,6 +330,7 @@ export class DashboardWsClient {
       }
       this.ws = null;
       this.isAuthenticated = false;
+      this.clearSocketTimers();
 
       if (this.closedManually) {
         return;
@@ -221,7 +341,8 @@ export class DashboardWsClient {
         this.clearReconnectTimer();
         this.callbacks.onStatusChange('fallback');
         this.callbacks.onUnauthorized(
-          event.reason || (event.code === WS_CLOSE_ACCESS_REVOKED ? 'Access revoked' : 'Unauthorized'),
+          event.reason ||
+            (event.code === WS_CLOSE_ACCESS_REVOKED ? 'Access revoked' : 'Unauthorized'),
           event.code,
         );
         return;
@@ -229,6 +350,30 @@ export class DashboardWsClient {
 
       this.scheduleReconnect();
     };
+  }
+
+  private startHandshakeTimeout(socket: WebSocket): void {
+    this.clearHandshakeTimer();
+    this.handshakeTimer = window.setTimeout(() => {
+      this.handshakeTimer = null;
+      if (this.ws !== socket || this.closedManually || this.authRejected || this.isAuthenticated) {
+        return;
+      }
+      this.closeSocket();
+      this.isAuthenticated = false;
+      this.scheduleReconnect();
+    }, HANDSHAKE_TIMEOUT_MS);
+  }
+
+  private resetHeartbeatWatchdog(socket: WebSocket): void {
+    this.clearHeartbeatTimer();
+    this.heartbeatTimer = window.setTimeout(() => {
+      this.heartbeatTimer = null;
+      if (this.ws !== socket || this.closedManually || this.authRejected) {
+        return;
+      }
+      this.forceReconnectImmediate();
+    }, HEARTBEAT_SILENCE_MS);
   }
 
   private scheduleReconnect(): void {
@@ -271,7 +416,35 @@ export class DashboardWsClient {
     }
   }
 
+  private clearHeartbeatTimer(): void {
+    if (this.heartbeatTimer !== null) {
+      window.clearTimeout(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  private clearHandshakeTimer(): void {
+    if (this.handshakeTimer !== null) {
+      window.clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
+  }
+
+  private clearProbeTimer(): void {
+    if (this.probeTimer !== null) {
+      window.clearTimeout(this.probeTimer);
+      this.probeTimer = null;
+    }
+  }
+
+  private clearSocketTimers(): void {
+    this.clearHeartbeatTimer();
+    this.clearHandshakeTimer();
+    this.clearProbeTimer();
+  }
+
   private closeSocket(): void {
+    this.clearSocketTimers();
     if (!this.ws) {
       return;
     }

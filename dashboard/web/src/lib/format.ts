@@ -1,5 +1,5 @@
 export function formatUsd(value: number | null | undefined, signed = false): string {
-  if (value === null || value === undefined || Number.isNaN(value)) {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
     return '—';
   }
   const abs = Math.abs(value).toLocaleString('en-US', {
@@ -16,7 +16,7 @@ export function formatUsd(value: number | null | undefined, signed = false): str
 }
 
 export function formatR(value: number | null | undefined): string {
-  if (value === null || value === undefined || Number.isNaN(value)) {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
     return '—';
   }
   const sign = value > 0 ? '+' : '';
@@ -24,7 +24,7 @@ export function formatR(value: number | null | undefined): string {
 }
 
 export function formatPrice(value: number | null | undefined): string {
-  if (value === null || value === undefined || Number.isNaN(value)) {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
     return '—';
   }
   const abs = Math.abs(value);
@@ -45,7 +45,7 @@ export function formatShortUtc(iso: string | null | undefined): string {
 }
 
 export function formatAge(ageSec: number | null | undefined): string {
-  if (ageSec === null || ageSec === undefined || Number.isNaN(ageSec)) {
+  if (ageSec === null || ageSec === undefined || !Number.isFinite(ageSec)) {
     return '—';
   }
   const s = Math.max(0, Math.round(ageSec));
@@ -59,11 +59,4 @@ export function formatAge(ageSec: number | null | undefined): string {
   }
   const h = Math.floor(m / 60);
   return `${h}ч ${m % 60}м назад`;
-}
-
-export function pnlToneClass(value: number | null | undefined): string {
-  if (value === null || value === undefined || value === 0) {
-    return 'text-slate-600';
-  }
-  return value > 0 ? 'text-emerald-600' : 'text-rose-600';
 }

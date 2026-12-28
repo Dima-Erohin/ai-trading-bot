@@ -10,7 +10,6 @@ import type {
 export interface AccountCardModel {
   id: AccountFilterValue;
   title: string;
-  subtitle: string;
   riskTag: string;
   balance: number | null;
   equity: number | null;
@@ -55,9 +54,9 @@ export interface AccountMetricsSummary {
   totalR: number | null;
   totalUsd: number | null;
   profitFactorDisplay: string;
-  maxDrawdownR: number;
-  maxDrawdownPct: number;
-  maxDrawdownUsd: number;
+  maxDrawdownR: number | null;
+  maxDrawdownPct: number | null;
+  maxDrawdownUsd: number | null;
   avgSpreadDisplay: string;
   totalCommission: number | null;
 }
@@ -106,7 +105,6 @@ export function buildAccountCards(
 ): AccountCardModel[] {
   const accounts = overview?.accounts ?? [];
   const totals = overview?.totals;
-  const connectedCount = accounts.filter((a) => a.mt5_connected && a.status === 'ok').length;
   const effectiveAllStats = cachedAllStats ?? (stats?.account === 'all' ? stats : null);
 
   const totalTone: 'online' | 'degraded' | 'offline' =
@@ -119,10 +117,6 @@ export function buildAccountCards(
   const totalCard: AccountCardModel = {
     id: 'all',
     title: 'QWESER TOTAL',
-    subtitle:
-      accounts.length > 0
-        ? `${accounts.length} профиля · ${connectedCount}/${accounts.length} онлайн`
-        : 'Сводный портфель',
     riskTag: 'ALL',
     balance: safeNullableFinite(totals?.balance),
     equity: safeNullableFinite(totals?.equity),
@@ -157,7 +151,6 @@ export function buildAccountCards(
     return {
       id: acc.account,
       title: broker ? `${labelBase} · ${broker}` : labelBase,
-      subtitle: acc.server ?? labelBase,
       riskTag: deriveRiskTag(acc.account),
       balance: safeNullableFinite(acc.balance),
       equity: safeNullableFinite(acc.equity),
@@ -183,6 +176,7 @@ export function getAccountMetrics(
     account !== 'all' ? overview?.accounts.find((a) => a.account === account) ?? null : null;
 
   const summary = stats?.summary ?? null;
+  const hasStats = summary !== null;
   const tradesCount = safeFinite(summary?.trades_count, 0);
   const wins = safeFinite(summary?.wins, 0);
   const losses = safeFinite(summary?.losses, 0);
@@ -219,14 +213,14 @@ export function getAccountMetrics(
     wins,
     losses,
     winrateDisplay,
-    totalR: tradesCount > 0 ? safeNullableFinite(summary?.total_r) : 0,
-    totalUsd: tradesCount > 0 ? safeNullableFinite(summary?.total_usd) : 0,
+    totalR: !hasStats ? null : tradesCount > 0 ? safeNullableFinite(summary?.total_r) : 0,
+    totalUsd: !hasStats ? null : tradesCount > 0 ? safeNullableFinite(summary?.total_usd) : 0,
     profitFactorDisplay,
-    maxDrawdownR: safeFinite(summary?.max_drawdown_r, 0),
-    maxDrawdownPct: safeFinite(summary?.max_drawdown_pct, 0),
-    maxDrawdownUsd: safeFinite(summary?.max_drawdown_usd, 0),
+    maxDrawdownR: hasStats ? safeNullableFinite(summary?.max_drawdown_r) : null,
+    maxDrawdownPct: hasStats ? safeNullableFinite(summary?.max_drawdown_pct) : null,
+    maxDrawdownUsd: hasStats ? safeNullableFinite(summary?.max_drawdown_usd) : null,
     avgSpreadDisplay,
-    totalCommission: summary ? safeNullableFinite(summary.total_commission) : null,
+    totalCommission: hasStats ? safeNullableFinite(summary?.total_commission) : null,
   };
 }
 
@@ -249,21 +243,22 @@ export function getActiveEquityBundle(
   account: AccountFilterValue,
 ): ActiveEquityBundle {
   const seriesKeys = Object.keys(equity?.series ?? {});
-  const isCombined = account === 'all' && seriesKeys.length > 1;
+  const validCombined = (equity?.combined ?? []).filter((pt) =>
+    Number.isFinite(Number(pt.total_equity)),
+  );
+  const isCombined = account === 'all' && seriesKeys.length > 1 && validCombined.length > 0;
 
   let points: NormalizedEquityPoint[] = [];
 
-  if (isCombined && equity?.combined?.length) {
-    points = equity.combined
-      .map((pt, idx) => ({
-        index: idx,
-        timestamp: pt.timestamp_utc,
-        shortDate: formatUtcShortDate(pt.timestamp_utc),
-        fullUtc: formatUtcFull(pt.timestamp_utc),
-        equity: Number(pt.total_equity),
-        balance: null,
-      }))
-      .filter((pt) => Number.isFinite(pt.equity));
+  if (isCombined) {
+    points = validCombined.map((pt, idx) => ({
+      index: idx,
+      timestamp: pt.timestamp_utc,
+      shortDate: formatUtcShortDate(pt.timestamp_utc),
+      fullUtc: formatUtcFull(pt.timestamp_utc),
+      equity: Number(pt.total_equity),
+      balance: null,
+    }));
   } else {
     const key = account !== 'all' ? account : seriesKeys[0];
     const raw = key ? equity?.series?.[key] ?? [] : [];
