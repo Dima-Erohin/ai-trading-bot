@@ -54,7 +54,7 @@ WS_KEEPALIVE_INTERVAL_SEC = 25.0
 WS_CLOSE_UNAUTHORIZED = 4001
 WS_CLOSE_ACCESS_REVOKED = 4003
 
-INVITE_SHARE_TEXT = "Приглашаю тебя в дашборд Kronos! Перейди по ссылке и нажми Start:"
+INVITE_SHARE_TEXT = "Приглашаю в дашборд Kronos — перейди по ссылке выше и нажми Start"
 
 
 class _WsSessionHandle:

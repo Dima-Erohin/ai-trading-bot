@@ -829,7 +829,8 @@ def test_rbac_access_endpoints_and_ws_4003_on_user_removal(
     assert r_inv.status_code == 200
     inv_body = r_inv.json()
     assert inv_body["url"].startswith("https://t.me/kronos_bot?start=inv_")
-    assert inv_body["share_text"]
+    assert inv_body["share_text"] == "Приглашаю в дашборд Kronos — перейди по ссылке выше и нажми Start"
+    assert not inv_body["share_text"].endswith(":")
     assert client.delete(f"/api/access/invites/{inv_body['token']}", headers=adm_headers).status_code == 200
 
     # Admin toggles can_view_tech flag on viewer -> viewer can now access /api/events
