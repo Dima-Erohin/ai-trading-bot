@@ -73,13 +73,13 @@ function safeNullableFinite(value: unknown): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-function deriveBrokerName(account: AccountOverview): string {
+function deriveBrokerName(account: AccountOverview): string | null {
   const srv = (account.server ?? '').toLowerCase();
   if (srv.includes('pepperstone')) return 'PEPPERSTONE';
   if (srv.includes('fxpro')) return 'FXPRO';
   if (srv.includes('icmarkets') || srv.includes('ic markets')) return 'IC MARKETS';
   if (account.server && account.server.trim()) return account.server.trim().toUpperCase();
-  return account.account.toUpperCase();
+  return null;
 }
 
 function deriveRiskTag(accountKey: string): string {
@@ -156,8 +156,8 @@ export function buildAccountCards(
 
     return {
       id: acc.account,
-      title: `${labelBase} · ${broker}`,
-      subtitle: acc.server ?? acc.account,
+      title: broker ? `${labelBase} · ${broker}` : labelBase,
+      subtitle: acc.server ?? labelBase,
       riskTag: deriveRiskTag(acc.account),
       balance: safeNullableFinite(acc.balance),
       equity: safeNullableFinite(acc.equity),

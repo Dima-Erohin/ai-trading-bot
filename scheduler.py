@@ -1615,9 +1615,14 @@ class AutonomousRunner:
         """
         Отслеживает переходы состояния моста каждого профиля (ok <-> degraded) с антиспамом:
         алерт в Telegram уходит строго 1 раз при переходе, без дублей на следующих тиках.
+        Технические алерты мостов отправляются только пользователям с `can_view_tech=True`.
         """
         now = _normalize_utc(now_utc)
-        send_fn = getattr(self._telegram, "send_message", None) if self._telegram is not None else None
+        send_fn = (
+            (getattr(self._telegram, "send_tech_message", None) or getattr(self._telegram, "send_message", None))
+            if self._telegram is not None
+            else None
+        )
 
         for idx, acc in enumerate(self._account_runtimes):
             hb_status, mt5_conn = self._compute_account_hb_status(acc)
@@ -1723,7 +1728,11 @@ class AutonomousRunner:
                 except Exception:
                     pass
 
-        send_fn = getattr(self._telegram, "send_message", None) if self._telegram is not None else None
+        send_fn = (
+            (getattr(self._telegram, "send_tech_message", None) or getattr(self._telegram, "send_message", None))
+            if self._telegram is not None
+            else None
+        )
         if not callable(send_fn):
             return False
 
@@ -2183,24 +2192,26 @@ class AutonomousRunner:
         except Exception:
             pass
 
-        # Отправляем краткую сводку скана на телефон (чтобы всегда видеть, что скан прошёл успешно)
+        # Отправляем краткую сводку скана только пользователям с can_view_tech=True
         if self._telegram is not None and isinstance(scan_result, dict):
-            actionable = int(scan_result.get("actionable_signals_count", 0) or 0)
-            waiting = int(scan_result.get("waiting_signals_count", 0) or 0)
-            scanned = int(scan_result.get("scanned_pairs_count", 0) or 0)
-            elapsed = scan_result.get("elapsed_seconds", "?")
-            gpu_tag = scan_result.get("gpu")
-            tg_msg = scan_result.get("telegram_message")
-            if tg_msg and (actionable > 0 or waiting > 0):
-                self._telegram.send_message(str(tg_msg), parse_mode="HTML")
-            else:
-                gpu_part = f" | GPU: <code>{html.escape(str(gpu_tag))}</code>" if gpu_tag else ""
-                acc_part = f" | Счета: <b>{len(self._account_runtimes)}</b>" if multi else ""
-                self._telegram.send_message(
-                    f"📡 <b>AI-скан завершён</b> ({html.escape(str(elapsed))}с{gpu_part}{acc_part})\n"
-                    f"Проверено пар: <b>{scanned}</b> | Входы: <b>{actionable}</b> | Лимитки: <b>{waiting}</b>",
-                    parse_mode="HTML",
-                )
+            tech_send = getattr(self._telegram, "send_tech_message", None) or getattr(self._telegram, "send_message", None)
+            if callable(tech_send):
+                actionable = int(scan_result.get("actionable_signals_count", 0) or 0)
+                waiting = int(scan_result.get("waiting_signals_count", 0) or 0)
+                scanned = int(scan_result.get("scanned_pairs_count", 0) or 0)
+                elapsed = scan_result.get("elapsed_seconds", "?")
+                gpu_tag = scan_result.get("gpu")
+                tg_msg = scan_result.get("telegram_message")
+                if tg_msg and (actionable > 0 or waiting > 0):
+                    tech_send(str(tg_msg), parse_mode="HTML")
+                else:
+                    gpu_part = f" | GPU: <code>{html.escape(str(gpu_tag))}</code>" if gpu_tag else ""
+                    acc_part = f" | Счета: <b>{len(self._account_runtimes)}</b>" if multi else ""
+                    tech_send(
+                        f"📡 <b>AI-скан завершён</b> ({html.escape(str(elapsed))}с{gpu_part}{acc_part})\n"
+                        f"Проверено пар: <b>{scanned}</b> | Входы: <b>{actionable}</b> | Лимитки: <b>{waiting}</b>",
+                        parse_mode="HTML",
+                    )
 
         return {
             "scan": scan_result,
@@ -2326,7 +2337,8 @@ class AutonomousRunner:
                 else:
                     raw_mode = f"Local Kronos ({self.broker_type})"
                 mode_label = html.escape(raw_mode)
-                self._telegram.send_message(
+                startup_send = getattr(self._telegram, "send_tech_message", None) or self._telegram.send_message
+                startup_send(
                     f"🚀 <b>Kronos Autonomous Trader запущен</b>\n"
                     f"⚙️ Режим AI: <code>{mode_label}</code>\n"
                     f"🏦 Брокер: <code>{html.escape(self.broker_type.upper())}</code>\n"

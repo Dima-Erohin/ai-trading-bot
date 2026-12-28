@@ -7,12 +7,25 @@ import re
 import threading
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, Callable, Dict, List, Optional, Set, Union
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, Union
 
 import requests
 
 from data_provider import DataProvider
 from market_regime import get_market_session
+from user_store import (
+    DEFAULT_BOT_COMMANDS,
+    GRANULAR_FLAGS,
+    ROLE_ADMIN,
+    ROLE_SUPER_ADMIN,
+    ROLE_VIEWER,
+    AccessError,
+    UserStore,
+    build_telegram_commands_for_user,
+    get_effective_permissions,
+    parse_telegram_id,
+)
 
 logger = logging.getLogger("TelegramController")
 
@@ -163,6 +176,9 @@ class TelegramController:
         poll_timeout: int = 20,
         poll_interval: float = 1.5,
         retry_backoff_sec: float = 0.75,
+        user_store: Optional[UserStore] = None,
+        users_db_path: Optional[Union[str, Path]] = None,
+        bot_username: Optional[str] = None,
     ):
         raw_token = bot_token if bot_token is not None else os.getenv("TELEGRAM_BOT_TOKEN", "")
         raw_chat_id = chat_id if chat_id is not None else os.getenv("TELEGRAM_CHAT_ID", "")
@@ -200,6 +216,14 @@ class TelegramController:
         self.retry_backoff_sec = float(retry_backoff_sec)
         self.close_all_timeout_sec = float(os.getenv("TELEGRAM_CLOSE_ALL_TIMEOUT_SEC", "20.0") or "20.0")
 
+        # Multi-user RBAC store (`reports/users.db`)
+        raw_bot_uname = bot_username if bot_username is not None else os.getenv("TELEGRAM_BOT_USERNAME", "")
+        self._bot_username: Optional[str] = str(raw_bot_uname or "").strip().lstrip("@") or None
+        self.user_store: Optional[UserStore] = self._init_user_store(
+            explicit_store=user_store,
+            explicit_path=users_db_path,
+        )
+
         # Раздельные HTTP-сессии для потокобезопасности (outbound alerts vs background polling)
         self._send_session = requests.Session()
         self._send_lock = threading.Lock()
@@ -216,6 +240,41 @@ class TelegramController:
                 "TelegramController запущен в offline/no-op режиме "
                 "(TELEGRAM_BOT_TOKEN или TELEGRAM_CHAT_ID не заданы)."
             )
+
+    def _init_user_store(
+        self,
+        explicit_store: Optional[UserStore],
+        explicit_path: Optional[Union[str, Path]],
+    ) -> Optional[UserStore]:
+        if explicit_store is not None:
+            sa_id = parse_telegram_id(self.chat_id)
+            if sa_id is not None and sa_id > 0:
+                explicit_store.ensure_super_admin(sa_id)
+            return explicit_store
+
+        resolved_path: Optional[Path] = None
+        if explicit_path is not None and str(explicit_path).strip():
+            resolved_path = Path(explicit_path)
+        elif os.getenv("USERS_DB_PATH", "").strip():
+            resolved_path = Path(os.getenv("USERS_DB_PATH", "").strip())
+        elif self.db is not None and getattr(self.db, "db_path", None):
+            resolved_path = Path(str(self.db.db_path)).resolve().parent / "users.db"
+        elif os.getenv("REPORTS_DIR", "").strip():
+            resolved_path = Path(os.getenv("REPORTS_DIR", "").strip()) / "users.db"
+        elif self.enabled or self.chat_id:
+            resolved_path = Path(__file__).resolve().parent / "reports" / "users.db"
+        else:
+            return None
+
+        sa_id = parse_telegram_id(self.chat_id)
+        store = UserStore(
+            db_path=resolved_path,
+            super_admin_id=sa_id if (sa_id is not None and sa_id > 0) else None,
+            auto_seed_env=False,
+        )
+        if sa_id is None or sa_id <= 0:
+            store.seed_from_env(chat_id=self.chat_id, allowed_user_ids=self.allowed_user_ids)
+        return store
 
     def _mask_secrets(self, text: Any) -> str:
         s = str(text)
@@ -244,20 +303,81 @@ class TelegramController:
             except Exception as exc:
                 logger.debug("Could not persist tg_update_offset: %s", exc)
 
+    def _resolve_actor_id(
+        self,
+        chat_id: Union[str, int, None],
+        user_id: Union[str, int, None] = None,
+    ) -> Optional[int]:
+        uid = parse_telegram_id(user_id)
+        if uid is not None:
+            return uid
+        return parse_telegram_id(chat_id)
+
+    def _get_actor(
+        self,
+        chat_id: Union[str, int, None],
+        user_id: Union[str, int, None] = None,
+        touch: bool = False,
+        username: Optional[str] = None,
+        first_name: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        actor_id = self._resolve_actor_id(chat_id=chat_id, user_id=user_id)
+        if actor_id is None:
+            return None
+        if self.user_store is not None:
+            user = self.user_store.get_user(actor_id)
+            if user is None:
+                return None
+            if touch:
+                updated = self.user_store.touch_user(actor_id, username=username, first_name=first_name)
+                if updated is not None:
+                    return updated
+            return user
+        # Fallback when running without UserStore (e.g., fully offline unit test)
+        if self.chat_id and str(chat_id).strip() == self.chat_id:
+            if not self.allowed_user_ids or (user_id is not None and str(user_id).strip() in self.allowed_user_ids):
+                return {
+                    "user_id": actor_id,
+                    "username": username,
+                    "first_name": first_name,
+                    "role": ROLE_SUPER_ADMIN,
+                    "permissions": get_effective_permissions({"role": ROLE_SUPER_ADMIN}),
+                }
+        return None
+
     def is_authorized(
         self,
         chat_id: Union[str, int, None],
         user_id: Union[str, int, None] = None,
     ) -> bool:
-        """Strictly verify chat_id and (if configured) sender user_id."""
-        if not self.chat_id or chat_id is None:
-            return False
-        if str(chat_id).strip() != self.chat_id:
-            return False
-        if self.allowed_user_ids:
-            if user_id is None or str(user_id).strip() not in self.allowed_user_ids:
-                return False
-        return True
+        """Check whether sender is a registered user in `users.db` (or legacy fallback)."""
+        return self._get_actor(chat_id=chat_id, user_id=user_id, touch=False) is not None
+
+    def get_bot_username(self) -> Optional[str]:
+        """Resolve and cache the bot's Telegram username via `getMe`."""
+        if self._bot_username:
+            return self._bot_username
+        if not self.bot_token:
+            return None
+        url = self._api_url("getMe")
+        try:
+            with self._send_lock:
+                resp = self._send_session.get(url, timeout=self.request_timeout)
+            if not resp.ok:
+                logger.warning(
+                    "Telegram getMe failed HTTP %s: %s",
+                    resp.status_code,
+                    self._mask_secrets(resp.text[:200]),
+                )
+                return None
+            data = resp.json()
+            uname = ((data.get("result") or {}).get("username") or "").strip().lstrip("@")
+            if uname:
+                self._bot_username = uname
+                return uname
+        except Exception as exc:
+            logger.warning("Telegram getMe error: %s", self._mask_secrets(exc))
+        return None
 
     def get_command_reply_markup(self, text_or_command: str) -> Optional[Dict[str, Any]]:
         """Возвращает inline-кнопку WebApp для /status и /start, если задан DASHBOARD_URL."""
@@ -277,16 +397,100 @@ class TelegramController:
             }
         return None
 
+    def sync_user_commands(self, user_id: Union[int, str]) -> bool:
+        """
+        Устанавливает персональное меню команд (`BotCommandScopeChat`) строго по
+        эффективным правам пользователя из `users.db`.
+        """
+        if not self.bot_token:
+            return False
+        uid = parse_telegram_id(user_id)
+        if uid is None:
+            return False
+        user = self.user_store.get_user(uid) if self.user_store is not None else None
+        if user is None:
+            return self.delete_user_commands(uid)
+
+        commands = build_telegram_commands_for_user(user)
+        url = self._api_url("setMyCommands")
+        payload = {
+            "commands": commands,
+            "scope": {"type": "chat", "chat_id": uid},
+        }
+        try:
+            with self._send_lock:
+                resp = self._send_session.post(url, json=payload, timeout=self.request_timeout)
+            if not resp.ok:
+                logger.warning(
+                    "Telegram setMyCommands(chat=%s) failed HTTP %s: %s",
+                    uid,
+                    resp.status_code,
+                    self._mask_secrets(resp.text[:200]),
+                )
+                return False
+            try:
+                data = resp.json()
+            except Exception:
+                data = None
+            if isinstance(data, dict) and data.get("ok") is False:
+                logger.warning(
+                    "Telegram setMyCommands(chat=%s) rejected: %s",
+                    uid,
+                    self._mask_secrets(data.get("description") or resp.text[:200]),
+                )
+                return False
+            return True
+        except Exception as exc:
+            logger.warning("Telegram setMyCommands(chat=%s) error: %s", uid, self._mask_secrets(exc))
+            return False
+
+    def delete_user_commands(self, user_id: Union[int, str]) -> bool:
+        """Сбрасывает персональное меню команд для пользователя (`deleteMyCommands`)."""
+        if not self.bot_token:
+            return False
+        uid = parse_telegram_id(user_id)
+        if uid is None:
+            return False
+        url = self._api_url("deleteMyCommands")
+        payload = {"scope": {"type": "chat", "chat_id": uid}}
+        try:
+            with self._send_lock:
+                resp = self._send_session.post(url, json=payload, timeout=self.request_timeout)
+            if not resp.ok:
+                logger.warning(
+                    "Telegram deleteMyCommands(chat=%s) failed HTTP %s: %s",
+                    uid,
+                    resp.status_code,
+                    self._mask_secrets(resp.text[:200]),
+                )
+                return False
+            return True
+        except Exception as exc:
+            logger.warning("Telegram deleteMyCommands(chat=%s) error: %s", uid, self._mask_secrets(exc))
+            return False
+
+    def sync_all_user_commands(self) -> int:
+        """Синхронизирует персональные меню команд для всех пользователей из `users.db`."""
+        if not self.bot_token or self.user_store is None:
+            return 0
+        synced = 0
+        for user in self.user_store.list_users():
+            if self.sync_user_commands(user["user_id"]):
+                synced += 1
+        return synced
+
     def register_commands(self) -> bool:
         """
-        Регистрирует меню slash-команд в Telegram через Bot API `setMyCommands`.
+        Регистрирует минимальное глобальное меню команд (`start`, `help`) через `setMyCommands`
+        и синхронизирует персональные меню (`BotCommandScopeChat`) для всех пользователей из `users.db`.
         Ошибки сети/API не роняют бота — логируются в WARNING.
         """
         if not self.bot_token:
             return False
 
-        commands = [dict(c) for c in self.BOT_COMMANDS]
+        commands = [dict(c) for c in DEFAULT_BOT_COMMANDS]
         url = self._api_url("setMyCommands")
+        ok = False
         try:
             with self._send_lock:
                 resp = self._send_session.post(
@@ -300,41 +504,46 @@ class TelegramController:
                     resp.status_code,
                     self._mask_secrets(resp.text[:200]),
                 )
-                return False
-            try:
-                data = resp.json()
-            except Exception:
-                data = None
-            if isinstance(data, dict) and data.get("ok") is False:
-                logger.warning(
-                    "Telegram setMyCommands rejected: %s",
-                    self._mask_secrets(data.get("description") or resp.text[:200]),
-                )
-                return False
-            logger.info("Telegram bot commands registered (%d commands)", len(commands))
-            return True
+            else:
+                try:
+                    data = resp.json()
+                except Exception:
+                    data = None
+                if isinstance(data, dict) and data.get("ok") is False:
+                    logger.warning(
+                        "Telegram setMyCommands rejected: %s",
+                        self._mask_secrets(data.get("description") or resp.text[:200]),
+                    )
+                else:
+                    logger.info("Telegram bot commands registered (%d default commands)", len(commands))
+                    ok = True
         except Exception as exc:
             logger.warning("Telegram setMyCommands error: %s", self._mask_secrets(exc))
-            return False
+
+        if ok:
+            self.sync_all_user_commands()
+        return ok
 
     def send_message(
         self,
         text: str,
         parse_mode: Optional[str] = "HTML",
         reply_markup: Optional[Dict[str, Any]] = None,
+        chat_id: Optional[Union[str, int]] = None,
     ) -> bool:
         """
         Thread-safe sendMessage with HTML tag balancing, 2 retries on 429/5xx,
-        secret redaction in logs, optional inline reply_markup,
+        secret redaction in logs, optional target `chat_id` and inline `reply_markup`,
         and automatic plain-text fallback on HTML 400 parse errors.
         """
-        if not self.enabled:
+        target_chat = str(chat_id).strip() if chat_id is not None else self.chat_id
+        if not self.bot_token or not target_chat:
             logger.debug("Telegram disabled (no-op). Message skipped: %s", str(text)[:120])
             return False
 
         safe_text = _truncate_message(str(text), TELEGRAM_MAX_MESSAGE_LEN)
         payload: Dict[str, Any] = {
-            "chat_id": self.chat_id,
+            "chat_id": target_chat,
             "text": safe_text,
             "disable_web_page_preview": True,
         }
@@ -362,7 +571,7 @@ class TelegramController:
                             self._mask_secrets(resp.text[:200]),
                         )
                         plain_payload: Dict[str, Any] = {
-                            "chat_id": self.chat_id,
+                            "chat_id": target_chat,
                             "text": _strip_html(safe_text)[:TELEGRAM_MAX_MESSAGE_LEN],
                             "disable_web_page_preview": True,
                         }
@@ -426,6 +635,36 @@ class TelegramController:
 
         return False
 
+    def send_tech_message(
+        self,
+        text: str,
+        parse_mode: Optional[str] = "HTML",
+        reply_markup: Optional[Dict[str, Any]] = None,
+    ) -> bool:
+        """
+        Отправляет техническое/системное уведомление СТРОГО пользователям с `can_view_tech=True`.
+        Обычные `viewer` без `can_view_tech` никогда не получают эти сообщения.
+        """
+        recipients: List[Union[int, str]] = []
+        if self.user_store is not None:
+            tech_users = self.user_store.get_users_with_permission("can_view_tech")
+            recipients = [u["user_id"] for u in tech_users]
+        if not recipients and self.chat_id:
+            recipients = [self.chat_id]
+        if not recipients:
+            return False
+
+        any_ok = False
+        seen: Set[str] = set()
+        for target in recipients:
+            key = str(target).strip()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            if self.send_message(text, parse_mode=parse_mode, reply_markup=reply_markup, chat_id=target):
+                any_ok = True
+        return any_ok
+
     def send_error_alert(
         self,
         component: str,
@@ -434,8 +673,8 @@ class TelegramController:
         cooldown_sec: float = 300.0,
     ) -> bool:
         """
-        Отправляет пуш-уведомление об ошибке на телефон с дедупликацией (анти-спам).
-        Одинаковая ошибка по тому же компоненту не отправляется чаще 1 раза в `cooldown_sec`.
+        Отправляет пуш-уведомление об ошибке ТОЛЬКО пользователям с `can_view_tech=True`
+        с дедупликацией (анти-спам).
         """
         safe_err = self._mask_secrets(error)
         dedup_key = f"{component}:{safe_err[:120]}"
@@ -456,7 +695,7 @@ class TelegramController:
         ]
         if context:
             lines.append(f"ℹ️ <i>{_esc(self._mask_secrets(context)[:400])}</i>")
-        return self.send_message("\n".join(lines), parse_mode="HTML")
+        return self.send_tech_message("\n".join(lines), parse_mode="HTML")
 
     @staticmethod
     def format_event_alert(event: Dict[str, Any]) -> str:
@@ -582,9 +821,14 @@ class TelegramController:
 
     def send_event_alert(self, event: Dict[str, Any], account_label: Optional[str] = None) -> bool:
         """Format and send a single event alert, optionally tagged with account label (e.g. [DEMO 1%])."""
+        raw_type = str(
+            event.get("type") or event.get("event_type") or event.get("event") or "EVENT"
+        ).upper()
         msg = self.format_event_alert(event)
         if account_label:
             msg = f"🏷 <b>[{_esc(account_label)}]</b>\n{msg}"
+        if raw_type in ("ORDER_ERROR", "KILL_SWITCH"):
+            return self.send_tech_message(msg, parse_mode="HTML")
         return self.send_message(msg, parse_mode="HTML")
 
     def _select_target_accounts(self, arg: str = "") -> List[Dict[str, Any]]:
@@ -745,14 +989,14 @@ class TelegramController:
         opened = int(last_scan.get("orders_opened") or 0)
         return f"📡 Последний скан ({_esc(src)}): {st_icon} <b>{_esc(st)}</b> | <code>{_esc(ts)}</code> | ордеров: <b>{opened}</b>"
 
-    def _cmd_status(self, arg: str = "") -> str:
+    def _cmd_status(self, arg: str = "", can_view_tech: bool = True) -> str:
         now_utc = datetime.now(timezone.utc)
         session_name = get_market_session(now_utc)
         live_state = self._get_live_state_safe()
         live_accounts = live_state.get("accounts") if isinstance(live_state.get("accounts"), dict) else {}
 
         next_scan_str = "N/A"
-        if self.get_next_scan_fn is not None:
+        if can_view_tech and self.get_next_scan_fn is not None:
             try:
                 next_dt = self.get_next_scan_fn()
                 if isinstance(next_dt, datetime):
@@ -768,12 +1012,49 @@ class TelegramController:
             except Exception as exc:
                 logger.warning("get_next_scan_fn failed: %s", exc)
 
-        last_scan_line = self._get_last_scan_line(live_state)
+        last_scan_line = self._get_last_scan_line(live_state) if can_view_tech else ""
 
         if len(self.accounts) > 1:
             targets = self._select_target_accounts(arg)
             if not targets:
                 return f"❓ Аккаунт <code>{_esc(arg)}</code> не найден."
+
+            if not can_view_tech:
+                lines = [
+                    "📊 <b>Kronos — Статус счетов</b>",
+                ]
+                for acc in targets:
+                    acc_name = str(acc.get("name") or "")
+                    label = str(acc.get("label") or acc_name or "ACCOUNT")
+                    live_entry = live_accounts.get(acc_name) if isinstance(live_accounts.get(acc_name), dict) else {}
+                    snap = self._get_status_snapshot_for(acc.get("db"), acc.get("trade_manager"))
+                    balance = live_entry.get("balance") if live_entry.get("balance") is not None else snap.get("balance")
+                    equity = live_entry.get("equity") if live_entry.get("equity") is not None else snap.get("equity")
+                    fpnl = live_entry.get("floating_pnl")
+                    if fpnl is None and balance is not None and equity is not None:
+                        fpnl = _as_float(equity) - _as_float(balance)
+                    daily_pnl = snap.get("daily_pnl")
+                    paused = bool(snap.get("paused", snap.get("is_paused", False)))
+                    kill_switch = bool(snap.get("kill_switch", snap.get("kill_switch_active", False)))
+                    trade_status = "⏸ На паузе" if (paused or kill_switch) else "🟢 Торговля активна"
+                    bal_s = f"${_as_float(balance):,.2f}" if balance is not None else "N/A"
+                    eq_s = f"${_as_float(equity):,.2f}" if equity is not None else "N/A"
+                    fpnl_s = f"{_as_float(fpnl):+.2f}$" if fpnl is not None else "—"
+                    dpnl_s = f" | День: <code>{_as_float(daily_pnl):+.2f}$</code>" if daily_pnl is not None else ""
+                    open_cnt = (
+                        len(live_entry.get("open_positions") or [])
+                        if "open_positions" in live_entry
+                        else int(snap.get("open_positions_count") or 0)
+                    )
+                    pend_cnt = int(snap.get("pending_orders_count") or 0)
+                    lines.append(
+                        f"\n🏷 <b>[{_esc(label)}]</b> — <b>{trade_status}</b>\n"
+                        f"  💰 Баланс: <code>{_esc(bal_s)}</code> | Эквити: <code>{_esc(eq_s)}</code>\n"
+                        f"  📊 Плавающий PnL: <b>{_esc(fpnl_s)}</b>{dpnl_s}\n"
+                        f"  📂 Открытых позиций: <b>{open_cnt}</b> | Ордеров: <b>{pend_cnt}</b>"
+                    )
+                return "\n".join(lines)
+
             lines = [
                 "🤖 <b>Kronos Dual-Demo Bot — Статус</b>",
                 f"🌍 Сессия: <b>{_esc(session_name)}</b>",
@@ -835,9 +1116,6 @@ class TelegramController:
         single_live: Dict[str, Any] = {}
         if live_accounts:
             single_live = next(iter(live_accounts.values()), {})
-        bridge_st = str(single_live.get("status") or "ok").lower()
-        bridge_icon = "🟢" if bridge_st == "ok" else "⚠️"
-        tick_fresh = self._format_age_str(single_live.get("last_tick_utc"), now_utc)
 
         balance = single_live.get("balance") if single_live.get("balance") is not None else snap.get("balance")
         equity = single_live.get("equity") if single_live.get("equity") is not None else snap.get("equity")
@@ -859,6 +1137,22 @@ class TelegramController:
         equity_str = f" | Эквити: <code>${_as_float(equity):,.2f}</code>" if equity is not None else ""
         fpnl_str = f"{_as_float(fpnl):+.2f}$" if fpnl is not None else "—"
         daily_pnl_str = f"{_as_float(daily_pnl):+.2f}$" if daily_pnl is not None else "N/A"
+
+        if not can_view_tech:
+            trade_status = "⏸ На паузе" if (paused or kill_switch) else "🟢 Торговля активна"
+            lines = [
+                "📊 <b>Kronos — Статус</b>",
+                f"Состояние: <b>{trade_status}</b>",
+                f"💰 Баланс: <code>{_esc(balance_str)}</code>{equity_str}",
+                f"📊 Плавающий PnL: <b>{_esc(fpnl_str)}</b> | Дневной PnL: <code>{_esc(daily_pnl_str)}</code>",
+            ]
+            if open_cnt is not None or pend_cnt is not None:
+                lines.append(f"📂 Открытых позиций: <b>{int(open_cnt or 0)}</b> | Ордеров: <b>{int(pend_cnt or 0)}</b>")
+            return "\n".join(lines)
+
+        bridge_st = str(single_live.get("status") or "ok").lower()
+        bridge_icon = "🟢" if bridge_st == "ok" else "⚠️"
+        tick_fresh = self._format_age_str(single_live.get("last_tick_utc"), now_utc)
 
         state_parts = [f"{bridge_icon} {bridge_st}"]
         if kill_switch:
@@ -1360,11 +1654,320 @@ class TelegramController:
 
         return self._execute_close_all_for_tm(self.trade_manager, use_callback=True)
 
-    def _cmd_help(self) -> str:
-        lines = ["🧭 <b>Команды управления Kronos Bot:</b>"]
-        for cmd, desc in self.SUPPORTED_COMMANDS:
-            lines.append(f"• <code>{_esc(cmd)}</code> — {_esc(desc)}")
+    @staticmethod
+    def _format_user_display(user: Dict[str, Any]) -> str:
+        first = str(user.get("first_name") or "").strip()
+        uname = str(user.get("username") or "").strip().lstrip("@")
+        uid = user.get("user_id")
+        if first and uname:
+            return f"{_esc(first)} (@{_esc(uname)})"
+        if uname:
+            return f"@{_esc(uname)}"
+        if first:
+            return _esc(first)
+        return f"ID {_esc(uid)}"
+
+    def _cmd_invite(self, actor: Dict[str, Any]) -> str:
+        if self.user_store is None:
+            return "⚠️ Система приглашений недоступна."
+        inv = self.user_store.create_invite(actor["user_id"], ttl_hours=24.0)
+        token = inv["token"]
+        bot_uname = self.get_bot_username()
+        if bot_uname:
+            link = f"https://t.me/{bot_uname}?start=inv_{token}"
+            return (
+                "🔗 <b>Одноразовая ссылка-приглашение (24ч):</b>\n"
+                f"<code>{_esc(link)}</code>\n\n"
+                "Отправьте ссылку другу — после перехода он получит базовый доступ (<code>viewer</code>)."
+            )
+        return (
+            "🔗 <b>Приглашение создано (24ч):</b>\n"
+            f"Команда активации: <code>/start inv_{_esc(token)}</code>"
+        )
+
+    def _cmd_users(self) -> str:
+        if self.user_store is None:
+            return "⚠️ База пользователей недоступна."
+        users = self.user_store.list_users()
+        if not users:
+            return "👥 <b>Пользователи</b>\nСписок пуст."
+        role_badges = {
+            ROLE_SUPER_ADMIN: "👑 SUPER ADMIN",
+            ROLE_ADMIN: "🛡 ADMIN",
+            ROLE_VIEWER: "👤 USER",
+        }
+        flag_labels = (
+            ("can_invite", "invite"),
+            ("can_pause", "pause"),
+            ("can_close_all", "close_all"),
+            ("can_view_tech", "tech"),
+        )
+        lines = [f"👥 <b>Пользователи Kronos ({len(users)}):</b>"]
+        for u in users:
+            role = u["role"]
+            badge = role_badges.get(role, role.upper())
+            display = self._format_user_display(u)
+            uid = u["user_id"]
+            if role == ROLE_VIEWER:
+                active_flags = [lbl for key, lbl in flag_labels if u["permissions"].get(key)]
+                flags_str = ", ".join(active_flags) if active_flags else "нет доп. прав"
+                lines.append(
+                    f"• {display} | <code>{uid}</code> | <b>{badge}</b>\n"
+                    f"  Флаги: <code>{_esc(flags_str)}</code>"
+                )
+            else:
+                lines.append(f"• {display} | <code>{uid}</code> | <b>{badge}</b>")
         return "\n".join(lines)
+
+    def _cmd_flag(self, actor: Dict[str, Any], arg: str) -> str:
+        if self.user_store is None:
+            return "⚠️ База пользователей недоступна."
+        parts = [p for p in str(arg or "").strip().split() if p]
+        if len(parts) != 3:
+            allowed_flags = "|".join(GRANULAR_FLAGS)
+            return f"ℹ️ Использование: <code>/flag &lt;user_id&gt; &lt;{allowed_flags}&gt; &lt;on|off&gt;</code>"
+        target_id = parse_telegram_id(parts[0])
+        flag_name = parts[1].strip().lower()
+        raw_val = parts[2].strip().lower()
+        if target_id is None:
+            return "❌ Некорректный <code>user_id</code>."
+        if raw_val in ("on", "1", "true", "yes"):
+            enabled = True
+        elif raw_val in ("off", "0", "false", "no"):
+            enabled = False
+        else:
+            return "❌ Значение должно быть <code>on</code> или <code>off</code>."
+
+        updated = self.user_store.set_user_flag(actor["user_id"], target_id, flag_name, enabled)
+        self.sync_user_commands(target_id)
+        state_word = "включён" if enabled else "отключён"
+        self.send_message(
+            f"🔔 Ваши права в Kronos обновлены: <code>{_esc(flag_name)}</code> — <b>{state_word}</b>.",
+            parse_mode="HTML",
+            chat_id=target_id,
+        )
+        return (
+            f"✅ Флаг <code>{_esc(flag_name)}</code> для {self._format_user_display(updated)} "
+            f"(<code>{target_id}</code>) <b>{state_word}</b>."
+        )
+
+    def _cmd_kick(self, actor: Dict[str, Any], arg: str) -> str:
+        if self.user_store is None:
+            return "⚠️ База пользователей недоступна."
+        target_id = parse_telegram_id(str(arg or "").strip().split()[0] if str(arg or "").strip() else "")
+        if target_id is None:
+            return "ℹ️ Использование: <code>/kick &lt;user_id&gt;</code>"
+        removed = self.user_store.remove_user(actor["user_id"], target_id)
+        self.delete_user_commands(target_id)
+        self.send_message(
+            "🔒 Ваш доступ к боту Kronos закрыт.",
+            parse_mode="HTML",
+            chat_id=target_id,
+        )
+        return f"🗑 Доступ пользователя {self._format_user_display(removed)} (<code>{target_id}</code>) удалён."
+
+    def _cmd_promote(self, actor: Dict[str, Any], arg: str) -> str:
+        if self.user_store is None:
+            return "⚠️ База пользователей недоступна."
+        target_id = parse_telegram_id(str(arg or "").strip().split()[0] if str(arg or "").strip() else "")
+        if target_id is None:
+            return "ℹ️ Использование: <code>/promote &lt;user_id&gt;</code>"
+        updated = self.user_store.set_user_role(actor["user_id"], target_id, ROLE_ADMIN)
+        self.sync_user_commands(target_id)
+        self.send_message(
+            "🛡 Вам назначена роль <b>admin</b> в Kronos. Меню команд обновлено.",
+            parse_mode="HTML",
+            chat_id=target_id,
+        )
+        return f"✅ Пользователь {self._format_user_display(updated)} (<code>{target_id}</code>) назначен <b>admin</b>."
+
+    def _cmd_demote(self, actor: Dict[str, Any], arg: str) -> str:
+        if self.user_store is None:
+            return "⚠️ База пользователей недоступна."
+        target_id = parse_telegram_id(str(arg or "").strip().split()[0] if str(arg or "").strip() else "")
+        if target_id is None:
+            return "ℹ️ Использование: <code>/demote &lt;user_id&gt;</code>"
+        updated = self.user_store.set_user_role(actor["user_id"], target_id, ROLE_VIEWER)
+        self.sync_user_commands(target_id)
+        self.send_message(
+            "👤 Ваша роль в Kronos изменена на <b>viewer</b>. Меню команд обновлено.",
+            parse_mode="HTML",
+            chat_id=target_id,
+        )
+        return f"✅ С пользователя {self._format_user_display(updated)} (<code>{target_id}</code>) сняты права администратора."
+
+    def _cmd_help(self, actor: Optional[Dict[str, Any]] = None) -> str:
+        cmds = build_telegram_commands_for_user(actor) if actor is not None else [
+            {"command": c.lstrip("/"), "description": d} for c, d in self.SUPPORTED_COMMANDS
+        ]
+        lines = ["🧭 <b>Доступные команды Kronos:</b>"]
+        for item in cmds:
+            lines.append(f"• <code>/{_esc(item['command'])}</code> — {_esc(item['description'])}")
+        return "\n".join(lines)
+
+    def _handle_invite_redemption(
+        self,
+        token: str,
+        actor_id: Optional[int],
+        username: Optional[str] = None,
+        first_name: Optional[str] = None,
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        if self.user_store is None or actor_id is None:
+            return ("🔒 Доступ к боту предоставляется только по приглашению.", None)
+
+        res = self.user_store.redeem_invite(
+            token=token,
+            user_id=actor_id,
+            username=username,
+            first_name=first_name,
+        )
+        status = res.get("status")
+        if status == "redeemed":
+            user = res["user"]
+            inv = res["invite"]
+            self.sync_user_commands(actor_id)
+
+            # Уведомляем создателя инвайта и super_admin (если создатель другой)
+            display = self._format_user_display(user)
+            notify_text = f"👤 Пользователь <b>{display}</b> (<code>{actor_id}</code>) присоединился как <code>viewer</code>."
+            notify_targets: List[int] = []
+            creator_id = inv.get("created_by") if isinstance(inv, dict) else None
+            if isinstance(creator_id, int) and creator_id != actor_id:
+                notify_targets.append(creator_id)
+            for u in self.user_store.list_users():
+                if u["role"] == ROLE_SUPER_ADMIN and u["user_id"] != actor_id and u["user_id"] not in notify_targets:
+                    notify_targets.append(u["user_id"])
+            for target_uid in notify_targets:
+                self.send_message(notify_text, parse_mode="HTML", chat_id=target_uid)
+
+            welcome = (
+                "👋 <b>Добро пожаловать в Kronos!</b>\n\n"
+                "Ваш доступ активирован. Доступны просмотр балансов, открытых позиций, "
+                "истории сделок и статистики:\n"
+                "• <code>/status</code> — состояние счетов\n"
+                "• <code>/positions</code> — открытые позиции\n"
+                "• <code>/history</code> — история сделок\n"
+                "• <code>/stats</code> — статистика\n"
+                "• <code>/help</code> — список команд"
+            )
+            return (welcome, self.get_command_reply_markup("/start"))
+
+        if status == "already_registered":
+            return (
+                "✅ У вас уже есть доступ к Kronos. Используйте /status или /help.",
+                self.get_command_reply_markup("/start"),
+            )
+
+        return (f"⛔ {_esc(res.get('message') or 'Приглашение недействительно.')}", None)
+
+    def handle_incoming_message(
+        self,
+        text: str,
+        chat_id: Optional[Union[str, int]] = None,
+        user_id: Optional[Union[str, int]] = None,
+        username: Optional[str] = None,
+        first_name: Optional[str] = None,
+        enforce_auth: bool = True,
+    ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """
+        Process any incoming Telegram message (commands and plain text) with full RBAC.
+        Returns `(reply_text, reply_markup)`.
+        """
+        cleaned = (text or "").strip()
+        if not cleaned:
+            return (None, None)
+
+        parts = cleaned.split(maxsplit=1)
+        first_tok = parts[0]
+        arg = parts[1].strip() if len(parts) > 1 else ""
+        is_cmd = cleaned.startswith("/")
+        command = first_tok.split("@")[0].lower() if is_cmd else ""
+
+        actor: Optional[Dict[str, Any]]
+        if not enforce_auth:
+            aid = self._resolve_actor_id(chat_id=chat_id, user_id=user_id) or 0
+            actor = {
+                "user_id": aid,
+                "username": username,
+                "first_name": first_name,
+                "role": ROLE_SUPER_ADMIN,
+                "permissions": get_effective_permissions({"role": ROLE_SUPER_ADMIN}),
+            }
+        else:
+            actor = self._get_actor(
+                chat_id=chat_id,
+                user_id=user_id,
+                touch=True,
+                username=username,
+                first_name=first_name,
+            )
+
+        # Invite link activation works for unregistered (and already-registered) users
+        if command == "/start" and arg.startswith("inv_"):
+            token = arg[4:].strip()
+            aid = self._resolve_actor_id(chat_id=chat_id, user_id=user_id)
+            return self._handle_invite_redemption(
+                token=token,
+                actor_id=aid,
+                username=username,
+                first_name=first_name,
+            )
+
+        if actor is None:
+            logger.warning("Unauthorized Telegram message from chat_id=%s user_id=%s", chat_id, user_id)
+            return ("🔒 Доступ к боту предоставляется только по приглашению.", None)
+
+        if not is_cmd:
+            return (None, None)
+
+        perms = actor.get("permissions") or get_effective_permissions(actor)
+        denied_msg = "⛔ Недостаточно прав для выполнения этой команды."
+
+        def _require(perm_key: str, fn: Callable[[], str]) -> str:
+            if not perms.get(perm_key, False):
+                return denied_msg
+            return fn()
+
+        handlers: Dict[str, Callable[[], str]] = {
+            "/status": lambda: self._cmd_status(arg, can_view_tech=bool(perms.get("can_view_tech"))),
+            "/health": lambda: _require("can_view_tech", self._cmd_health),
+            "/positions": lambda: self._cmd_positions(arg),
+            "/history": lambda: self._cmd_history(arg),
+            "/stats": lambda: self._cmd_stats(arg),
+            "/pause": lambda: _require("can_pause", lambda: self._cmd_pause(arg)),
+            "/resume": lambda: _require("can_pause", lambda: self._cmd_resume(arg)),
+            "/close_all": lambda: _require("can_close_all", lambda: self._cmd_close_all(arg)),
+            "/invite": lambda: _require("can_invite", lambda: self._cmd_invite(actor)),
+            "/users": lambda: _require("can_manage_users", self._cmd_users),
+            "/flag": lambda: _require("can_manage_users", lambda: self._cmd_flag(actor, arg)),
+            "/kick": lambda: _require("can_manage_users", lambda: self._cmd_kick(actor, arg)),
+            "/promote": lambda: _require("can_manage_admins", lambda: self._cmd_promote(actor, arg)),
+            "/demote": lambda: _require("can_manage_admins", lambda: self._cmd_demote(actor, arg)),
+            "/help": lambda: self._cmd_help(actor),
+            "/start": lambda: self._cmd_help(actor),
+        }
+
+        handler = handlers.get(command)
+        if handler is None:
+            return (f"❓ Неизвестная команда: <code>{_esc(command)}</code>. Используйте /help.", None)
+
+        try:
+            reply = handler()
+        except AccessError as exc:
+            return (f"⛔ {_esc(str(exc))}", None)
+        except ValueError as exc:
+            return (f"❌ {_esc(str(exc))}", None)
+        except Exception as exc:
+            logger.error("Error executing Telegram command %s: %s", command, self._mask_secrets(exc), exc_info=True)
+            if perms.get("can_view_tech"):
+                return (
+                    f"❌ Ошибка выполнения команды <code>{_esc(command)}</code>: <i>{_esc(self._mask_secrets(exc))}</i>",
+                    None,
+                )
+            return ("❌ Не удалось выполнить команду. Попробуйте позже.", None)
+
+        markup = self.get_command_reply_markup(cleaned)
+        return (reply, markup)
 
     def handle_command(
         self,
@@ -1372,46 +1975,21 @@ class TelegramController:
         chat_id: Optional[Union[str, int]] = None,
         user_id: Optional[Union[str, int]] = None,
         enforce_auth: bool = True,
+        username: Optional[str] = None,
+        first_name: Optional[str] = None,
     ) -> Optional[str]:
         """
-        Parse and dispatch a Telegram bot command.
-        If `enforce_auth` is True (default), commands from unauthorized chats/users return None.
+        Parse and dispatch a Telegram bot command with RBAC enforcement.
         """
-        if enforce_auth and not self.is_authorized(chat_id, user_id=user_id):
-            logger.warning("Ignored unauthorized Telegram command from chat_id=%s user_id=%s", chat_id, user_id)
-            return None
-
-        cleaned = (text or "").strip()
-        if not cleaned.startswith("/"):
-            return None
-
-        parts = cleaned.split(maxsplit=1)
-        token = parts[0]
-        arg = parts[1].strip() if len(parts) > 1 else ""
-        command = token.split("@")[0].lower()
-
-        handlers: Dict[str, Callable[[], str]] = {
-            "/status": lambda: self._cmd_status(arg),
-            "/health": self._cmd_health,
-            "/positions": lambda: self._cmd_positions(arg),
-            "/history": lambda: self._cmd_history(arg),
-            "/stats": lambda: self._cmd_stats(arg),
-            "/pause": lambda: self._cmd_pause(arg),
-            "/resume": lambda: self._cmd_resume(arg),
-            "/close_all": lambda: self._cmd_close_all(arg),
-            "/help": self._cmd_help,
-            "/start": self._cmd_help,
-        }
-
-        handler = handlers.get(command)
-        if handler is None:
-            return f"❓ Неизвестная команда: <code>{_esc(command)}</code>. Используйте /help."
-
-        try:
-            return handler()
-        except Exception as exc:
-            logger.error("Error executing Telegram command %s: %s", command, self._mask_secrets(exc), exc_info=True)
-            return f"❌ Ошибка выполнения команды <code>{_esc(command)}</code>: <i>{_esc(self._mask_secrets(exc))}</i>"
+        reply, _ = self.handle_incoming_message(
+            text=text,
+            chat_id=chat_id,
+            user_id=user_id,
+            username=username,
+            first_name=first_name,
+            enforce_auth=enforce_auth,
+        )
+        return reply
 
     # ------------------------------------------------------------------
     # Background Polling Thread
@@ -1489,7 +2067,10 @@ class TelegramController:
                     msg = update.get("message") or {}
                     text = msg.get("text")
                     msg_chat_id = (msg.get("chat") or {}).get("id")
-                    msg_user_id = (msg.get("from") or {}).get("id")
+                    sender = msg.get("from") or {}
+                    msg_user_id = sender.get("id")
+                    msg_username = sender.get("username")
+                    msg_first_name = sender.get("first_name")
                     msg_date = msg.get("date")
                     if not text:
                         continue
@@ -1503,15 +2084,16 @@ class TelegramController:
                         )
                         continue
 
-                    reply = self.handle_command(
+                    reply, markup = self.handle_incoming_message(
                         text=text,
                         chat_id=msg_chat_id,
                         user_id=msg_user_id,
+                        username=msg_username,
+                        first_name=msg_first_name,
                         enforce_auth=True,
                     )
-                    if reply:
-                        markup = self.get_command_reply_markup(text)
-                        self.send_message(reply, parse_mode="HTML", reply_markup=markup)
+                    if reply and msg_chat_id is not None:
+                        self.send_message(reply, parse_mode="HTML", reply_markup=markup, chat_id=msg_chat_id)
 
             except requests.RequestException as exc:
                 if not self._stop_event.is_set():

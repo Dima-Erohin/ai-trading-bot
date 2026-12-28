@@ -175,6 +175,59 @@ export interface EventsResponse {
   events: DashboardEvent[];
 }
 
+export type UserRole = 'super_admin' | 'admin' | 'viewer';
+
+export type GranularFlag = 'can_invite' | 'can_pause' | 'can_close_all' | 'can_view_tech';
+
+export interface UserPermissions {
+  can_invite: boolean;
+  can_pause: boolean;
+  can_close_all: boolean;
+  can_view_tech: boolean;
+  can_manage_users: boolean;
+  can_manage_admins: boolean;
+}
+
+export interface MeResponse {
+  user_id: number;
+  username: string | null;
+  first_name: string | null;
+  role: UserRole;
+  permissions: UserPermissions;
+}
+
+export interface AccessUserRecord {
+  user_id: number;
+  username: string | null;
+  first_name: string | null;
+  role: UserRole;
+  can_invite: boolean;
+  can_pause: boolean;
+  can_close_all: boolean;
+  can_view_tech: boolean;
+  invited_by: number | null;
+  created_at: string;
+  last_seen_at: string | null;
+  permissions: UserPermissions;
+}
+
+export interface AccessInviteRecord {
+  token: string;
+  url: string;
+  share_text: string;
+  created_by: number;
+  creator_username?: string | null;
+  creator_first_name?: string | null;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface AccessSummaryResponse {
+  me: MeResponse;
+  invites: AccessInviteRecord[];
+  users: AccessUserRecord[];
+}
+
 export type ConnectionStatus = 'live' | 'connecting' | 'reconnecting' | 'fallback';
 
 export interface WsFullDataPayload {
@@ -196,6 +249,7 @@ export type WsServerMessage =
       type: 'snapshot';
       account: string;
       server_time: string;
+      me?: MeResponse;
       data: WsFullDataPayload;
     }
   | {
@@ -208,6 +262,7 @@ export type WsServerMessage =
       type: 'db_update';
       account: string;
       server_time: string;
+      me?: MeResponse;
       data: WsFullDataPayload;
     }
   | {

@@ -701,3 +701,168 @@ def test_ws_pushes_db_update_on_sqlite_write(
         assert "WS_TEST_EVENT" in event_types
         assert pushed["data"]["events"]["count"] >= old_events_count
 
+
+# ---------------------------------------------------------------------------
+# 5. Multi-User RBAC, Server-Side Tech Sanitization & Access API
+# ---------------------------------------------------------------------------
+
+def test_rbac_me_events_403_and_overview_sanitization_for_viewer(
+    seeded_reports_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from user_store import UserStore
+
+    viewer_id = 333001122
+    monkeypatch.setenv("REPORTS_DIR", str(seeded_reports_dir))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", BOT_TOKEN)
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", str(ALLOWED_USER_ID))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USER_IDS", "")
+    monkeypatch.setenv("TELEGRAM_BOT_USERNAME", "kronos_bot")
+    monkeypatch.setenv("DASHBOARD_DEV_MODE", "0")
+
+    store = UserStore(reports_dir=seeded_reports_dir, auto_seed_env=True)
+    inv = store.create_invite(ALLOWED_USER_ID)
+    assert store.redeem_invite(inv["token"], viewer_id, username="friend", first_name="Friend")["status"] == "redeemed"
+
+    # Inject a visible last_error into .heartbeat to confirm server strips it for viewers
+    hb_path = seeded_reports_dir / ".heartbeat"
+    hb = json.loads(hb_path.read_text(encoding="utf-8"))
+    hb["accounts"]["demo_1pct"]["last_error"] = "RPyC EOFError on 18812"
+    hb_path.write_text(json.dumps(hb), encoding="utf-8")
+
+    client = TestClient(create_app(reports_dir=seeded_reports_dir, ws_poll_interval_sec=0.05))
+    sa_headers = {"X-Telegram-Init-Data": build_telegram_init_data(user_id=ALLOWED_USER_ID, username="owner")}
+    viewer_headers = {"X-Telegram-Init-Data": build_telegram_init_data(user_id=viewer_id, username="friend_new")}
+
+    # 1. /api/me reflects roles and updates username/last_seen_at
+    me_sa = client.get("/api/me", headers=sa_headers)
+    assert me_sa.status_code == 200
+    assert me_sa.json()["role"] == "super_admin"
+    assert me_sa.json()["permissions"]["can_manage_admins"] is True
+
+    me_v = client.get("/api/me", headers=viewer_headers)
+    assert me_v.status_code == 200
+    assert me_v.json()["role"] == "viewer"
+    assert me_v.json()["username"] == "friend_new"
+    assert me_v.json()["permissions"]["can_view_tech"] is False
+    assert store.get_user(viewer_id)["last_seen_at"] is not None
+
+    # 2. /api/events -> 403 for viewer, 200 for super_admin
+    assert client.get("/api/events", headers=viewer_headers).status_code == 403
+    assert client.get("/api/events", headers=sa_headers).status_code == 200
+
+    # 3. /api/overview -> sanitized for viewer (financial metrics preserved, tech fields nulled)
+    ov_v = client.get("/api/overview", headers=viewer_headers).json()
+    assert ov_v["api_target"] is None
+    assert ov_v["broker_type"] is None
+    assert ov_v["heartbeat_age_sec"] is None
+    assert ov_v["last_scan"] is None
+    assert ov_v["totals"]["equity"] > 0
+    for acc in ov_v["accounts"]:
+        assert acc["last_error"] is None
+        assert acc["last_tick_utc"] is None
+        assert acc["server"] is None
+        assert acc["balance"] > 0
+
+    # Super admin still sees full tech fields
+    ov_sa = client.get("/api/overview", headers=sa_headers).json()
+    assert ov_sa["api_target"] == "modal"
+    assert ov_sa["last_scan"] is not None
+    assert any(a["last_error"] == "RPyC EOFError on 18812" for a in ov_sa["accounts"])
+
+    # 4. WebSocket snapshot for viewer includes `me`, empty events, and sanitized overview
+    with client.websocket_connect("/api/ws") as ws:
+        ws.send_json({
+            "type": "auth",
+            "init_data": build_telegram_init_data(user_id=viewer_id, username="friend_new"),
+            "account": "all",
+        })
+        snap = ws.receive_json()
+        assert snap["type"] == "snapshot"
+        assert snap["me"]["role"] == "viewer"
+        assert snap["me"]["permissions"]["can_view_tech"] is False
+        assert snap["data"]["events"]["events"] == []
+        assert snap["data"]["events"]["count"] == 0
+        assert snap["data"]["overview"]["api_target"] is None
+        assert snap["data"]["overview"]["last_scan"] is None
+
+
+def test_rbac_access_endpoints_and_ws_4003_on_user_removal(
+    seeded_reports_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from starlette.websockets import WebSocketDisconnect
+    from user_store import UserStore
+
+    admin_id = 444001122
+    viewer_id = 444001133
+    monkeypatch.setenv("REPORTS_DIR", str(seeded_reports_dir))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", BOT_TOKEN)
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", str(ALLOWED_USER_ID))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USER_IDS", "")
+    monkeypatch.setenv("TELEGRAM_BOT_USERNAME", "kronos_bot")
+    monkeypatch.setenv("DASHBOARD_DEV_MODE", "0")
+
+    store = UserStore(reports_dir=seeded_reports_dir, auto_seed_env=True)
+    for uid, uname in ((admin_id, "adm"), (viewer_id, "usr")):
+        inv = store.create_invite(ALLOWED_USER_ID)
+        store.redeem_invite(inv["token"], uid, username=uname)
+
+    client = TestClient(create_app(reports_dir=seeded_reports_dir, ws_poll_interval_sec=0.05))
+    sa_headers = {"X-Telegram-Init-Data": build_telegram_init_data(user_id=ALLOWED_USER_ID)}
+    adm_headers = {"X-Telegram-Init-Data": build_telegram_init_data(user_id=admin_id)}
+    viewer_headers = {"X-Telegram-Init-Data": build_telegram_init_data(user_id=viewer_id)}
+
+    # Plain viewer gets 403 on access management endpoints
+    assert client.get("/api/access/summary", headers=viewer_headers).status_code == 403
+    assert client.post("/api/access/invites", headers=viewer_headers).status_code == 403
+
+    # Super admin promotes admin_id -> admin
+    r_prom = client.patch(f"/api/access/users/{admin_id}/role", json={"role": "admin"}, headers=sa_headers)
+    assert r_prom.status_code == 200
+    assert r_prom.json()["user"]["role"] == "admin"
+
+    # Admin CANNOT promote/demote or touch super_admin
+    assert client.patch(f"/api/access/users/{viewer_id}/role", json={"role": "admin"}, headers=adm_headers).status_code == 403
+    assert client.delete(f"/api/access/users/{ALLOWED_USER_ID}", headers=adm_headers).status_code == 403
+
+    # Admin creates and revokes an invite
+    r_inv = client.post("/api/access/invites", headers=adm_headers)
+    assert r_inv.status_code == 200
+    inv_body = r_inv.json()
+    assert inv_body["url"].startswith("https://t.me/kronos_bot?start=inv_")
+    assert inv_body["share_text"]
+    assert client.delete(f"/api/access/invites/{inv_body['token']}", headers=adm_headers).status_code == 200
+
+    # Admin toggles can_view_tech flag on viewer -> viewer can now access /api/events
+    r_flag = client.patch(
+        f"/api/access/users/{viewer_id}/flags",
+        json={"flag": "can_view_tech", "enabled": True},
+        headers=adm_headers,
+    )
+    assert r_flag.status_code == 200
+    assert r_flag.json()["user"]["permissions"]["can_view_tech"] is True
+    assert client.get("/api/events", headers=viewer_headers).status_code == 200
+
+    # Viewer connects over WS -> admin deletes viewer -> WS closes immediately with 4003!
+    with client.websocket_connect("/api/ws") as ws:
+        ws.send_json({
+            "type": "auth",
+            "init_data": build_telegram_init_data(user_id=viewer_id),
+            "account": "all",
+        })
+        snap = ws.receive_json()
+        assert snap["type"] == "snapshot"
+        assert snap["me"]["permissions"]["can_view_tech"] is True
+
+        # Admin removes viewer while WS is open
+        r_del = client.delete(f"/api/access/users/{viewer_id}", headers=adm_headers)
+        assert r_del.status_code == 200
+        assert r_del.json()["status"] == "removed"
+
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            ws.receive_json()
+        assert exc_info.value.code == 4003
+
+    # Subsequent REST request by removed viewer gets 403
+    assert client.get("/api/overview", headers=viewer_headers).status_code == 403
+
+

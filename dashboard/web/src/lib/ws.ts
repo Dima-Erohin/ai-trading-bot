@@ -3,6 +3,7 @@ import type {
   AccountFilterValue,
   ConnectionStatus,
   HistoryResultFilter,
+  MeResponse,
   WsFullDataPayload,
   WsLiveDataPayload,
   WsServerMessage,
@@ -19,14 +20,15 @@ export interface WsSubscriptionParams {
 
 export interface DashboardWsCallbacks {
   onStatusChange: (status: ConnectionStatus) => void;
-  onSnapshot: (data: WsFullDataPayload, serverTime: string) => void;
+  onSnapshot: (data: WsFullDataPayload, serverTime: string, me?: MeResponse) => void;
   onLive: (data: WsLiveDataPayload, serverTime: string) => void;
-  onDbUpdate: (data: WsFullDataPayload, serverTime: string) => void;
-  onUnauthorized: (reason: string) => void;
+  onDbUpdate: (data: WsFullDataPayload, serverTime: string, me?: MeResponse) => void;
+  onUnauthorized: (reason: string, closeCode?: number) => void;
 }
 
 const BACKOFF_DELAYS_MS = [1_000, 2_000, 5_000, 10_000] as const;
 const WS_CLOSE_UNAUTHORIZED = 4001;
+const WS_CLOSE_ACCESS_REVOKED = 4003;
 
 export function buildDashboardWsUrl(): string {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -185,7 +187,7 @@ export class DashboardWsClient {
         this.hasEverConnected = true;
         this.reconnectAttempt = 0;
         this.callbacks.onStatusChange('live');
-        this.callbacks.onSnapshot(msg.data, msg.server_time);
+        this.callbacks.onSnapshot(msg.data, msg.server_time, msg.me);
         return;
       }
 
@@ -195,7 +197,7 @@ export class DashboardWsClient {
       }
 
       if (msg.type === 'db_update') {
-        this.callbacks.onDbUpdate(msg.data, msg.server_time);
+        this.callbacks.onDbUpdate(msg.data, msg.server_time, msg.me);
       }
     };
 
@@ -214,11 +216,14 @@ export class DashboardWsClient {
         return;
       }
 
-      if (event.code === WS_CLOSE_UNAUTHORIZED) {
+      if (event.code === WS_CLOSE_UNAUTHORIZED || event.code === WS_CLOSE_ACCESS_REVOKED) {
         this.authRejected = true;
         this.clearReconnectTimer();
         this.callbacks.onStatusChange('fallback');
-        this.callbacks.onUnauthorized(event.reason || 'Unauthorized');
+        this.callbacks.onUnauthorized(
+          event.reason || (event.code === WS_CLOSE_ACCESS_REVOKED ? 'Access revoked' : 'Unauthorized'),
+          event.code,
+        );
         return;
       }
 

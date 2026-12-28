@@ -1,4 +1,4 @@
-"""Telegram WebApp HMAC-SHA256 authentication for Kronos Dashboard API."""
+"""Telegram WebApp HMAC-SHA256 multi-user RBAC authentication for Kronos Dashboard API."""
 
 from __future__ import annotations
 
@@ -7,10 +7,18 @@ import hmac
 import json
 import os
 import time
-from typing import Any, Dict, Optional, Set
+from pathlib import Path
+from typing import Any, Dict, Optional, Set, Union
 from urllib.parse import parse_qsl
 
 from fastapi import Header, HTTPException
+
+from user_store import (
+    ROLE_SUPER_ADMIN,
+    UserStore,
+    get_effective_permissions,
+    parse_telegram_id,
+)
 
 DEFAULT_AUTH_MAX_AGE_SEC = 86400  # 24 hours
 MAX_FUTURE_SKEW_SEC = 300         # 5 minutes clock skew allowance
@@ -22,7 +30,7 @@ def is_dev_mode() -> bool:
 
 
 def get_allowed_user_ids_from_env() -> Set[str]:
-    """Collect allowed Telegram user IDs from TELEGRAM_ALLOWED_USER_IDS and TELEGRAM_CHAT_ID."""
+    """Legacy helper returning TELEGRAM_ALLOWED_USER_IDS and TELEGRAM_CHAT_ID tokens."""
     allowed: Set[str] = set()
     raw_users = os.getenv("TELEGRAM_ALLOWED_USER_IDS", "").strip()
     for token in raw_users.split(","):
@@ -38,10 +46,24 @@ def get_allowed_user_ids_from_env() -> Set[str]:
     return allowed
 
 
-def verify_telegram_init_data(
+def _dev_super_admin_payload() -> Dict[str, Any]:
+    chat_int = parse_telegram_id(os.getenv("TELEGRAM_CHAT_ID", "").strip().split(",")[0])
+    dev_uid = chat_int if (chat_int is not None and chat_int > 0) else 1
+    return {
+        "id": dev_uid,
+        "user_id": dev_uid,
+        "username": "dev",
+        "first_name": "Developer",
+        "role": ROLE_SUPER_ADMIN,
+        "permissions": get_effective_permissions({"role": ROLE_SUPER_ADMIN}),
+        "auth_date": int(time.time()),
+        "dev_mode": True,
+    }
+
+
+def verify_telegram_init_data_signature(
     init_data: str,
     bot_token: str,
-    allowed_user_ids: Set[str],
     max_age_sec: int = DEFAULT_AUTH_MAX_AGE_SEC,
     now_ts: Optional[int] = None,
 ) -> Dict[str, Any]:
@@ -50,8 +72,8 @@ def verify_telegram_init_data(
       secret_key = HMAC_SHA256(key=b"WebAppData", msg=bot_token)
       hash       = HMAC_SHA256(key=secret_key, msg=sorted_kv_joined_by_newline).hexdigest()
 
-    Raises HTTPException(401) for invalid/missing/expired initData and
-    HTTPException(403) when user.id is not in allowed_user_ids.
+    Raises HTTPException(401) for invalid/missing/expired initData.
+    Returns parsed user payload `{id, username, first_name, auth_date}`.
     """
     raw = (init_data or "").strip()
     if not raw:
@@ -118,43 +140,109 @@ def verify_telegram_init_data(
     if not isinstance(user_obj, dict) or user_obj.get("id") is None:
         raise HTTPException(status_code=401, detail="Missing user.id in Telegram initData")
 
-    user_id_str = str(user_obj["id"]).strip()
-    if not allowed_user_ids or user_id_str not in allowed_user_ids:
-        raise HTTPException(status_code=403, detail="Telegram user is not authorized")
+    uid = parse_telegram_id(user_obj["id"])
+    if uid is None:
+        raise HTTPException(status_code=401, detail="Invalid user.id in Telegram initData")
 
     return {
-        "id": user_obj["id"],
+        "id": uid,
         "username": user_obj.get("username"),
         "first_name": user_obj.get("first_name"),
         "auth_date": auth_date,
+    }
+
+
+def verify_telegram_init_data(
+    init_data: str,
+    bot_token: str,
+    allowed_user_ids: Set[str],
+    max_age_sec: int = DEFAULT_AUTH_MAX_AGE_SEC,
+    now_ts: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Legacy signature+allowlist verifier retained for direct unit tests."""
+    parsed = verify_telegram_init_data_signature(
+        init_data=init_data,
+        bot_token=bot_token,
+        max_age_sec=max_age_sec,
+        now_ts=now_ts,
+    )
+    user_id_str = str(parsed["id"]).strip()
+    if not allowed_user_ids or user_id_str not in allowed_user_ids:
+        raise HTTPException(status_code=403, detail="Telegram user is not authorized")
+    return {
+        **parsed,
+        "user_id": parsed["id"],
         "dev_mode": False,
     }
 
 
-def authenticate_dashboard_init_data(init_data: Optional[str]) -> Dict[str, Any]:
-    """Validate Telegram Mini App initData for REST or WebSocket auth (with explicit dev-mode bypass)."""
+def build_me_payload(user: Dict[str, Any]) -> Dict[str, Any]:
+    """Compact public user profile + effective permissions returned by /api/me and WS snapshot."""
+    uid = int(user.get("user_id", user.get("id", 0)))
+    perms = user.get("permissions")
+    if not isinstance(perms, dict):
+        perms = get_effective_permissions(user)
+    return {
+        "user_id": uid,
+        "username": user.get("username"),
+        "first_name": user.get("first_name"),
+        "role": str(user.get("role") or "viewer"),
+        "permissions": {
+            "can_invite": bool(perms.get("can_invite", False)),
+            "can_pause": bool(perms.get("can_pause", False)),
+            "can_close_all": bool(perms.get("can_close_all", False)),
+            "can_view_tech": bool(perms.get("can_view_tech", False)),
+            "can_manage_users": bool(perms.get("can_manage_users", False)),
+            "can_manage_admins": bool(perms.get("can_manage_admins", False)),
+        },
+    }
+
+
+def authenticate_dashboard_init_data(
+    init_data: Optional[str],
+    user_store: Optional[UserStore] = None,
+    reports_dir: Optional[Union[str, Path]] = None,
+) -> Dict[str, Any]:
+    """
+    Validate Telegram Mini App initData against `reports/users.db` (with explicit dev-mode bypass).
+    - Missing/bad/expired HMAC signature -> 401
+    - Valid signature but user_id not present in `users.db` -> 403
+    - Valid registered user -> updates username/first_name/last_seen_at and returns full RBAC context.
+    """
     if is_dev_mode() and not (init_data or "").strip():
-        return {
-            "id": 0,
-            "username": "dev",
-            "first_name": "Developer",
-            "auth_date": int(time.time()),
-            "dev_mode": True,
-        }
+        return _dev_super_admin_payload()
 
     bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    allowed_ids = get_allowed_user_ids_from_env()
     max_age = int(os.getenv("DASHBOARD_AUTH_MAX_AGE_SEC", str(DEFAULT_AUTH_MAX_AGE_SEC)) or DEFAULT_AUTH_MAX_AGE_SEC)
-    return verify_telegram_init_data(
+    parsed = verify_telegram_init_data_signature(
         init_data=init_data or "",
         bot_token=bot_token,
-        allowed_user_ids=allowed_ids,
         max_age_sec=max_age,
     )
+
+    store = user_store if user_store is not None else UserStore(reports_dir=reports_dir, auto_seed_env=True)
+    record = store.touch_user(
+        user_id=parsed["id"],
+        username=parsed.get("username"),
+        first_name=parsed.get("first_name"),
+    )
+    if record is None:
+        raise HTTPException(status_code=403, detail="Telegram user is not authorized")
+
+    return {
+        "id": record["user_id"],
+        "user_id": record["user_id"],
+        "username": record.get("username"),
+        "first_name": record.get("first_name"),
+        "role": record["role"],
+        "permissions": record["permissions"],
+        "auth_date": parsed["auth_date"],
+        "dev_mode": False,
+    }
 
 
 def require_dashboard_auth(
     x_telegram_init_data: Optional[str] = Header(default=None, alias="X-Telegram-Init-Data"),
 ) -> Dict[str, Any]:
-    """FastAPI dependency enforcing Telegram Mini App auth (with explicit dev-mode bypass)."""
+    """FastAPI dependency enforcing Telegram Mini App multi-user auth."""
     return authenticate_dashboard_init_data(x_telegram_init_data)

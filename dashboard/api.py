@@ -1,31 +1,49 @@
 """
-Kronos Read-Only Dashboard & Telegram Mini App FastAPI server.
+Kronos Dashboard & Telegram Mini App FastAPI server.
 
 Serves:
 - Public GET /api/health
-- Telegram WebApp-authenticated read-only REST endpoints under /api/*
-- Real-time authenticated WebSocket stream at WS /api/ws
+- Telegram WebApp-authenticated read-only trading endpoints under /api/*
+  with strict server-side sanitization when `can_view_tech=False`
+- RBAC Access Management REST endpoints under /api/me and /api/access/*
+  backed by separate SQLite DB `reports/users.db` (trading DBs stay strictly read-only)
+- Real-time authenticated WebSocket stream at WS /api/ws with instant permission
+  sync and immediate 4003 disconnect on access revocation
 - Optional built React SPA static files from dashboard/web/dist
 """
 
 import asyncio
+import copy
+import logging
 import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Callable, Coroutine, Dict, List, Optional, Set, Tuple, Union
 
-from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 from dashboard.auth import (
     authenticate_dashboard_init_data,
+    build_me_payload,
     is_dev_mode,
-    require_dashboard_auth,
 )
 from dashboard.data_reader import DashboardDataReader
+from user_store import (
+    AccessError,
+    InviteError,
+    NotFoundError,
+    PermissionDeniedError,
+    UserStore,
+    build_telegram_commands_for_user,
+)
+
+logger = logging.getLogger("KronosDashboardAPI")
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 DEFAULT_STATIC_DIR = PACKAGE_DIR / "web" / "dist"
@@ -34,6 +52,30 @@ WS_AUTH_TIMEOUT_SEC = 5.0
 WS_POLL_INTERVAL_SEC = 0.5
 WS_KEEPALIVE_INTERVAL_SEC = 25.0
 WS_CLOSE_UNAUTHORIZED = 4001
+WS_CLOSE_ACCESS_REVOKED = 4003
+
+INVITE_SHARE_TEXT = "Приглашаю тебя в дашборд Kronos! Перейди по ссылке и нажми Start:"
+
+
+class _WsSessionHandle:
+    """Hashable handle for an active WebSocket connection in the per-user registry."""
+
+    def __init__(
+        self,
+        refresh: Callable[[Dict[str, Any]], Coroutine[Any, Any, None]],
+        revoke: Callable[[], Coroutine[Any, Any, None]],
+    ) -> None:
+        self.refresh = refresh
+        self.revoke = revoke
+
+
+class UpdateFlagRequest(BaseModel):
+    flag: str
+    enabled: bool
+
+
+class UpdateRoleRequest(BaseModel):
+    role: str
 
 
 def _server_time_iso() -> str:
@@ -84,16 +126,23 @@ def _stat_file_signature(path: Path) -> Tuple[str, Optional[int], Optional[int],
         return (path.name, None, None, None)
 
 
-def _stat_reports_signatures(reports_dir: Path) -> Tuple[Tuple[Any, ...], Tuple[Any, ...]]:
+def _stat_reports_signatures(
+    reports_dir: Path,
+) -> Tuple[Tuple[Any, ...], Tuple[Any, ...], Tuple[Any, ...]]:
     """
-    Collect lightweight (mtime_ns, size, ino) file signatures for two-tier WS pushing:
+    Collect lightweight (mtime_ns, size, ino) file signatures for real-time WS pushing:
     - live_sig: .live_state.json and .heartbeat
-    - db_sig: *.db and *.db-wal SQLite files
+    - db_sig: trading *.db and *.db-wal SQLite files (excluding users.db)
+    - users_sig: users.db and users.db-wal (for instant cross-process RBAC sync)
     Strictly read-only (never creates directories or files).
     """
     live_sig = (
         _stat_file_signature(reports_dir / ".live_state.json"),
         _stat_file_signature(reports_dir / ".heartbeat"),
+    )
+    users_sig = (
+        _stat_file_signature(reports_dir / "users.db"),
+        _stat_file_signature(reports_dir / "users.db-wal"),
     )
 
     db_entries = []
@@ -102,6 +151,8 @@ def _stat_reports_signatures(reports_dir: Path) -> Tuple[Tuple[Any, ...], Tuple[
             with os.scandir(reports_dir) as it:
                 for entry in it:
                     name = entry.name
+                    if name in ("users.db", "users.db-wal", "users.db-shm"):
+                        continue
                     if name.endswith(".db") or name.endswith(".db-wal"):
                         try:
                             st = entry.stat(follow_symlinks=True)
@@ -111,13 +162,61 @@ def _stat_reports_signatures(reports_dir: Path) -> Tuple[Tuple[Any, ...], Tuple[
         except OSError:
             pass
     db_entries.sort(key=lambda item: item[0])
-    return live_sig, tuple(db_entries)
+    return live_sig, tuple(db_entries), users_sig
 
 
-def _build_ws_full_data(reader: DashboardDataReader, sub_state: Dict[str, Any]) -> Dict[str, Any]:
+def sanitize_overview_for_user(overview: Dict[str, Any], can_view_tech: bool) -> Dict[str, Any]:
+    """
+    Strip technical/infrastructure metadata from /api/overview for users without `can_view_tech`,
+    preserving the exact TypeScript schema and safe financial metrics.
+    """
+    if can_view_tech:
+        return overview
+
+    clean = copy.deepcopy(overview)
+    raw_service = str(clean.get("service_status") or "offline").lower()
+    clean["service_status"] = "online" if raw_service in ("online", "degraded") else "offline"
+    clean["heartbeat_age_sec"] = None
+    clean["broker_type"] = None
+    clean["api_target"] = None
+    clean["last_scan"] = None
+
+    sanitized_accounts = []
+    for acc in clean.get("accounts") or []:
+        if not isinstance(acc, dict):
+            continue
+        is_connected = bool(acc.get("mt5_connected", False)) and str(acc.get("status") or "").lower() == "ok"
+        sanitized_accounts.append({
+            "account": acc.get("account"),
+            "label": acc.get("label"),
+            "server": None,
+            "status": "ok" if is_connected else "offline",
+            "mt5_connected": is_connected,
+            "last_tick_utc": None,
+            "last_error": None,
+            "balance": acc.get("balance", 0.0),
+            "equity": acc.get("equity", 0.0),
+            "floating_pnl": acc.get("floating_pnl", 0.0),
+            "margin_free": acc.get("margin_free"),
+            "open_positions_count": acc.get("open_positions_count", 0),
+        })
+    clean["accounts"] = sanitized_accounts
+    return clean
+
+
+def _build_ws_full_data(
+    reader: DashboardDataReader,
+    sub_state: Dict[str, Any],
+    can_view_tech: bool,
+) -> Dict[str, Any]:
     acc = sub_state["account"]
+    overview = sanitize_overview_for_user(reader.get_overview(), can_view_tech=can_view_tech)
+    if can_view_tech:
+        events = reader.get_events(account=acc, limit=sub_state["events_limit"])
+    else:
+        events = {"account": acc, "count": 0, "events": []}
     return {
-        "overview": reader.get_overview(),
+        "overview": overview,
         "positions": reader.get_positions(account=acc),
         "equity": reader.get_equity(account=acc, days=sub_state["equity_days"]),
         "history": reader.get_history(
@@ -127,14 +226,18 @@ def _build_ws_full_data(reader: DashboardDataReader, sub_state: Dict[str, Any]) 
             offset=sub_state["history_offset"],
         ),
         "stats": reader.get_stats(account=acc),
-        "events": reader.get_events(account=acc, limit=sub_state["events_limit"]),
+        "events": events,
     }
 
 
-def _build_ws_live_data(reader: DashboardDataReader, sub_state: Dict[str, Any]) -> Dict[str, Any]:
+def _build_ws_live_data(
+    reader: DashboardDataReader,
+    sub_state: Dict[str, Any],
+    can_view_tech: bool,
+) -> Dict[str, Any]:
     acc = sub_state["account"]
     return {
-        "overview": reader.get_overview(),
+        "overview": sanitize_overview_for_user(reader.get_overview(), can_view_tech=can_view_tech),
         "positions": reader.get_positions(account=acc),
     }
 
@@ -146,6 +249,100 @@ async def _safe_ws_close(websocket: WebSocket, code: int = WS_CLOSE_UNAUTHORIZED
         pass
 
 
+class _TelegramBridgeHelper:
+    """Best-effort async Telegram Bot API helper used after RBAC mutations from Dashboard."""
+
+    def __init__(self) -> None:
+        self._cached_bot_username: Optional[str] = None
+
+    def _bot_token(self) -> str:
+        return os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+
+    async def get_bot_username(self) -> Optional[str]:
+        env_uname = os.getenv("TELEGRAM_BOT_USERNAME", "").strip().lstrip("@")
+        if env_uname:
+            return env_uname
+        if self._cached_bot_username:
+            return self._cached_bot_username
+        token = self._bot_token()
+        if not token:
+            return None
+        url = f"https://api.telegram.org/bot{token}/getMe"
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                resp = await client.get(url)
+            if resp.is_success:
+                data = resp.json()
+                uname = ((data.get("result") or {}).get("username") or "").strip().lstrip("@")
+                if uname:
+                    self._cached_bot_username = uname
+                    return uname
+        except Exception as exc:
+            logger.debug("Dashboard Telegram getMe skipped: %s", exc)
+        return None
+
+    async def sync_user_commands(self, user: Dict[str, Any]) -> None:
+        token = self._bot_token()
+        if not token:
+            return
+        uid = int(user["user_id"])
+        commands = build_telegram_commands_for_user(user)
+        url = f"https://api.telegram.org/bot{token}/setMyCommands"
+        payload = {
+            "commands": commands,
+            "scope": {"type": "chat", "chat_id": uid},
+        }
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                await client.post(url, json=payload)
+        except Exception as exc:
+            logger.debug("Dashboard Telegram setMyCommands(chat=%s) skipped: %s", uid, exc)
+
+    async def delete_user_commands(self, user_id: int) -> None:
+        token = self._bot_token()
+        if not token:
+            return
+        url = f"https://api.telegram.org/bot{token}/deleteMyCommands"
+        payload = {"scope": {"type": "chat", "chat_id": int(user_id)}}
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                await client.post(url, json=payload)
+        except Exception as exc:
+            logger.debug("Dashboard Telegram deleteMyCommands(chat=%s) skipped: %s", user_id, exc)
+
+    async def send_notice(self, user_id: int, text: str) -> None:
+        token = self._bot_token()
+        if not token:
+            return
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        payload = {
+            "chat_id": int(user_id),
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                await client.post(url, json=payload)
+        except Exception as exc:
+            logger.debug("Dashboard Telegram sendMessage(chat=%s) skipped: %s", user_id, exc)
+
+
+def _format_invite_response(inv: Dict[str, Any], bot_username: Optional[str]) -> Dict[str, Any]:
+    token = inv["token"]
+    url = f"https://t.me/{bot_username}?start=inv_{token}" if bot_username else f"/start inv_{token}"
+    return {
+        "token": token,
+        "url": url,
+        "share_text": INVITE_SHARE_TEXT,
+        "created_by": inv["created_by"],
+        "creator_username": inv.get("creator_username"),
+        "creator_first_name": inv.get("creator_first_name"),
+        "created_at": inv["created_at"],
+        "expires_at": inv["expires_at"],
+    }
+
+
 def create_app(
     reports_dir: Optional[Union[str, Path]] = None,
     static_dir: Optional[Union[str, Path]] = None,
@@ -155,7 +352,7 @@ def create_app(
 ) -> FastAPI:
     app = FastAPI(
         title="Kronos Trading Dashboard API",
-        version="1.1.0",
+        version="2.0.0",
         docs_url="/api/docs" if is_dev_mode() else None,
         redoc_url=None,
         openapi_url="/api/openapi.json" if is_dev_mode() else None,
@@ -170,27 +367,106 @@ def create_app(
                 "http://127.0.0.1:8080",
                 "http://localhost:8080",
             ],
-            allow_methods=["GET"],
+            allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
             allow_headers=["*"],
         )
 
+    tg_bridge = _TelegramBridgeHelper()
+    user_store_holder: Dict[str, Optional[UserStore]] = {"store": None}
+
+    # Active WS handles indexed by user_id
+    ws_registry: Dict[int, Set[_WsSessionHandle]] = {}
+
     def _get_reader() -> DashboardDataReader:
         return DashboardDataReader(_resolve_reports_dir(reports_dir))
+
+    def _get_user_store() -> UserStore:
+        store = user_store_holder["store"]
+        if store is None:
+            store = UserStore(reports_dir=_resolve_reports_dir(reports_dir), auto_seed_env=True)
+            user_store_holder["store"] = store
+        return store
+
+    def _ensure_dev_actor_in_store(user: Dict[str, Any]) -> UserStore:
+        store = _get_user_store()
+        if user.get("dev_mode"):
+            store.ensure_super_admin(
+                user["user_id"],
+                username=user.get("username") or "dev",
+                first_name=user.get("first_name") or "Developer",
+            )
+        return store
+
+    def _auth_dep(
+        x_telegram_init_data: Optional[str] = Header(default=None, alias="X-Telegram-Init-Data"),
+    ) -> Dict[str, Any]:
+        # Avoid eagerly creating reports/users.db in dev mode for pure read-only endpoints
+        if is_dev_mode() and not (x_telegram_init_data or "").strip():
+            return authenticate_dashboard_init_data(None)
+        return authenticate_dashboard_init_data(
+            x_telegram_init_data,
+            user_store=_get_user_store(),
+            reports_dir=_resolve_reports_dir(reports_dir),
+        )
+
+    async def _push_ws_permission_refresh(target_user_id: int, updated_user: Dict[str, Any]) -> None:
+        handles = list(ws_registry.get(int(target_user_id), ()))
+        for h in handles:
+            try:
+                await h.refresh(updated_user)
+            except Exception:
+                pass
+
+    async def _close_ws_for_revoked_user(target_user_id: int) -> None:
+        handles = list(ws_registry.get(int(target_user_id), ()))
+        for h in handles:
+            try:
+                await h.revoke()
+            except Exception:
+                pass
+
+    def _map_access_error(exc: Exception) -> HTTPException:
+        if isinstance(exc, PermissionDeniedError):
+            return HTTPException(status_code=403, detail=str(exc))
+        if isinstance(exc, NotFoundError):
+            return HTTPException(status_code=404, detail=str(exc))
+        if isinstance(exc, (InviteError, AccessError, ValueError)):
+            return HTTPException(status_code=400, detail=str(exc))
+        return HTTPException(status_code=500, detail="Internal access error")
+
+    # Eagerly initialize users.db at startup in production (non-dev) mode so `reports/users.db`
+    # always exists with seeded super_admin right when container starts.
+    if not is_dev_mode():
+        try:
+            _get_user_store()
+        except Exception as exc:
+            logger.warning("Could not initialize users.db at startup: %s", exc)
+
+    # ------------------------------------------------------------------
+    # Public & Core Trading Endpoints
+    # ------------------------------------------------------------------
 
     @app.get("/api/health")
     def health() -> Dict[str, str]:
         return {"status": "ok"}
 
+    @app.get("/api/me")
+    def me(
+        user: Dict[str, Any] = Depends(_auth_dep),
+    ) -> Dict[str, Any]:
+        return build_me_payload(user)
+
     @app.get("/api/overview")
     def overview(
-        _user: Dict[str, Any] = Depends(require_dashboard_auth),
+        user: Dict[str, Any] = Depends(_auth_dep),
     ) -> Dict[str, Any]:
-        return _get_reader().get_overview()
+        can_view_tech = bool(user["permissions"].get("can_view_tech", False))
+        return sanitize_overview_for_user(_get_reader().get_overview(), can_view_tech=can_view_tech)
 
     @app.get("/api/positions")
     def positions(
         account: str = Query(default="all"),
-        _user: Dict[str, Any] = Depends(require_dashboard_auth),
+        _user: Dict[str, Any] = Depends(_auth_dep),
     ) -> Dict[str, Any]:
         return _get_reader().get_positions(account=account)
 
@@ -200,7 +476,7 @@ def create_app(
         result: str = Query(default="all", pattern="^(all|win|loss)$"),
         limit: int = Query(default=50, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
-        _user: Dict[str, Any] = Depends(require_dashboard_auth),
+        _user: Dict[str, Any] = Depends(_auth_dep),
     ) -> Dict[str, Any]:
         return _get_reader().get_history(
             account=account,
@@ -212,7 +488,7 @@ def create_app(
     @app.get("/api/stats")
     def stats(
         account: str = Query(default="all"),
-        _user: Dict[str, Any] = Depends(require_dashboard_auth),
+        _user: Dict[str, Any] = Depends(_auth_dep),
     ) -> Dict[str, Any]:
         return _get_reader().get_stats(account=account)
 
@@ -220,7 +496,7 @@ def create_app(
     def equity(
         account: str = Query(default="all"),
         days: int = Query(default=30, ge=1, le=365),
-        _user: Dict[str, Any] = Depends(require_dashboard_auth),
+        _user: Dict[str, Any] = Depends(_auth_dep),
     ) -> Dict[str, Any]:
         return _get_reader().get_equity(account=account, days=days)
 
@@ -228,9 +504,124 @@ def create_app(
     def events(
         account: str = Query(default="all"),
         limit: int = Query(default=50, ge=1, le=300),
-        _user: Dict[str, Any] = Depends(require_dashboard_auth),
+        user: Dict[str, Any] = Depends(_auth_dep),
     ) -> Dict[str, Any]:
+        if not bool(user["permissions"].get("can_view_tech", False)):
+            raise HTTPException(status_code=403, detail="Insufficient permissions to view technical events")
         return _get_reader().get_events(account=account, limit=limit)
+
+    # ------------------------------------------------------------------
+    # Multi-User RBAC & Invite Management Endpoints
+    # ------------------------------------------------------------------
+
+    @app.get("/api/access/summary")
+    async def access_summary(
+        user: Dict[str, Any] = Depends(_auth_dep),
+    ) -> Dict[str, Any]:
+        perms = user["permissions"]
+        if not perms.get("can_invite") and not perms.get("can_manage_users"):
+            raise HTTPException(status_code=403, detail="Insufficient permissions for access management")
+
+        store = _ensure_dev_actor_in_store(user)
+        bot_uname = await tg_bridge.get_bot_username() if perms.get("can_invite") else None
+        raw_invites = store.list_active_invites(actor_id=user["user_id"]) if perms.get("can_invite") else []
+        invites_out = [_format_invite_response(inv, bot_uname) for inv in raw_invites]
+        users_out = store.list_users() if perms.get("can_manage_users") else []
+
+        return {
+            "me": build_me_payload(user),
+            "invites": invites_out,
+            "users": users_out,
+        }
+
+    @app.post("/api/access/invites")
+    async def create_access_invite(
+        user: Dict[str, Any] = Depends(_auth_dep),
+    ) -> Dict[str, Any]:
+        if not user["permissions"].get("can_invite"):
+            raise HTTPException(status_code=403, detail="Insufficient permissions to create invites")
+
+        store = _ensure_dev_actor_in_store(user)
+        try:
+            inv = store.create_invite(user["user_id"], ttl_hours=24.0)
+        except Exception as exc:
+            raise _map_access_error(exc) from exc
+
+        bot_uname = await tg_bridge.get_bot_username()
+        return _format_invite_response(inv, bot_uname)
+
+    @app.delete("/api/access/invites/{token}")
+    async def revoke_access_invite(
+        token: str,
+        user: Dict[str, Any] = Depends(_auth_dep),
+    ) -> Dict[str, Any]:
+        store = _ensure_dev_actor_in_store(user)
+        try:
+            inv = store.revoke_invite(user["user_id"], token)
+        except Exception as exc:
+            raise _map_access_error(exc) from exc
+        return {"status": "revoked", "token": inv["token"]}
+
+    @app.patch("/api/access/users/{target_user_id}/flags")
+    async def update_user_flag(
+        target_user_id: int,
+        body: UpdateFlagRequest,
+        user: Dict[str, Any] = Depends(_auth_dep),
+    ) -> Dict[str, Any]:
+        if not user["permissions"].get("can_manage_users"):
+            raise HTTPException(status_code=403, detail="Insufficient permissions to manage user flags")
+
+        store = _ensure_dev_actor_in_store(user)
+        try:
+            updated = store.set_user_flag(user["user_id"], target_user_id, body.flag, body.enabled)
+        except Exception as exc:
+            raise _map_access_error(exc) from exc
+
+        await tg_bridge.sync_user_commands(updated)
+        await _push_ws_permission_refresh(target_user_id, updated)
+        return {"user": updated}
+
+    @app.patch("/api/access/users/{target_user_id}/role")
+    async def update_user_role(
+        target_user_id: int,
+        body: UpdateRoleRequest,
+        user: Dict[str, Any] = Depends(_auth_dep),
+    ) -> Dict[str, Any]:
+        if not user["permissions"].get("can_manage_admins"):
+            raise HTTPException(status_code=403, detail="Only super_admin can change user roles")
+
+        store = _ensure_dev_actor_in_store(user)
+        try:
+            updated = store.set_user_role(user["user_id"], target_user_id, body.role)
+        except Exception as exc:
+            raise _map_access_error(exc) from exc
+
+        await tg_bridge.sync_user_commands(updated)
+        await _push_ws_permission_refresh(target_user_id, updated)
+        return {"user": updated}
+
+    @app.delete("/api/access/users/{target_user_id}")
+    async def delete_access_user(
+        target_user_id: int,
+        user: Dict[str, Any] = Depends(_auth_dep),
+    ) -> Dict[str, Any]:
+        if not user["permissions"].get("can_manage_users"):
+            raise HTTPException(status_code=403, detail="Insufficient permissions to remove users")
+
+        store = _ensure_dev_actor_in_store(user)
+        try:
+            removed = store.remove_user(user["user_id"], target_user_id)
+        except Exception as exc:
+            raise _map_access_error(exc) from exc
+
+        await tg_bridge.delete_user_commands(target_user_id)
+        await tg_bridge.send_notice(target_user_id, "🔒 Ваш доступ к боту Kronos закрыт.")
+        await _close_ws_for_revoked_user(target_user_id)
+        return {"status": "removed", "user_id": removed["user_id"]}
+
+    # ------------------------------------------------------------------
+    # Real-Time WebSocket Stream
+    # ------------------------------------------------------------------
 
     @app.websocket("/api/ws")
     async def websocket_stream(websocket: WebSocket) -> None:
@@ -253,10 +644,24 @@ def create_app(
         raw_init = auth_msg.get("init_data")
         init_data_str = raw_init if isinstance(raw_init, str) else ""
         try:
-            authenticate_dashboard_init_data(init_data_str)
+            if is_dev_mode() and not init_data_str.strip():
+                auth_user = authenticate_dashboard_init_data(None)
+            else:
+                auth_user = authenticate_dashboard_init_data(
+                    init_data_str,
+                    user_store=_get_user_store(),
+                    reports_dir=_resolve_reports_dir(reports_dir),
+                )
         except HTTPException:
             await _safe_ws_close(websocket, code=WS_CLOSE_UNAUTHORIZED, reason="Unauthorized")
             return
+
+        user_state: Dict[str, Any] = {
+            "user_id": int(auth_user["user_id"]),
+            "dev_mode": bool(auth_user.get("dev_mode", False)),
+            "me": build_me_payload(auth_user),
+            "revoked": False,
+        }
 
         sub_state: Dict[str, Any] = {
             "account": _normalize_ws_account(auth_msg.get("account")),
@@ -283,7 +688,7 @@ def create_app(
 
         resolved_reports = _resolve_reports_dir(reports_dir)
         send_lock = asyncio.Lock()
-        sig_state: Dict[str, Any] = {"live": None, "db": None}
+        sig_state: Dict[str, Any] = {"live": None, "db": None, "users": None}
         poll_interval = max(0.05, float(ws_poll_interval_sec))
         keepalive_interval = max(1.0, float(ws_keepalive_sec))
 
@@ -292,46 +697,92 @@ def create_app(
                 await websocket.send_json(payload)
 
         async def _send_full_snapshot(msg_type: str = "snapshot") -> None:
+            if user_state["revoked"]:
+                return
             snap_cfg = dict(sub_state)
-            live_sig_before, _ = await asyncio.to_thread(_stat_reports_signatures, resolved_reports)
-            data = await asyncio.to_thread(_build_ws_full_data, DashboardDataReader(resolved_reports), snap_cfg)
-            # Capture db_sig AFTER reading SQLite so WAL read-open side effects never cause a phantom db_update
-            _, db_sig_after = await asyncio.to_thread(_stat_reports_signatures, resolved_reports)
+            me_snap = dict(user_state["me"])
+            can_view_tech = bool(me_snap["permissions"].get("can_view_tech", False))
+            live_sig_before, _, users_sig_before = await asyncio.to_thread(_stat_reports_signatures, resolved_reports)
+            data = await asyncio.to_thread(
+                _build_ws_full_data,
+                DashboardDataReader(resolved_reports),
+                snap_cfg,
+                can_view_tech,
+            )
+            _, db_sig_after, _ = await asyncio.to_thread(_stat_reports_signatures, resolved_reports)
             sig_state["live"] = live_sig_before
             sig_state["db"] = db_sig_after
+            sig_state["users"] = users_sig_before
             await _send_json_safe({
                 "type": msg_type,
                 "account": snap_cfg["account"],
                 "server_time": _server_time_iso(),
+                "me": me_snap,
                 "data": data,
             })
+
+        async def _handle_permission_refresh(updated_user: Dict[str, Any]) -> None:
+            user_state["me"] = build_me_payload(updated_user)
+            await _send_full_snapshot("snapshot")
+
+        async def _handle_revoke() -> None:
+            user_state["revoked"] = True
+            await _safe_ws_close(websocket, code=WS_CLOSE_ACCESS_REVOKED, reason="Access revoked")
+
+        ws_handle = _WsSessionHandle(
+            refresh=_handle_permission_refresh,
+            revoke=_handle_revoke,
+        )
+        uid = user_state["user_id"]
+        ws_registry.setdefault(uid, set()).add(ws_handle)
 
         # 2. Send initial full snapshot right after successful auth
         try:
             await _send_full_snapshot("snapshot")
         except (WebSocketDisconnect, RuntimeError, ConnectionResetError):
+            ws_registry.get(uid, set()).discard(ws_handle)
             return
 
-        # 3. Background watcher for two-level real-time pushes + keepalive ping
+        # 3. Background watcher for real-time trading updates + cross-process RBAC sync + keepalive
         async def _watcher_loop() -> None:
             last_ping_at = time.monotonic()
-            while True:
+            while not user_state["revoked"]:
                 await asyncio.sleep(poll_interval)
-                cur_live, cur_db = await asyncio.to_thread(_stat_reports_signatures, resolved_reports)
+                if user_state["revoked"]:
+                    return
+                cur_live, cur_db, cur_users = await asyncio.to_thread(_stat_reports_signatures, resolved_reports)
+
+                # Detect cross-process user/role/kick changes in reports/users.db
+                if not user_state["dev_mode"] and cur_users != sig_state["users"]:
+                    sig_state["users"] = cur_users
+                    fresh_user = await asyncio.to_thread(_get_user_store().get_user, uid)
+                    if fresh_user is None:
+                        await _handle_revoke()
+                        return
+                    new_me = build_me_payload(fresh_user)
+                    if new_me["role"] != user_state["me"]["role"] or new_me["permissions"] != user_state["me"]["permissions"]:
+                        user_state["me"] = new_me
+                        await _send_full_snapshot("snapshot")
+                        continue
+
                 snap_cfg = dict(sub_state)
+                can_view_tech = bool(user_state["me"]["permissions"].get("can_view_tech", False))
+
                 if cur_db != sig_state["db"]:
                     data = await asyncio.to_thread(
                         _build_ws_full_data,
                         DashboardDataReader(resolved_reports),
                         snap_cfg,
+                        can_view_tech,
                     )
-                    _, db_sig_after = await asyncio.to_thread(_stat_reports_signatures, resolved_reports)
+                    _, db_sig_after, _ = await asyncio.to_thread(_stat_reports_signatures, resolved_reports)
                     sig_state["db"] = db_sig_after
                     sig_state["live"] = cur_live
                     await _send_json_safe({
                         "type": "db_update",
                         "account": snap_cfg["account"],
                         "server_time": _server_time_iso(),
+                        "me": dict(user_state["me"]),
                         "data": data,
                     })
                 elif cur_live != sig_state["live"]:
@@ -340,6 +791,7 @@ def create_app(
                         _build_ws_live_data,
                         DashboardDataReader(resolved_reports),
                         snap_cfg,
+                        can_view_tech,
                     )
                     await _send_json_safe({
                         "type": "live",
@@ -358,7 +810,7 @@ def create_app(
 
         watcher_task = asyncio.create_task(_watcher_loop())
         try:
-            while True:
+            while not user_state["revoked"]:
                 try:
                     msg = await websocket.receive_json()
                 except ValueError:
@@ -382,6 +834,9 @@ def create_app(
         except (WebSocketDisconnect, RuntimeError, ConnectionResetError):
             pass
         finally:
+            ws_registry.get(uid, set()).discard(ws_handle)
+            if uid in ws_registry and not ws_registry[uid]:
+                ws_registry.pop(uid, None)
             watcher_task.cancel()
             try:
                 await watcher_task

@@ -4,6 +4,7 @@ import {
   fetchEquity,
   fetchEvents,
   fetchHistory,
+  fetchMe,
   fetchOverview,
   fetchPositions,
   fetchStats,
@@ -16,6 +17,7 @@ import type {
   EventsResponse,
   HistoryResponse,
   HistoryResultFilter,
+  MeResponse,
   OverviewResponse,
   PositionsResponse,
   StatsResponse,
@@ -28,6 +30,7 @@ const DEFAULT_HISTORY_LIMIT = 25;
 const DEFAULT_EVENTS_LIMIT = 50;
 
 export interface DashboardDataState {
+  me: MeResponse | null;
   account: AccountFilterValue;
   setAccount: (next: AccountFilterValue) => void;
   equityDays: number;
@@ -53,6 +56,7 @@ export interface DashboardDataState {
 }
 
 export function useDashboardData(): DashboardDataState {
+  const [me, setMe] = useState<MeResponse | null>(null);
   const [account, setAccountState] = useState<AccountFilterValue>('all');
   const [equityDays, setEquityDays] = useState<number>(30);
   const [historyResult, setHistoryResultState] = useState<HistoryResultFilter>('all');
@@ -104,7 +108,10 @@ export function useDashboardData(): DashboardDataState {
   }, []);
 
   const applyFullPayload = useCallback(
-    (payload: WsFullDataPayload) => {
+    (payload: WsFullDataPayload, nextMe?: MeResponse) => {
+      if (nextMe) {
+        setMe(nextMe);
+      }
       setOverview(payload.overview);
       setPositions(payload.positions);
       setHistory(payload.history);
@@ -156,6 +163,12 @@ export function useDashboardData(): DashboardDataState {
 
       const p = paramsRef.current;
       try {
+        const meProfile = await fetchMe(controller.signal);
+        if (controller.signal.aborted) {
+          return;
+        }
+
+        const canViewTech = Boolean(meProfile.permissions.can_view_tech);
         const [ov, pos, hist, st, eq, ev] = await Promise.all([
           fetchOverview(controller.signal),
           fetchPositions(p.account, controller.signal),
@@ -170,27 +183,40 @@ export function useDashboardData(): DashboardDataState {
           ),
           fetchStats(p.account, controller.signal),
           fetchEquity(p.account, p.equityDays, controller.signal),
-          fetchEvents(p.account, p.eventsLimit, controller.signal),
+          canViewTech
+            ? fetchEvents(p.account, p.eventsLimit, controller.signal)
+            : Promise.resolve<EventsResponse>({
+                account: p.account,
+                count: 0,
+                events: [],
+              }),
         ]);
 
         if (controller.signal.aborted) {
           return;
         }
 
-        applyFullPayload({
-          overview: ov,
-          positions: pos,
-          history: hist,
-          stats: st,
-          equity: eq,
-          events: ev,
-        });
+        applyFullPayload(
+          {
+            overview: ov,
+            positions: pos,
+            history: hist,
+            stats: st,
+            equity: eq,
+            events: ev,
+          },
+          meProfile,
+        );
       } catch (err) {
         if (controller.signal.aborted) {
           return;
         }
         const message = err instanceof Error ? err.message : 'Не удалось загрузить данные дашборда';
         const status = err instanceof DashboardApiError ? err.status : null;
+        if (status === 401 || status === 403) {
+          setMe(null);
+          setOverview(null);
+        }
         setError(message);
         setErrorStatus(status);
         setIsLoading(false);
@@ -200,15 +226,26 @@ export function useDashboardData(): DashboardDataState {
     [applyFullPayload],
   );
 
-  const probeUnauthorizedDetail = useCallback(async (fallbackReason: string) => {
+  const probeUnauthorizedDetail = useCallback(async (fallbackReason: string, closeCode?: number) => {
+    if (closeCode === 4003) {
+      setMe(null);
+      setOverview(null);
+      setError(fallbackReason || 'Access revoked');
+      setErrorStatus(403);
+      setIsLoading(false);
+      setIsRefreshing(false);
+      return;
+    }
+
     try {
-      await fetchOverview();
-      // Unexpectedly succeeded via REST despite WS 4001
+      await fetchMe();
       setError(fallbackReason);
       setErrorStatus(401);
     } catch (err) {
       const message = err instanceof Error ? err.message : fallbackReason;
       const status = err instanceof DashboardApiError ? err.status : 401;
+      setMe(null);
+      setOverview(null);
       setError(message);
       setErrorStatus(status);
     } finally {
@@ -223,17 +260,17 @@ export function useDashboardData(): DashboardDataState {
       onStatusChange: (nextStatus) => {
         setConnectionStatus(nextStatus);
       },
-      onSnapshot: (payload) => {
-        applyFullPayload(payload);
+      onSnapshot: (payload, _serverTime, nextMe) => {
+        applyFullPayload(payload, nextMe);
       },
       onLive: (payload) => {
         applyLivePayload(payload);
       },
-      onDbUpdate: (payload) => {
-        applyFullPayload(payload);
+      onDbUpdate: (payload, _serverTime, nextMe) => {
+        applyFullPayload(payload, nextMe);
       },
-      onUnauthorized: (reason) => {
-        void probeUnauthorizedDetail(reason);
+      onUnauthorized: (reason, closeCode) => {
+        void probeUnauthorizedDetail(reason, closeCode);
       },
     });
 
@@ -313,7 +350,6 @@ export function useDashboardData(): DashboardDataState {
       }
     }
 
-    // Fallback or AccessDenied retry: reload via REST and re-attempt WS handshake
     const wasAuthError = errorStatusRef.current === 401 || errorStatusRef.current === 403;
     await loadAllRest(false);
     if (client) {
@@ -322,6 +358,7 @@ export function useDashboardData(): DashboardDataState {
   }, [clearRefreshFeedbackTimer, loadAllRest]);
 
   return {
+    me,
     account,
     setAccount,
     equityDays,

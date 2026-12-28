@@ -860,8 +860,11 @@ def test_telegram_commands_formatting_empty_and_populated_and_dashboard_button(t
     )
 
     try:
-        # Auth check: unauthorized chat returns None
-        assert tg.handle_command("/status", chat_id="111111", enforce_auth=True) is None
+        # Auth check: unauthorized chat gets invite-only refusal without leaking trading data
+        unauth_reply = tg.handle_command("/status", chat_id="111111", enforce_auth=True)
+        assert unauth_reply is not None
+        assert "приглашен" in unauth_reply.lower()
+        assert "DEMO 1%" not in unauth_reply and "Баланс" not in unauth_reply
 
         # Empty state checks
         pos_empty = tg.handle_command("/positions", chat_id="999888")
@@ -1273,10 +1276,11 @@ def test_healthchecks_non_blocking_async_ping(tmp_path, monkeypatch):
 # 10. Telegram setMyCommands menu registration on startup
 # ---------------------------------------------------------------------------
 
-def test_telegram_register_commands_payload_and_logging(monkeypatch, caplog):
+def test_telegram_register_commands_payload_and_logging(tmp_path, monkeypatch, caplog):
     import logging
     import re
     from telegram_bot import BOT_COMMANDS
+    from user_store import DEFAULT_BOT_COMMANDS
 
     expected_names = [
         "status",
@@ -1299,7 +1303,11 @@ def test_telegram_register_commands_payload_and_logging(monkeypatch, caplog):
         assert re.fullmatch(r"[a-z0-9_]{1,32}", cmd)
         assert isinstance(desc, str) and 1 <= len(desc.strip()) <= 256
 
-    tg = TelegramController(bot_token="12345:SECRET_TOK", chat_id="777")
+    tg = TelegramController(
+        bot_token="12345:SECRET_TOK",
+        chat_id="777",
+        users_db_path=tmp_path / "users.db",
+    )
     calls: List[Dict[str, Any]] = []
 
     class _OkResp:
@@ -1320,14 +1328,17 @@ def test_telegram_register_commands_payload_and_logging(monkeypatch, caplog):
         ok = tg.register_commands()
 
     assert ok is True
-    assert len(calls) == 1
+    # 1st call: minimal global default scope (start, help); 2nd call: BotCommandScopeChat for super_admin 777
+    assert len(calls) == 2
     assert calls[0]["url"].endswith("/setMyCommands")
-    payload_cmds = calls[0]["json"]["commands"]
-    assert payload_cmds == list(BOT_COMMANDS)
-    assert f"Telegram bot commands registered ({len(BOT_COMMANDS)} commands)" in caplog.text
+    assert calls[0]["json"]["commands"] == list(DEFAULT_BOT_COMMANDS)
+    assert calls[1]["url"].endswith("/setMyCommands")
+    assert calls[1]["json"]["scope"] == {"type": "chat", "chat_id": 777}
+    assert "promote" in [c["command"] for c in calls[1]["json"]["commands"]]
+    assert f"Telegram bot commands registered ({len(DEFAULT_BOT_COMMANDS)} default commands)" in caplog.text
 
     # No-op when bot_token is absent
-    tg_disabled = TelegramController(bot_token="", chat_id="")
+    tg_disabled = TelegramController(bot_token="", chat_id="", users_db_path=tmp_path / "disabled_users.db")
     monkeypatch.setattr(
         tg_disabled._send_session,
         "post",
@@ -1336,7 +1347,7 @@ def test_telegram_register_commands_payload_and_logging(monkeypatch, caplog):
     assert tg_disabled.register_commands() is False
 
 
-def test_telegram_set_my_commands_network_error_does_not_interrupt_polling(monkeypatch, caplog):
+def test_telegram_set_my_commands_network_error_does_not_interrupt_polling(tmp_path, monkeypatch, caplog):
     import logging
 
     tg = TelegramController(
@@ -1344,6 +1355,7 @@ def test_telegram_set_my_commands_network_error_does_not_interrupt_polling(monke
         chat_id="777",
         poll_timeout=1,
         poll_interval=0.05,
+        users_db_path=tmp_path / "poll_users.db",
     )
     set_cmd_called = threading.Event()
     get_updates_called = threading.Event()

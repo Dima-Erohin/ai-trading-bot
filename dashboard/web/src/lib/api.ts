@@ -1,10 +1,15 @@
 import { getInitData } from './telegram';
 import type {
+  AccessInviteRecord,
+  AccessSummaryResponse,
+  AccessUserRecord,
   AccountFilterValue,
   EquityResponse,
   EventsResponse,
+  GranularFlag,
   HistoryResponse,
   HistoryResultFilter,
+  MeResponse,
   OverviewResponse,
   PositionsResponse,
   StatsResponse,
@@ -20,7 +25,14 @@ export class DashboardApiError extends Error {
   }
 }
 
-async function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> {
+async function apiRequest<T>(
+  path: string,
+  options: {
+    method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+    body?: Record<string, unknown>;
+    signal?: AbortSignal;
+  } = {},
+): Promise<T> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
   };
@@ -28,11 +40,15 @@ async function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> {
   if (initData) {
     headers['X-Telegram-Init-Data'] = initData;
   }
+  if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
 
   const response = await fetch(path, {
-    method: 'GET',
+    method: options.method ?? 'GET',
     headers,
-    signal,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    signal: options.signal,
   });
 
   if (!response.ok) {
@@ -51,8 +67,12 @@ async function apiGet<T>(path: string, signal?: AbortSignal): Promise<T> {
   return (await response.json()) as T;
 }
 
+export function fetchMe(signal?: AbortSignal): Promise<MeResponse> {
+  return apiRequest<MeResponse>('/api/me', { signal });
+}
+
 export function fetchOverview(signal?: AbortSignal): Promise<OverviewResponse> {
-  return apiGet<OverviewResponse>('/api/overview', signal);
+  return apiRequest<OverviewResponse>('/api/overview', { signal });
 }
 
 export function fetchPositions(
@@ -60,7 +80,7 @@ export function fetchPositions(
   signal?: AbortSignal,
 ): Promise<PositionsResponse> {
   const params = new URLSearchParams({ account });
-  return apiGet<PositionsResponse>(`/api/positions?${params.toString()}`, signal);
+  return apiRequest<PositionsResponse>(`/api/positions?${params.toString()}`, { signal });
 }
 
 export function fetchHistory(
@@ -78,7 +98,7 @@ export function fetchHistory(
     limit: String(options.limit),
     offset: String(options.offset),
   });
-  return apiGet<HistoryResponse>(`/api/history?${params.toString()}`, signal);
+  return apiRequest<HistoryResponse>(`/api/history?${params.toString()}`, { signal });
 }
 
 export function fetchStats(
@@ -86,7 +106,7 @@ export function fetchStats(
   signal?: AbortSignal,
 ): Promise<StatsResponse> {
   const params = new URLSearchParams({ account });
-  return apiGet<StatsResponse>(`/api/stats?${params.toString()}`, signal);
+  return apiRequest<StatsResponse>(`/api/stats?${params.toString()}`, { signal });
 }
 
 export function fetchEquity(
@@ -95,7 +115,7 @@ export function fetchEquity(
   signal?: AbortSignal,
 ): Promise<EquityResponse> {
   const params = new URLSearchParams({ account, days: String(days) });
-  return apiGet<EquityResponse>(`/api/equity?${params.toString()}`, signal);
+  return apiRequest<EquityResponse>(`/api/equity?${params.toString()}`, { signal });
 }
 
 export function fetchEvents(
@@ -104,5 +124,47 @@ export function fetchEvents(
   signal?: AbortSignal,
 ): Promise<EventsResponse> {
   const params = new URLSearchParams({ account, limit: String(limit) });
-  return apiGet<EventsResponse>(`/api/events?${params.toString()}`, signal);
+  return apiRequest<EventsResponse>(`/api/events?${params.toString()}`, { signal });
+}
+
+export function fetchAccessSummary(signal?: AbortSignal): Promise<AccessSummaryResponse> {
+  return apiRequest<AccessSummaryResponse>('/api/access/summary', { signal });
+}
+
+export function createAccessInvite(): Promise<AccessInviteRecord> {
+  return apiRequest<AccessInviteRecord>('/api/access/invites', { method: 'POST' });
+}
+
+export function revokeAccessInvite(token: string): Promise<{ status: string; token: string }> {
+  return apiRequest<{ status: string; token: string }>(
+    `/api/access/invites/${encodeURIComponent(token)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export function updateAccessUserFlag(
+  userId: number,
+  flag: GranularFlag,
+  enabled: boolean,
+): Promise<{ user: AccessUserRecord }> {
+  return apiRequest<{ user: AccessUserRecord }>(`/api/access/users/${userId}/flags`, {
+    method: 'PATCH',
+    body: { flag, enabled },
+  });
+}
+
+export function updateAccessUserRole(
+  userId: number,
+  role: 'admin' | 'viewer',
+): Promise<{ user: AccessUserRecord }> {
+  return apiRequest<{ user: AccessUserRecord }>(`/api/access/users/${userId}/role`, {
+    method: 'PATCH',
+    body: { role },
+  });
+}
+
+export function removeAccessUser(userId: number): Promise<{ status: string; user_id: number }> {
+  return apiRequest<{ status: string; user_id: number }>(`/api/access/users/${userId}`, {
+    method: 'DELETE',
+  });
 }

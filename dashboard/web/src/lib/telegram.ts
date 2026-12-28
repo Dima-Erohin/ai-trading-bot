@@ -10,6 +10,7 @@ interface TelegramWebAppInstance {
   colorScheme?: 'light' | 'dark';
   ready?: () => void;
   expand?: () => void;
+  openTelegramLink?: (url: string) => void;
   HapticFeedback?: {
     impactOccurred?: (style: 'light' | 'medium' | 'heavy' | 'rigid' | 'soft') => void;
   };
@@ -59,4 +60,18 @@ export function triggerLightHaptic(): void {
   } catch {
     // Ignore outside Telegram Mini App
   }
+}
+
+export function openTelegramShareLink(url: string, text: string): void {
+  const shareUrl = `https://t.me/share/url?url=${encodeURIComponent(url)}&text=${encodeURIComponent(text)}`;
+  const webApp = getWebApp();
+  try {
+    if (typeof webApp?.openTelegramLink === 'function') {
+      webApp.openTelegramLink(shareUrl);
+      return;
+    }
+  } catch {
+    // Fall back to standard browser window.open
+  }
+  window.open(shareUrl, '_blank', 'noopener,noreferrer');
 }

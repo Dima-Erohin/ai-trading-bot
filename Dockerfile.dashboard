@@ -24,6 +24,8 @@ WORKDIR /app
 COPY dashboard/requirements.txt /app/dashboard/requirements.txt
 RUN pip install --no-cache-dir -r /app/dashboard/requirements.txt
 
+COPY user_store.py /app/user_store.py
+
 COPY dashboard/__init__.py \
      dashboard/auth.py \
      dashboard/data_reader.py \

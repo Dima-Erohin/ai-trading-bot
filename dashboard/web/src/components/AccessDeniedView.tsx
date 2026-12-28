@@ -13,11 +13,19 @@ function resolveCopy(status: number | null, detail: string | null): {
 } {
   const lower = (detail ?? '').toLowerCase();
 
+  if (lower.includes('revoked')) {
+    return {
+      title: 'Доступ закрыт',
+      description:
+        'Ваш доступ к дашборду Kronos был отозван администратором. Для входа потребуется новая ссылка-приглашение.',
+    };
+  }
+
   if (status === 403 || lower.includes('not authorized')) {
     return {
-      title: 'Нет доступа',
+      title: 'Доступ только по приглашению',
       description:
-        'Ваш аккаунт Telegram не входит в список разрешённых пользователей дашборда Kronos.',
+        'Для просмотра дашборда Kronos необходимо активировать одноразовую ссылку-приглашение в Telegram-боте.',
     };
   }
 
@@ -30,9 +38,9 @@ function resolveCopy(status: number | null, detail: string | null): {
   }
 
   return {
-    title: 'Доступ ограничен',
+    title: 'Доступ только по приглашению',
     description:
-      'Этот дашборд доступен только авторизованным пользователям через Telegram Mini App.',
+      'Этот дашборд доступен только приглашённым пользователям через Telegram Mini App.',
   };
 }
 
