@@ -5,23 +5,28 @@ __pycache__/
 *.py[cod]
 *.pyo
 .pytest_cache/
+.mypy_cache/
+.coverage
+htmlcov/
 
-# Logs & runtime state
+# Secrets, Keys, Databases & Runtime State
 *.log
+*.db
+*.sqlite
+*.sqlite3
+*-wal
+*-shm
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
 .env
 .env.*
 !.env.example
+reports/*
 reports/.heartbeat
 reports/.live_state.json
-reports/*.json
-reports/*.jsonl
-reports/*.csv
-reports/*.tmp
-reports/*.db
-reports/*.db-wal
-reports/*.db-shm
-reports/gpu_*/
-reports/oos_*/
 !reports/.gitkeep
 
 # Local model weights, MT5 Wine volume, chunks & exported historical datasets (too large for git)
@@ -35,7 +40,14 @@ _chunks/
 *.tgz
 *.zip
 
-# Web Dashboard build & mock artifacts
+# Web Dashboard build, Node & mock artifacts
+node_modules/
 dashboard/web/node_modules/
 dashboard/web/dist/
 dashboard/mock_reports/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

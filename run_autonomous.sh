@@ -14,5 +14,5 @@ else
     PYTHON_EXEC="python"
 fi
 
-echo "Запуск 24/7 автономного торгового бота Kronos Forex AI из $DIR..."
+echo "Запуск 24/7 автономного торгового бота Qweser из $DIR..."
 exec "$PYTHON_EXEC" scheduler.py --daemon "$@"

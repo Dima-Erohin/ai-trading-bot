@@ -26,11 +26,16 @@ services:
     networks:
       - kronos-net
     healthcheck:
-      test: ["CMD-SHELL", "nc -z 127.0.0.1 18812 || exit 1"]
+      test: ["CMD", "python3", "/opt/healthcheck.py"]
       interval: 20s
       timeout: 5s
       retries: 15
       start_period: 120s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
 
   autonomous-trader:
@@ -40,7 +45,7 @@ services:
     container_name: kronos-autonomous-trader
     depends_on:
       mt5-wine:
-        condition: service_healthy
+        condition: service_started
     mem_limit: 512m
     volumes:
       - ./reports:/app/reports
@@ -54,6 +59,11 @@ services:
       - ALLOW_LIVE_TRADING=${ALLOW_LIVE_TRADING:-0}
     networks:
       - kronos-net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
 
   dashboard:
@@ -66,24 +76,34 @@ services:
       - ./reports:/app/reports
     ports:
       - "127.0.0.1:${DASHBOARD_PORT:-8080}:8080"
-    env_file:
-      - .env
     environment:
       - TZ=UTC
       - REPORTS_DIR=/app/reports
       - DASHBOARD_DEV_MODE=${DASHBOARD_DEV_MODE:-0}
+      - DASHBOARD_AUTH_MAX_AGE_SEC=${DASHBOARD_AUTH_MAX_AGE_SEC:-86400}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+      - TELEGRAM_ALLOWED_USER_IDS=${TELEGRAM_ALLOWED_USER_IDS:-}
+      - TELEGRAM_BOT_USERNAME=${TELEGRAM_BOT_USERNAME:-}
     networks:
-      - kronos-net
+      - qweser-dashboard-net
     healthcheck:
       test: ["CMD", "python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3).status == 200 else 1)"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
 
 networks:
   kronos-net:
+    driver: bridge
+  qweser-dashboard-net:
     driver: bridge
 
 volumes:

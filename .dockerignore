@@ -2,6 +2,8 @@
 .env
 .env.*
 !.env.example
+*.pem
+*.key
 
 # Virtual environments & caches
 .venv/
@@ -22,6 +24,7 @@ __pycache__/
 weights/
 weights_finetuned/
 data_history/
+data_history_*/
 mt5_data/
 mt5_data_*/
 _chunks/
@@ -31,6 +34,13 @@ _chunks/
 
 # Runtime outputs, logs & databases
 *.log
+*.db
+*.sqlite
+*.sqlite3
+*-wal
+*-shm
+reports/.heartbeat
+reports/.live_state.json
 reports/*.db
 reports/*.db-wal
 reports/*.db-shm
@@ -42,6 +52,7 @@ reports/gpu_*/
 reports/oos_*/
 
 # Dashboard local artifacts (rebuilt cleanly inside multi-stage Dockerfile.dashboard)
+node_modules/
 dashboard/web/node_modules/
 dashboard/web/dist/
 dashboard/mock_reports/

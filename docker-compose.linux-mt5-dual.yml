@@ -32,6 +32,11 @@ services:
       timeout: 5s
       retries: 15
       start_period: 120s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
 
   mt5-wine-2pct:
@@ -58,6 +63,11 @@ services:
       timeout: 5s
       retries: 15
       start_period: 120s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
 
   autonomous-trader:
@@ -89,6 +99,11 @@ services:
     command: ["python", "scheduler.py", "--daemon", "--broker", "mt5", "--dual-demo"]
     networks:
       - kronos-dual-net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
 
   dashboard:
@@ -101,24 +116,34 @@ services:
       - ./reports:/app/reports
     ports:
       - "127.0.0.1:${DASHBOARD_PORT:-8080}:8080"
-    env_file:
-      - .env
     environment:
       - TZ=UTC
       - REPORTS_DIR=/app/reports
       - DASHBOARD_DEV_MODE=${DASHBOARD_DEV_MODE:-0}
+      - DASHBOARD_AUTH_MAX_AGE_SEC=${DASHBOARD_AUTH_MAX_AGE_SEC:-86400}
+      - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
+      - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+      - TELEGRAM_ALLOWED_USER_IDS=${TELEGRAM_ALLOWED_USER_IDS:-}
+      - TELEGRAM_BOT_USERNAME=${TELEGRAM_BOT_USERNAME:-}
     networks:
-      - kronos-dual-net
+      - qweser-dashboard-net
     healthcheck:
       test: ["CMD", "python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=3).status == 200 else 1)"]
       interval: 30s
       timeout: 5s
       retries: 3
       start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     restart: unless-stopped
 
 networks:
   kronos-dual-net:
+    driver: bridge
+  qweser-dashboard-net:
     driver: bridge
 
 volumes:

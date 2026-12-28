@@ -30,7 +30,6 @@ COPY dashboard/__init__.py \
      dashboard/auth.py \
      dashboard/data_reader.py \
      dashboard/api.py \
-     dashboard/seed_mock_reports.py \
      /app/dashboard/
 
 COPY --from=frontend-builder /web/dist /app/dashboard/web/dist

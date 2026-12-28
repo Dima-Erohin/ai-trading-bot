@@ -1,6 +1,6 @@
 # Семантика риск-менеджмента (`Balance`, `Equity`, дневной лимит, `Kill-Switch`, `/resume` и защита аккаунта)
 
-Документ фиксирует фактическое поведение торгового контура Kronos после внедрения защитных контуров `T01–T35`, `S1–S5` и пакета гейтов `B-soft + ScreenerRank <= 6` (включая живой pre-trade контроль спреда `live_spread / SL <= 15%` в `MT5Broker`).
+Документ фиксирует фактическое поведение торгового контура Qweser (на базе ML-моделей Kronos) после внедрения защитных контуров `T01–T35`, `S1–S5` и пакета гейтов `B-soft + ScreenerRank <= 6` (включая живой pre-trade контроль спреда `live_spread / SL <= 15%` в `MT5Broker`).
 
 ---
 
@@ -65,6 +65,8 @@ remaining_daily_budget  = available_cushion
 | :--- | :--- | :--- | :--- |
 | `/resume` (или `/resume <profile>`) | `resume(reset_daily_counters=False)` | Снимает только `is_paused = False` и очищает `pause_reason`. | **Нет.** `daily_pnl`, `consecutive_losses` и `daily_start_balance` сохраняются. Если дневной лимит всё ещё пробит, защита продолжит блокировать новые входы до `00:00 UTC`. |
 | `/resume reset` (также `--reset`, `reset_daily`, `/resume <profile> reset`) | `resume(reset_daily_counters=True)` | Снимает паузу **и** явно обнуляет `daily_pnl = 0.0`, `consecutive_losses = 0`, обновляя `daily_start_balance` на текущий `Balance`. | **Да** (только по явному запросу оператора). |
+
+> **RBAC:** выполнение `/pause` и `/resume` в Telegram требует роли `admin`/`super_admin` или гранулярного флага `can_pause` в `reports/users.db`.
 
 ---
 
