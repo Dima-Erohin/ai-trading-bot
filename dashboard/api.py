@@ -1,5 +1,5 @@
 """
-Kronos Dashboard & Telegram Mini App FastAPI server.
+Qweser Dashboard & Telegram Mini App FastAPI server.
 
 Serves:
 - Public GET /api/health
@@ -55,7 +55,7 @@ WS_KEEPALIVE_INTERVAL_SEC = 25.0
 WS_CLOSE_UNAUTHORIZED = 4001
 WS_CLOSE_ACCESS_REVOKED = 4003
 
-INVITE_SHARE_TEXT = "Приглашаю в дашборд Kronos — перейди по ссылке выше и нажми Start"
+INVITE_SHARE_TEXT = "Приглашаю в дашборд Qweser — перейди по ссылке выше и нажми Start"
 
 
 class _WsSessionHandle:
@@ -354,10 +354,10 @@ class _TelegramBridgeHelper:
             "result": {
                 "type": "article",
                 "id": str(invite_token),
-                "title": "Приглашение в Kronos",
+                "title": "Приглашение в Qweser",
                 "input_message_content": {
                     "message_text": (
-                        f'Приглашаю в дашборд <b>Kronos</b> — нажми <a href="{escaped_url}">Start</a> '
+                        f'Приглашаю в дашборд <b>Qweser</b> — нажми <a href="{escaped_url}">Start</a> '
                         f"(ссылка действует 24 часа)."
                     ),
                     "parse_mode": "HTML",
@@ -442,7 +442,7 @@ def create_app(
     ws_auth_timeout_sec: float = WS_AUTH_TIMEOUT_SEC,
 ) -> FastAPI:
     app = FastAPI(
-        title="Kronos Trading Dashboard API",
+        title="Qweser Trading Dashboard API",
         version="2.0.0",
         docs_url="/api/docs" if is_dev_mode() else None,
         redoc_url=None,
@@ -772,7 +772,7 @@ def create_app(
             raise _map_access_error(exc) from exc
 
         await tg_bridge.delete_user_commands(target_user_id)
-        await tg_bridge.send_notice(target_user_id, "🔒 Ваш доступ к боту Kronos закрыт.")
+        await tg_bridge.send_notice(target_user_id, "🔒 Ваш доступ к боту Qweser закрыт.")
         await _close_ws_for_revoked_user(target_user_id)
         return {"status": "removed", "user_id": removed["user_id"]}
 

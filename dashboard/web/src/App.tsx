@@ -148,7 +148,7 @@ export function App() {
     return (
       <div className="flex min-h-screen items-center justify-center bg-black px-4 text-zinc-50">
         <div className="kronos-liquid-card rounded-[24px] px-7 py-5 text-center">
-          <p className="text-sm font-semibold tracking-tight text-white">Kronos</p>
+          <p className="text-sm font-semibold tracking-tight text-white">Qweser</p>
           <p className="mt-1 text-xs text-zinc-400">Проверка доступа и загрузка данных...</p>
         </div>
       </div>
@@ -163,7 +163,7 @@ export function App() {
           <div className="flex min-w-0 items-center gap-2.5 pl-1">
             <span className={`h-2 w-2 shrink-0 rounded-full ${statusDot}`} aria-hidden="true" />
             <h1 className="truncate text-sm font-bold tracking-tight text-white sm:text-base">
-              Kronos
+              Qweser
             </h1>
             {canViewTech && (
               <span className="hidden truncate text-xs text-zinc-500 sm:inline">
@@ -233,7 +233,7 @@ export function App() {
           </div>
         </header>
 
-        {/* Liquid Glass Stage: KRONOS lettering refracting naturally behind account cards */}
+        {/* Liquid Glass Stage: QWESER lettering refracting naturally behind account cards */}
         <div className="relative mt-4 pt-9 sm:pt-14">
           <div
             aria-hidden="true"
@@ -241,7 +241,7 @@ export function App() {
           >
             <div className="absolute top-4 h-24 w-64 rounded-full bg-white/[0.10] blur-3xl sm:h-32 sm:w-[420px]" />
             <span className="relative text-[4.4rem] font-extrabold leading-[0.82] tracking-[-0.055em] text-white/92 sm:text-[7.2rem] md:text-[8.8rem]">
-              KRONOS
+              QWESER
             </span>
           </div>
 
@@ -322,7 +322,7 @@ export function App() {
 
         {data.isLoading ? (
           <div className="mt-4 rounded-[24px] bg-[#08080A] p-12 text-center text-sm text-zinc-400 shadow-[inset_0_0_0_1px_rgba(255,255,255,0.06)]">
-            Загрузка портфеля Kronos...
+            Загрузка портфеля Qweser...
           </div>
         ) : (
           <main className="mt-4 space-y-4">

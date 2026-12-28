@@ -829,7 +829,7 @@ def test_rbac_access_endpoints_and_ws_4003_on_user_removal(
     assert r_inv.status_code == 200
     inv_body = r_inv.json()
     assert inv_body["url"].startswith("https://t.me/kronos_bot?start=inv_")
-    assert inv_body["share_text"] == "Приглашаю в дашборд Kronos — перейди по ссылке выше и нажми Start"
+    assert inv_body["share_text"] == "Приглашаю в дашборд Qweser — перейди по ссылке выше и нажми Start"
     assert not inv_body["share_text"].endswith(":")
     assert client.delete(f"/api/access/invites/{inv_body['token']}", headers=adm_headers).status_code == 200
 
@@ -932,12 +932,12 @@ def test_create_invite_prepared_inline_message_success_and_error_fallback(
     res_obj = payload["result"]
     assert res_obj["type"] == "article"
     assert res_obj["id"] == body_ok["token"]
-    assert res_obj["title"] == "Приглашение в Kronos"
+    assert res_obj["title"] == "Приглашение в Qweser"
     assert "reply_markup" not in res_obj
     assert res_obj["input_message_content"]["parse_mode"] == "HTML"
     assert res_obj["input_message_content"]["link_preview_options"] == {"is_disabled": True}
     expected_msg = (
-        f'Приглашаю в дашборд <b>Kronos</b> — нажми <a href="{body_ok["url"]}">Start</a> '
+        f'Приглашаю в дашборд <b>Qweser</b> — нажми <a href="{body_ok["url"]}">Start</a> '
         "(ссылка действует 24 часа)."
     )
     assert res_obj["input_message_content"]["message_text"] == expected_msg

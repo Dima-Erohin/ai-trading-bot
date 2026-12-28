@@ -21,7 +21,7 @@ export function AccountCardCarousel({
   activeAccount,
   onSelectAccount,
   renderCard,
-  ariaLabel = 'Карусель счетов Kronos',
+  ariaLabel = 'Карусель счетов Qweser',
 }: AccountCardCarouselProps) {
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());

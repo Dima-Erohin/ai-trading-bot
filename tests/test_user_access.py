@@ -622,7 +622,7 @@ def test_telegram_start_welcome_for_authorized_guest_and_invite(
         # 1. Authorized super_admin /start -> concise product welcome + /help + WebApp button, NO full command dump
         sa_reply, sa_markup = tg.handle_incoming_message("/start", chat_id=SUPER_ADMIN_ID, user_id=SUPER_ADMIN_ID)
         assert sa_reply is not None
-        assert "Kronos" in sa_reply
+        assert "Qweser" in sa_reply
         assert "/help" in sa_reply
         assert "/promote" not in sa_reply and "/positions" not in sa_reply
         for forbidden in ("modal", "rpyc", "mt5", "tick", "тик:"):
@@ -633,7 +633,7 @@ def test_telegram_start_welcome_for_authorized_guest_and_invite(
         # 2. Unauthorized guest /start -> welcome + access notice + req_access inline button
         guest_reply, guest_markup = tg.handle_incoming_message("/start", chat_id=STRANGER_ID, user_id=STRANGER_ID)
         assert guest_reply is not None
-        assert "Kronos" in guest_reply
+        assert "Qweser" in guest_reply
         assert "доступа" in guest_reply.lower()
         for forbidden in ("modal", "rpyc", "mt5", "tick", "тик:"):
             assert forbidden not in guest_reply.lower()

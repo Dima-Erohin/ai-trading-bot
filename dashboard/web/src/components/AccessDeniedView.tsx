@@ -17,7 +17,7 @@ function resolveCopy(status: number | null, detail: string | null): {
     return {
       title: 'Доступ закрыт',
       description:
-        'Ваш доступ к дашборду Kronos был отозван администратором. Для входа потребуется новая ссылка-приглашение.',
+        'Ваш доступ к дашборду Qweser был отозван администратором. Для входа потребуется новая ссылка-приглашение.',
     };
   }
 
@@ -25,7 +25,7 @@ function resolveCopy(status: number | null, detail: string | null): {
     return {
       title: 'Доступ только по приглашению',
       description:
-        'Для просмотра дашборда Kronos необходимо активировать одноразовую ссылку-приглашение в Telegram-боте.',
+        'Для просмотра дашборда Qweser необходимо активировать одноразовую ссылку-приглашение в Telegram-боте.',
     };
   }
 
@@ -55,14 +55,14 @@ export function AccessDeniedView({
   return (
     <div className="flex min-h-screen items-center justify-center bg-black px-4 py-10 text-zinc-50">
       <main className="relative w-full max-w-md pt-10 sm:pt-12">
-        {/* Signature V2 KRONOS backdrop refracting softly through the top of the Liquid Glass card */}
+        {/* Signature V2 QWESER backdrop refracting softly through the top of the Liquid Glass card */}
         <div
           aria-hidden="true"
           className="pointer-events-none absolute inset-x-0 top-0 flex select-none justify-center overflow-hidden"
         >
           <div className="absolute top-3 h-24 w-60 rounded-full bg-white/[0.10] blur-3xl" />
           <span className="relative text-[4.2rem] font-extrabold leading-[0.82] tracking-[-0.055em] text-white/92 sm:text-[5.2rem]">
-            KRONOS
+            QWESER
           </span>
         </div>
 

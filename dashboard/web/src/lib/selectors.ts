@@ -118,7 +118,7 @@ export function buildAccountCards(
 
   const totalCard: AccountCardModel = {
     id: 'all',
-    title: 'KRONOS TOTAL',
+    title: 'QWESER TOTAL',
     subtitle:
       accounts.length > 0
         ? `${accounts.length} профиля · ${connectedCount}/${accounts.length} онлайн`

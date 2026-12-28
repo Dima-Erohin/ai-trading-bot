@@ -1738,7 +1738,7 @@ class AutonomousRunner:
 
         day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
         lines = [
-            f"📅 <b>Ежедневная сводка Kronos Bot — {html.escape(today_str)} UTC</b>",
+            f"📅 <b>Ежедневная сводка Qweser Bot — {html.escape(today_str)} UTC</b>",
         ]
 
         total_incidents_all = 0
@@ -2339,7 +2339,7 @@ class AutonomousRunner:
                 mode_label = html.escape(raw_mode)
                 startup_send = getattr(self._telegram, "send_tech_message", None) or self._telegram.send_message
                 startup_send(
-                    f"🚀 <b>Kronos Autonomous Trader запущен</b>\n"
+                    f"🚀 <b>Qweser Autonomous Trader запущен</b>\n"
                     f"⚙️ Режим AI: <code>{mode_label}</code>\n"
                     f"🏦 Брокер: <code>{html.escape(self.broker_type.upper())}</code>\n"
                     f"⏱ Тик сопровождения: <b>{self.tick_interval_sec}s</b>\n"

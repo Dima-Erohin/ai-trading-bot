@@ -343,7 +343,7 @@ export function AccessDrawerModal({ open, me, onClose }: AccessDrawerModalProps)
                 Управление доступом
               </h1>
               <p className="text-[11px] text-zinc-400">
-                Приглашения и права пользователей Kronos
+                Приглашения и права пользователей Qweser
               </p>
             </div>
           </div>

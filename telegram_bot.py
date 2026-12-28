@@ -1143,7 +1143,7 @@ class TelegramController:
 
             if not can_view_tech:
                 lines = [
-                    "📊 <b>Kronos — Статус счетов</b>",
+                    "📊 <b>Qweser — Статус счетов</b>",
                 ]
                 for acc in targets:
                     acc_name = str(acc.get("name") or "")
@@ -1178,7 +1178,7 @@ class TelegramController:
                 return "\n".join(lines)
 
             lines = [
-                "🤖 <b>Kronos Dual-Demo Bot — Статус</b>",
+                "🤖 <b>Qweser Dual-Demo Bot — Статус</b>",
                 f"🌍 Сессия: <b>{_esc(session_name)}</b>",
             ]
             for acc in targets:
@@ -1263,7 +1263,7 @@ class TelegramController:
         if not can_view_tech:
             trade_status = "⏸ На паузе" if (paused or kill_switch) else "🟢 Торговля активна"
             lines = [
-                "📊 <b>Kronos — Статус</b>",
+                "📊 <b>Qweser — Статус</b>",
                 f"Состояние: <b>{trade_status}</b>",
                 f"💰 Баланс: <code>{_esc(balance_str)}</code>{equity_str}",
                 f"📊 Плавающий PnL: <b>{_esc(fpnl_str)}</b> | Дневной PnL: <code>{_esc(daily_pnl_str)}</code>",
@@ -1285,7 +1285,7 @@ class TelegramController:
             state_parts.append("ACTIVE")
 
         lines = [
-            "🤖 <b>Kronos Autonomous Bot — Статус</b>",
+            "🤖 <b>Qweser Autonomous Bot — Статус</b>",
             f"⚙️ Мост/Режим: <b>{_esc(' | '.join(state_parts))}</b> | Тик: <code>{_esc(tick_fresh)}</code>",
         ]
         if pause_reason and (paused or kill_switch):
@@ -1322,7 +1322,7 @@ class TelegramController:
         last_error = health.get("last_error", "Нет ошибок")
 
         lines = [
-            "🩺 <b>Kronos Bot — Диагностика 24/7</b>",
+            "🩺 <b>Qweser Bot — Диагностика 24/7</b>",
             f"⏱ Аптайм: <b>{hours}ч {mins}м</b>",
             f"🏦 Брокер: <code>{_esc(broker_type)}</code>",
             f"🧠 AI-движок: <code>{_esc(ai_mode)}</code>",
@@ -1824,7 +1824,7 @@ class TelegramController:
             ("can_close_all", "close_all"),
             ("can_view_tech", "tech"),
         )
-        lines = [f"👥 <b>Пользователи Kronos ({len(users)}):</b>"]
+        lines = [f"👥 <b>Пользователи Qweser ({len(users)}):</b>"]
         for u in users:
             role = u["role"]
             badge = role_badges.get(role, role.upper())
@@ -1864,7 +1864,7 @@ class TelegramController:
         self.sync_user_commands(target_id)
         state_word = "включён" if enabled else "отключён"
         self.send_message(
-            f"🔔 Ваши права в Kronos обновлены: <code>{_esc(flag_name)}</code> — <b>{state_word}</b>.",
+            f"🔔 Ваши права в Qweser обновлены: <code>{_esc(flag_name)}</code> — <b>{state_word}</b>.",
             parse_mode="HTML",
             chat_id=target_id,
         )
@@ -1882,7 +1882,7 @@ class TelegramController:
         removed = self.user_store.remove_user(actor["user_id"], target_id)
         self.delete_user_commands(target_id)
         self.send_message(
-            "🔒 Ваш доступ к боту Kronos закрыт.",
+            "🔒 Ваш доступ к боту Qweser закрыт.",
             parse_mode="HTML",
             chat_id=target_id,
         )
@@ -1897,7 +1897,7 @@ class TelegramController:
         updated = self.user_store.set_user_role(actor["user_id"], target_id, ROLE_ADMIN)
         self.sync_user_commands(target_id)
         self.send_message(
-            "🛡 Вам назначена роль <b>admin</b> в Kronos. Меню команд обновлено.",
+            "🛡 Вам назначена роль <b>admin</b> в Qweser. Меню команд обновлено.",
             parse_mode="HTML",
             chat_id=target_id,
         )
@@ -1912,7 +1912,7 @@ class TelegramController:
         updated = self.user_store.set_user_role(actor["user_id"], target_id, ROLE_VIEWER)
         self.sync_user_commands(target_id)
         self.send_message(
-            "👤 Ваша роль в Kronos изменена на <b>viewer</b>. Меню команд обновлено.",
+            "👤 Ваша роль в Qweser изменена на <b>viewer</b>. Меню команд обновлено.",
             parse_mode="HTML",
             chat_id=target_id,
         )
@@ -1942,7 +1942,7 @@ class TelegramController:
     @staticmethod
     def _cmd_start_authorized() -> str:
         return (
-            "👋 <b>Добро пожаловать в Kronos!</b>\n\n"
+            "👋 <b>Добро пожаловать в Qweser!</b>\n\n"
             "Бот для мониторинга торговых счетов, открытых позиций, "
             "истории сделок и статистики в реальном времени.\n\n"
             "📖 Список доступных команд — /help"
@@ -1951,7 +1951,7 @@ class TelegramController:
     @staticmethod
     def _cmd_start_guest() -> str:
         return (
-            "👋 <b>Добро пожаловать в Kronos!</b>\n\n"
+            "👋 <b>Добро пожаловать в Qweser!</b>\n\n"
             "Бот для мониторинга торговых счетов, открытых позиций, "
             "истории сделок и статистики в реальном времени.\n\n"
             "🔒 Вы пока не добавлены в список доступа. "
@@ -1968,7 +1968,7 @@ class TelegramController:
         uid = req.get("user_id")
         rejections = int(req.get("rejection_count") or 0)
         lines = [
-            "🔔 <b>Запрос на доступ в Kronos</b>",
+            "🔔 <b>Запрос на доступ в Qweser</b>",
             f"👤 Пользователь: <b>{display}</b>",
             f"🆔 ID: <code>{_esc(uid)}</code>",
         ]
@@ -2023,7 +2023,7 @@ class TelegramController:
 
             status = res.get("status")
             if status == "already_member":
-                self.answer_callback_query(cb_id, "У вас уже есть доступ к Kronos.")
+                self.answer_callback_query(cb_id, "У вас уже есть доступ к Qweser.")
                 return
             if status == "already_pending":
                 self.answer_callback_query(cb_id, "Запрос уже отправлен. Ожидайте решения администратора.")
@@ -2167,7 +2167,7 @@ class TelegramController:
         if matched_action == "approve":
             self.sync_user_commands(target_uid)
             self.send_message(
-                "✅ <b>Доступ к Kronos одобрен!</b>\n\n"
+                "✅ <b>Доступ к Qweser одобрен!</b>\n\n"
                 "Теперь вам доступен мониторинг счетов, открытых позиций, "
                 "истории сделок и статистики.\n\n"
                 "📖 Список доступных команд — /help",
@@ -2195,7 +2195,7 @@ class TelegramController:
         cmds = build_telegram_commands_for_user(actor) if actor is not None else [
             {"command": c.lstrip("/"), "description": d} for c, d in self.SUPPORTED_COMMANDS
         ]
-        lines = ["🧭 <b>Доступные команды Kronos:</b>"]
+        lines = ["🧭 <b>Доступные команды Qweser:</b>"]
         for item in cmds:
             lines.append(f"• <code>/{_esc(item['command'])}</code> — {_esc(item['description'])}")
         return "\n".join(lines)
@@ -2236,7 +2236,7 @@ class TelegramController:
                 self.send_message(notify_text, parse_mode="HTML", chat_id=target_uid)
 
             welcome = (
-                "👋 <b>Добро пожаловать в Kronos!</b>\n\n"
+                "👋 <b>Добро пожаловать в Qweser!</b>\n\n"
                 "Ваш доступ активирован. Доступны просмотр балансов, открытых позиций, "
                 "истории сделок и статистики:\n"
                 "• <code>/status</code> — состояние счетов\n"
@@ -2249,7 +2249,7 @@ class TelegramController:
 
         if status == "already_registered":
             return (
-                "✅ У вас уже есть доступ к Kronos. Используйте /status или /help.",
+                "✅ У вас уже есть доступ к Qweser. Используйте /status или /help.",
                 self.get_command_reply_markup("/start"),
             )
 
