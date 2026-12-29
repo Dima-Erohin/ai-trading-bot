@@ -632,6 +632,93 @@ def _seed_single_account(
                     opened = min(c_pass, rng.choice([0, 1, 1]))
                     err_msg = None
 
+                details_payload: Dict[str, Any] = {"gpu": "NVIDIA L4", "rank_cap": 6}
+                if st == "ok" and day_off >= 19:
+                    details_payload.update({
+                        "feed_group": f"{profile['server']}|mt5|UTC",
+                        "data_source": "mt5_live",
+                        "live_spreads_count": 45 if profile["name"] == "demo_1pct" else 43,
+                        "screener": {
+                            "total_loaded": 49,
+                            "low_vol_filtered": 42,
+                            "analyzed_count": 6,
+                        },
+                        "top_candidates": [
+                            {
+                                "rank": 1,
+                                "symbol": "XAU/USD",
+                                "direction": "SHORT",
+                                "verdict": "ACTIONABLE" if c_pass > 0 else "REJECTED",
+                                "reject_reason": None if c_pass > 0 else "ADX_TOO_HIGH",
+                                "confidence": 78.4,
+                                "adx_1h": 24.6 if c_pass > 0 else 34.2,
+                                "r2": 0.812 if c_pass > 0 else None,
+                                "spread_pips": 2.1,
+                                "spread_source": "live",
+                            },
+                            {
+                                "rank": 2,
+                                "symbol": "EUR/USD",
+                                "direction": "LONG",
+                                "verdict": "WAITING",
+                                "reject_reason": None,
+                                "confidence": 73.1,
+                                "adx_1h": 21.8,
+                                "r2": 0.744,
+                                "spread_pips": 0.7,
+                                "spread_source": "live",
+                            },
+                            {
+                                "rank": 3,
+                                "symbol": "XPT/USD",
+                                "direction": "LONG",
+                                "verdict": "REJECTED",
+                                "reject_reason": "ADX_TOO_HIGH",
+                                "confidence": 0.0,
+                                "adx_1h": 34.2,
+                                "r2": None,
+                                "spread_pips": 25.0,
+                                "spread_source": "static",
+                            },
+                            {
+                                "rank": 4,
+                                "symbol": "GBP/USD",
+                                "direction": "SHORT",
+                                "verdict": "REJECTED",
+                                "reject_reason": "LOW_R2",
+                                "confidence": 52.0,
+                                "adx_1h": 19.4,
+                                "r2": 0.371,
+                                "spread_pips": 1.1,
+                                "spread_source": "live",
+                            },
+                            {
+                                "rank": 5,
+                                "symbol": "USD/JPY",
+                                "direction": "LONG",
+                                "verdict": "REJECTED",
+                                "reject_reason": "MODEL_DISAGREEMENT",
+                                "confidence": 44.5,
+                                "adx_1h": 22.1,
+                                "r2": 0.685,
+                                "spread_pips": 0.9,
+                                "spread_source": "live",
+                            },
+                            {
+                                "rank": 6,
+                                "symbol": "GER40",
+                                "direction": "LONG",
+                                "verdict": "REJECTED",
+                                "reject_reason": "SPREAD_TO_SL_TOO_HIGH",
+                                "confidence": 66.2,
+                                "adx_1h": 25.0,
+                                "r2": 0.71,
+                                "spread_pips": 1.8,
+                                "spread_source": "live",
+                            },
+                        ],
+                    })
+
                 conn.execute(
                     """
                     INSERT INTO scan_runs (
@@ -642,7 +729,7 @@ def _seed_single_account(
                     """,
                     (
                         _fmt_iso(scan_ts), st, dur, c_tot, c_pass, opened, err_msg,
-                        json.dumps({"gpu": "NVIDIA L4", "rank_cap": 6}),
+                        json.dumps(details_payload),
                     ),
                 )
                 last_scan_summary = {

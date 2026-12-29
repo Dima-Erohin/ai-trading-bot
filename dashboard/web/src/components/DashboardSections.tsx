@@ -2,6 +2,7 @@ import { useEffect } from 'react';
 import { Radio, Zap } from 'lucide-react';
 import { formatPrice, formatR, formatShortUtc, formatUsd } from '../lib/format';
 import { darkPnlTone, safeFixed } from '../lib/selectors';
+import { ScanDetailsDisclosure } from './ScanDetailsDisclosure';
 import type {
   ClosedTrade,
   DashboardEvent,
@@ -246,7 +247,19 @@ export function TradeHistorySection({
   );
 }
 
-export function EventsFeedSection({ events }: { events: DashboardEvent[] }) {
+export function EventsFeedSection({
+  events,
+  canViewTech = false,
+}: {
+  events: DashboardEvent[];
+  canViewTech?: boolean;
+}) {
+  const latestScanWithCandidatesId = canViewTech
+    ? events.find(
+        (ev) => ev.kind === 'scan' && (ev.scan_details?.top_candidates?.length ?? 0) > 0,
+      )?.id
+    : undefined;
+
   return (
     <section
       aria-label="Лента событий и сканов"
@@ -314,6 +327,13 @@ export function EventsFeedSection({ events }: { events: DashboardEvent[] }) {
                   <p className="mt-1 break-words text-xs leading-relaxed text-zinc-400">
                     {ev.message}
                   </p>
+                  {canViewTech && isScan && ev.scan_details && (
+                    <ScanDetailsDisclosure
+                      eventId={ev.id}
+                      scanDetails={ev.scan_details}
+                      defaultOpen={ev.id === latestScanWithCandidatesId}
+                    />
+                  )}
                 </div>
               </li>
             );

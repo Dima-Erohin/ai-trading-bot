@@ -459,7 +459,10 @@ export function App() {
             )}
 
             {activeTab === 'events' && canViewTech && (
-              <EventsFeedSection events={data.events?.events ?? []} />
+              <EventsFeedSection
+                events={data.events?.events ?? []}
+                canViewTech={canViewTech}
+              />
             )}
           </main>
         )}

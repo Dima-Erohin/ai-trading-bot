@@ -1084,3 +1084,355 @@ def test_prepare_invite_share_endpoint_validation_permissions_and_errors(
     assert client.post(f"/api/access/invites/{rev_inv['token']}/prepare", headers=sa_headers).status_code == 400
 
 
+# ---------------------------------------------------------------------------
+# 6. Scan Details (top-6 rejection summary) & RBAC Isolation
+# ---------------------------------------------------------------------------
+
+def _make_sample_scan_details_json(num_candidates: int = 8) -> str:
+    candidates = [
+        {
+            "rank": 1,
+            "symbol": "XAU/USD",
+            "direction": "SHORT",
+            "verdict": "ACTIONABLE",
+            "reject_reason": None,
+            "confidence": 79.2,
+            "adx_1h": 23.4,
+            "r2": 0.82,
+            "spread_pips": 1.9,
+            "spread_source": "live",
+        },
+        {
+            "rank": 2,
+            "symbol": "XPT/USD",
+            "direction": "LONG",
+            "verdict": "REJECTED",
+            "reject_reason": "ADX_TOO_HIGH",
+            "confidence": 0.0,
+            "adx_1h": 34.2,
+            "r2": None,
+            "spread_pips": 25.0,
+            "spread_source": "static",
+        },
+        {
+            "rank": 3,
+            "symbol": "EUR/USD",
+            "direction": "LONG",
+            "verdict": "WAITING",
+            "reject_reason": None,
+            "confidence": 71.5,
+            "adx_1h": 20.1,
+            "r2": 0.74,
+            "spread_pips": 0.8,
+            "spread_source": "live",
+        },
+        {
+            "rank": 4,
+            "symbol": "GBP/USD",
+            "direction": "SHORT",
+            "verdict": "REJECTED",
+            "reject_reason": "LOW_R2",
+            "confidence": 51.0,
+            "adx_1h": 18.7,
+            "r2": 0.37,
+            "spread_pips": 1.2,
+            "spread_source": "live",
+        },
+        {
+            "rank": 5,
+            "symbol": "USD/JPY",
+            "direction": "LONG",
+            "verdict": "REJECTED",
+            "reject_reason": "MODEL_DISAGREEMENT",
+            "confidence": 42.0,
+            "adx_1h": 22.0,
+            "r2": 0.69,
+            "spread_pips": 1.0,
+            "spread_source": "live",
+        },
+        {
+            "rank": 6,
+            "symbol": "GER40",
+            "direction": "LONG",
+            "verdict": "REJECTED",
+            "reject_reason": "SPREAD_TOO_HIGH",
+            "confidence": 65.0,
+            "adx_1h": 25.5,
+            "r2": 0.71,
+            "spread_pips": 2.4,
+            "spread_source": "live",
+        },
+    ]
+    for extra_rank in range(7, num_candidates + 1):
+        candidates.append({
+            "rank": extra_rank,
+            "symbol": f"EXTRA{extra_rank}",
+            "direction": "SHORT",
+            "verdict": "REJECTED",
+            "reject_reason": "LOW_RR",
+            "confidence": 40.0,
+            "adx_1h": 21.0,
+            "r2": 0.66,
+            "spread_pips": 1.5,
+            "spread_source": "live",
+        })
+    return json.dumps({
+        "feed_group": "Pepperstone-Demo|mt5|UTC",
+        "data_source": "mt5_live",
+        "live_spreads_count": 45,
+        "screener": {
+            "total_loaded": 49,
+            "low_vol_filtered": 42,
+            "analyzed_count": 6,
+        },
+        "top_candidates": candidates,
+    })
+
+
+def test_scan_details_exposed_for_can_view_tech_in_rest_and_ws_and_capped_at_6(
+    seeded_reports_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from storage import TradeDatabase
+    from user_store import UserStore
+
+    viewer_id = 777001122
+    monkeypatch.setenv("REPORTS_DIR", str(seeded_reports_dir))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", BOT_TOKEN)
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", str(ALLOWED_USER_ID))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USER_IDS", "")
+    monkeypatch.setenv("DASHBOARD_DEV_MODE", "0")
+
+    store = UserStore(reports_dir=seeded_reports_dir, auto_seed_env=True)
+    inv = store.create_invite(ALLOWED_USER_ID)
+    store.redeem_invite(inv["token"], viewer_id, username="plain_viewer")
+
+    # Insert a fresh scan_run with 8 candidates to verify cap at 6
+    db = TradeDatabase(
+        seeded_reports_dir / "mt5_demo_1pct.db",
+        initial_balance=10000.0,
+        account_profile="demo_1pct",
+    )
+    try:
+        db.record_scan_run(
+            source="modal",
+            status="ok",
+            duration_sec=12.4,
+            symbols_loaded=49,
+            candidates_total=6,
+            candidates_passed=2,
+            orders_opened=1,
+            details=json.loads(_make_sample_scan_details_json(num_candidates=8)),
+            timestamp_utc=datetime.now(timezone.utc) + timedelta(seconds=5),
+        )
+    finally:
+        db.close()
+
+    client = TestClient(create_app(reports_dir=seeded_reports_dir, ws_poll_interval_sec=0.05))
+    sa_headers = {"X-Telegram-Init-Data": build_telegram_init_data(user_id=ALLOWED_USER_ID)}
+    viewer_headers = {"X-Telegram-Init-Data": build_telegram_init_data(user_id=viewer_id)}
+
+    # 1. REST GET /api/events for can_view_tech=True -> parsed scan_details with <= 6 candidates
+    resp_sa = client.get("/api/events?account=demo_1pct&limit=20", headers=sa_headers)
+    assert resp_sa.status_code == 200
+    scan_events = [e for e in resp_sa.json()["events"] if e["kind"] == "scan"]
+    assert scan_events
+    latest_scan = scan_events[0]
+    sd = latest_scan["scan_details"]
+    assert sd is not None
+    assert sd["feed_group"] == "Pepperstone-Demo|mt5|UTC"
+    assert sd["data_source"] == "mt5_live"
+    assert sd["live_spreads_count"] == 45
+    assert sd["screener"] == {
+        "total_loaded": 49,
+        "low_vol_filtered": 42,
+        "analyzed_count": 6,
+    }
+    assert len(sd["top_candidates"]) == 6
+    assert [c["rank"] for c in sd["top_candidates"]] == [1, 2, 3, 4, 5, 6]
+    assert sd["top_candidates"][1]["symbol"] == "XPT/USD"
+    assert sd["top_candidates"][1]["reject_reason"] == "ADX_TOO_HIGH"
+    assert sd["top_candidates"][1]["adx_1h"] == pytest.approx(34.2)
+    assert sd["top_candidates"][1]["spread_source"] == "static"
+
+    # 2. REST GET /api/events for viewer without can_view_tech -> 403, zero leaks
+    resp_v = client.get("/api/events?account=demo_1pct&limit=20", headers=viewer_headers)
+    assert resp_v.status_code == 403
+    for secret_key in ("scan_details", "top_candidates", "feed_group", "live_spreads_count", "XPT/USD"):
+        assert secret_key not in resp_v.text
+
+    # 3. WS snapshot + db_update for can_view_tech=True receives scan_details
+    with client.websocket_connect("/api/ws") as ws_sa:
+        ws_sa.send_json({
+            "type": "auth",
+            "init_data": build_telegram_init_data(user_id=ALLOWED_USER_ID),
+            "account": "demo_1pct",
+        })
+        snap_sa = ws_sa.receive_json()
+        assert snap_sa["type"] == "snapshot"
+        sa_scans = [e for e in snap_sa["data"]["events"]["events"] if e["kind"] == "scan"]
+        assert sa_scans[0]["scan_details"]["live_spreads_count"] == 45
+        assert len(sa_scans[0]["scan_details"]["top_candidates"]) == 6
+
+        # Trigger db_update with a new scan_run
+        db2 = TradeDatabase(
+            seeded_reports_dir / "mt5_demo_1pct.db",
+            initial_balance=10000.0,
+            account_profile="demo_1pct",
+        )
+        try:
+            db2.record_scan_run(
+                source="modal",
+                status="ok",
+                duration_sec=9.8,
+                symbols_loaded=49,
+                candidates_total=6,
+                candidates_passed=1,
+                orders_opened=0,
+                details=json.loads(_make_sample_scan_details_json(num_candidates=7)),
+                timestamp_utc=datetime.now(timezone.utc) + timedelta(seconds=15),
+            )
+        finally:
+            db2.close()
+
+        upd_sa = ws_sa.receive_json()
+        assert upd_sa["type"] == "db_update"
+        upd_scans = [e for e in upd_sa["data"]["events"]["events"] if e["kind"] == "scan"]
+        assert upd_scans[0]["scan_details"]["feed_group"] == "Pepperstone-Demo|mt5|UTC"
+        assert len(upd_scans[0]["scan_details"]["top_candidates"]) == 6
+
+    # 4. WS snapshot + db_update for viewer without can_view_tech -> events: [], zero leaks
+    with client.websocket_connect("/api/ws") as ws_v:
+        ws_v.send_json({
+            "type": "auth",
+            "init_data": build_telegram_init_data(user_id=viewer_id),
+            "account": "demo_1pct",
+        })
+        snap_v = ws_v.receive_json()
+        assert snap_v["type"] == "snapshot"
+        assert snap_v["data"]["events"] == {"account": "demo_1pct", "count": 0, "events": []}
+        snap_v_dump = json.dumps(snap_v)
+        for leak_marker in ("scan_details", "top_candidates", "feed_group", "live_spreads_count", "screener"):
+            assert leak_marker not in snap_v_dump
+
+        db3 = TradeDatabase(
+            seeded_reports_dir / "mt5_demo_1pct.db",
+            initial_balance=10000.0,
+            account_profile="demo_1pct",
+        )
+        try:
+            db3.record_scan_run(
+                source="modal",
+                status="ok",
+                duration_sec=10.1,
+                symbols_loaded=49,
+                candidates_total=6,
+                candidates_passed=0,
+                orders_opened=0,
+                details=json.loads(_make_sample_scan_details_json(num_candidates=6)),
+                timestamp_utc=datetime.now(timezone.utc) + timedelta(seconds=25),
+            )
+        finally:
+            db3.close()
+
+        upd_v = ws_v.receive_json()
+        assert upd_v["type"] == "db_update"
+        assert upd_v["data"]["events"] == {"account": "demo_1pct", "count": 0, "events": []}
+        upd_v_dump = json.dumps(upd_v)
+        for leak_marker in ("scan_details", "top_candidates", "feed_group", "live_spreads_count", "screener"):
+            assert leak_marker not in upd_v_dump
+
+
+def test_data_reader_scan_details_resilience_legacy_null_and_broken_json(tmp_path: Path):
+    from dashboard.data_reader import DashboardDataReader
+
+    # 1. Legacy DB where `scan_runs` table does NOT have `details_json` column at all
+    legacy_dir = tmp_path / "legacy_reports"
+    legacy_dir.mkdir()
+    legacy_db = legacy_dir / "mt5_demo_1pct.db"
+    conn = sqlite3.connect(str(legacy_db))
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE scan_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp_utc TEXT NOT NULL,
+                source TEXT NOT NULL,
+                status TEXT NOT NULL,
+                duration_sec REAL,
+                symbols_loaded INTEGER NOT NULL DEFAULT 0,
+                candidates_total INTEGER NOT NULL DEFAULT 0,
+                candidates_passed INTEGER NOT NULL DEFAULT 0,
+                orders_opened INTEGER NOT NULL DEFAULT 0,
+                error_message TEXT
+            );
+            INSERT INTO scan_runs (
+                timestamp_utc, source, status, duration_sec,
+                symbols_loaded, candidates_total, candidates_passed, orders_opened
+            ) VALUES ('2026-12-28T06:00:15+00:00', 'modal', 'ok', 11.2, 50, 6, 1, 1);
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    legacy_events = DashboardDataReader(legacy_dir).get_events(account="demo_1pct", limit=10)["events"]
+    assert len(legacy_events) == 1
+    assert legacy_events[0]["kind"] == "scan"
+    assert legacy_events[0]["scan_details"] is None
+
+    # 2. Modern DB with NULL, empty string, broken JSON, non-dict JSON, and legacy-meta-only JSON
+    mixed_dir = tmp_path / "mixed_reports"
+    mixed_dir.mkdir()
+    mixed_db = mixed_dir / "mt5_demo_1pct.db"
+    conn2 = sqlite3.connect(str(mixed_db))
+    try:
+        conn2.executescript(
+            """
+            CREATE TABLE scan_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp_utc TEXT NOT NULL,
+                source TEXT NOT NULL,
+                status TEXT NOT NULL,
+                duration_sec REAL,
+                symbols_loaded INTEGER NOT NULL DEFAULT 0,
+                candidates_total INTEGER NOT NULL DEFAULT 0,
+                candidates_passed INTEGER NOT NULL DEFAULT 0,
+                orders_opened INTEGER NOT NULL DEFAULT 0,
+                error_message TEXT,
+                details_json TEXT
+            );
+            """
+        )
+        rows = [
+            ("2026-12-28T00:00:15+00:00", None),
+            ("2026-12-28T02:00:15+00:00", ""),
+            ("2026-12-28T04:00:15+00:00", "{broken"),
+            ("2026-12-28T06:00:15+00:00", "[1, 2, 3]"),
+            ("2026-12-28T08:00:15+00:00", json.dumps({"gpu": "NVIDIA L4", "rank_cap": 6})),
+            ("2026-12-28T10:00:15+00:00", _make_sample_scan_details_json(num_candidates=8)),
+        ]
+        for ts, raw_json in rows:
+            conn2.execute(
+                """
+                INSERT INTO scan_runs (
+                    timestamp_utc, source, status, duration_sec,
+                    symbols_loaded, candidates_total, candidates_passed, orders_opened, details_json
+                ) VALUES (?, 'modal', 'ok', 10.0, 49, 6, 0, 0, ?)
+                """,
+                (ts, raw_json),
+            )
+        conn2.commit()
+    finally:
+        conn2.close()
+
+    mixed_events = DashboardDataReader(mixed_dir).get_events(account="demo_1pct", limit=20)["events"]
+    assert len(mixed_events) == 6
+    # Newest (10:00) has normalized scan_details with 6 capped candidates
+    assert mixed_events[0]["scan_details"] is not None
+    assert len(mixed_events[0]["scan_details"]["top_candidates"]) == 6
+    # All older NULL / empty / broken / non-dict / gpu-only rows safely produce scan_details=None
+    for ev in mixed_events[1:]:
+        assert ev["scan_details"] is None
+
+
+

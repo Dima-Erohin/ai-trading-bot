@@ -231,3 +231,29 @@ dialog.kronos-access-dialog::backdrop {
   opacity: 0.45;
   cursor: not-allowed;
 }
+
+/* Native <details> disclosure for scan top-6 candidates (progressive slide transition) */
+.kronos-scan-summary {
+  list-style: none;
+}
+
+.kronos-scan-summary::-webkit-details-marker {
+  display: none;
+}
+
+details.kronos-scan-details::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+details.kronos-scan-details:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  details.kronos-scan-details::details-content {
+    transition: block-size 0.22s ease-out, content-visibility 0.22s ease-out, display 0.22s ease-out;
+    transition-behavior: allow-discrete;
+  }
+}

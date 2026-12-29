@@ -156,6 +156,39 @@ export interface EquityResponse {
 
 export type EventSeverity = 'info' | 'success' | 'warning' | 'error';
 
+export type ScanCandidateDirection = 'LONG' | 'SHORT' | 'NEUTRAL';
+
+export type ScanCandidateVerdict = 'ACTIONABLE' | 'WAITING' | 'REJECTED' | 'NEUTRAL';
+
+export type ScanSpreadSource = 'live' | 'static';
+
+export interface ScanScreenerStats {
+  total_loaded: number | null;
+  low_vol_filtered: number | null;
+  analyzed_count: number | null;
+}
+
+export interface ScanCandidateSummary {
+  rank: number;
+  symbol: string;
+  direction: ScanCandidateDirection;
+  verdict: ScanCandidateVerdict;
+  reject_reason: string | null;
+  confidence: number | null;
+  adx_1h: number | null;
+  r2: number | null;
+  spread_pips: number | null;
+  spread_source: ScanSpreadSource | null;
+}
+
+export interface ScanRunDetails {
+  feed_group: string | null;
+  data_source: string | null;
+  live_spreads_count: number | null;
+  screener: ScanScreenerStats | null;
+  top_candidates: ScanCandidateSummary[];
+}
+
 export interface DashboardEvent {
   id: string;
   kind: 'event' | 'scan';
@@ -167,6 +200,7 @@ export interface DashboardEvent {
   symbol: string | null;
   message: string;
   details: Record<string, unknown> | null;
+  scan_details?: ScanRunDetails | null;
 }
 
 export interface EventsResponse {

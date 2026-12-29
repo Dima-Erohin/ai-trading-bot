@@ -103,7 +103,7 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
 
 
 def _safe_opt_float(val: Any) -> Optional[float]:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return None
     try:
         f = float(val)
@@ -112,13 +112,113 @@ def _safe_opt_float(val: Any) -> Optional[float]:
         return None
 
 
+def _safe_opt_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        if isinstance(val, int):
+            return val
+        f = float(val)
+        return int(f) if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _safe_opt_str(val: Any) -> Optional[str]:
+    if val is None or isinstance(val, (bool, dict, list)):
+        return None
+    text = str(val).strip()
+    return text if text else None
+
+
 def _safe_json_loads(raw: Any) -> Optional[Any]:
     if not raw or not isinstance(raw, str):
         return None
     try:
         return json.loads(raw)
-    except ValueError:
+    except (ValueError, TypeError):
         return None
+
+
+def _parse_scan_details(raw: Any) -> Optional[Dict[str, Any]]:
+    """
+    Safely parse and normalize `scan_runs.details_json` into a compact `scan_details`
+    structure for technical users (`can_view_tech=True`).
+    Returns None on NULL, empty string, malformed JSON, non-dict payloads, or legacy
+    records without diagnostic summary fields.
+    """
+    parsed = _safe_json_loads(raw)
+    if not isinstance(parsed, dict):
+        return None
+
+    feed_group = _safe_opt_str(parsed.get("feed_group"))
+    data_source = _safe_opt_str(parsed.get("data_source"))
+    live_spreads_count = _safe_opt_int(parsed.get("live_spreads_count"))
+
+    screener_out: Optional[Dict[str, Optional[int]]] = None
+    raw_screener = parsed.get("screener")
+    if isinstance(raw_screener, dict):
+        scr_norm = {
+            "total_loaded": _safe_opt_int(raw_screener.get("total_loaded")),
+            "low_vol_filtered": _safe_opt_int(raw_screener.get("low_vol_filtered")),
+            "analyzed_count": _safe_opt_int(raw_screener.get("analyzed_count")),
+        }
+        if any(v is not None for v in scr_norm.values()):
+            screener_out = scr_norm
+
+    top_candidates_out: List[Dict[str, Any]] = []
+    raw_candidates = parsed.get("top_candidates")
+    if isinstance(raw_candidates, list):
+        for pos, item in enumerate(raw_candidates, 1):
+            if len(top_candidates_out) >= 6:
+                break
+            if not isinstance(item, dict):
+                continue
+            rank_val = _safe_opt_int(item.get("rank"))
+            if rank_val is None or rank_val <= 0:
+                rank_val = pos
+            symbol = _safe_opt_str(item.get("symbol")) or _safe_opt_str(item.get("ticker")) or ""
+            raw_dir = (_safe_opt_str(item.get("direction")) or "NEUTRAL").upper()
+            direction = raw_dir if raw_dir in ("LONG", "SHORT", "NEUTRAL") else "NEUTRAL"
+            raw_verdict = (_safe_opt_str(item.get("verdict")) or "NEUTRAL").upper()
+            verdict = (
+                raw_verdict
+                if raw_verdict in ("ACTIONABLE", "WAITING", "REJECTED", "NEUTRAL")
+                else "NEUTRAL"
+            )
+            reject_reason = _safe_opt_str(item.get("reject_reason"))
+            raw_spread_src = (_safe_opt_str(item.get("spread_source")) or "").lower()
+            spread_source = raw_spread_src if raw_spread_src in ("live", "static") else None
+
+            top_candidates_out.append({
+                "rank": rank_val,
+                "symbol": symbol,
+                "direction": direction,
+                "verdict": verdict,
+                "reject_reason": reject_reason,
+                "confidence": _safe_opt_float(item.get("confidence")),
+                "adx_1h": _safe_opt_float(item.get("adx_1h")),
+                "r2": _safe_opt_float(item.get("r2")),
+                "spread_pips": _safe_opt_float(item.get("spread_pips")),
+                "spread_source": spread_source,
+            })
+
+    if (
+        feed_group is None
+        and data_source is None
+        and live_spreads_count is None
+        and screener_out is None
+        and not top_candidates_out
+    ):
+        return None
+
+    return {
+        "feed_group": feed_group,
+        "data_source": data_source,
+        "live_spreads_count": live_spreads_count,
+        "screener": screener_out,
+        "top_candidates": top_candidates_out,
+    }
 
 
 def _safe_read_json_file(path: Path) -> Optional[Dict[str, Any]]:
@@ -960,11 +1060,14 @@ class DashboardDataReader:
                             })
 
                     if _table_exists(conn, "scan_runs"):
+                        scan_cols = _table_columns(conn, "scan_runs")
+                        has_details_json = "details_json" in scan_cols
+                        details_col_sql = ", details_json" if has_details_json else ""
                         sc_rows = conn.execute(
-                            """
+                            f"""
                             SELECT id, timestamp_utc, source, status, duration_sec,
                                    symbols_loaded, candidates_total, candidates_passed,
-                                   orders_opened, error_message, details_json
+                                   orders_opened, error_message{details_col_sql}
                             FROM scan_runs
                             ORDER BY timestamp_utc DESC, id DESC
                             LIMIT ?
@@ -977,6 +1080,8 @@ class DashboardDataReader:
                             dur = _safe_opt_float(r["duration_sec"])
                             dur_str = f" ({dur:.1f}s)" if dur is not None else ""
                             err = r["error_message"]
+                            raw_details = r["details_json"] if has_details_json else None
+                            scan_details = _parse_scan_details(raw_details)
                             if st == "error" and err:
                                 msg = f"{src} scan ERROR{dur_str}: {err}"
                             elif st == "skipped":
@@ -1009,8 +1114,9 @@ class DashboardDataReader:
                                     "candidates_passed": int(r["candidates_passed"] or 0),
                                     "orders_opened": int(r["orders_opened"] or 0),
                                     "error_message": err,
-                                    "meta": _safe_json_loads(r["details_json"]),
+                                    "meta": _safe_json_loads(raw_details),
                                 },
+                                "scan_details": scan_details,
                             })
                 finally:
                     conn.close()
