@@ -223,6 +223,7 @@ class MT5Broker(BaseBroker):
         self._all_broker_symbols: List[str] = []
         self._connected = False
         self._bound_account: Optional[Tuple[int, str, int]] = None
+        self._account_company: Optional[str] = None
         self._server_utc_offset_hours: Optional[float] = None
         self.last_reconcile_ok: bool = True
         self.last_reconcile_error: Optional[str] = None
@@ -421,6 +422,7 @@ class MT5Broker(BaseBroker):
                         _format_bound_account_json(acc_login, acc_server, acc_trade_mode),
                     )
                 self._bound_account = current_id
+                self._account_company = str(getattr(acc, "company", "") or "").strip() or None
             except Exception:
                 self._connected = False
                 self._mt5.shutdown()
@@ -481,6 +483,43 @@ class MT5Broker(BaseBroker):
             if self._connected and self._mt5 is not None:
                 self._mt5.shutdown()
                 self._connected = False
+
+    def get_feed_group_key(self, default_server: str = "") -> str:
+        """
+        Read-only идентификатор брокерского фида без блокирующих RPyC-вызовов.
+        Использует закэшированные при connect() метаданные (_bound_account, _server_utc_offset_hours)
+        или fallback на self.server / default_server.
+        """
+        raw_server = ""
+        trade_mode = 0
+        if self._bound_account is not None:
+            raw_server = str(self._bound_account[1] or "")
+            trade_mode = int(self._bound_account[2])
+        if not raw_server and isinstance(self._cached_account_info, dict):
+            raw_server = str(self._cached_account_info.get("server") or "")
+        if not raw_server and self.server:
+            raw_server = str(self.server)
+        if not raw_server and default_server:
+            raw_server = str(default_server)
+
+        norm_server = raw_server.strip().lower()
+        if not norm_server:
+            if self.bridge_host:
+                norm_server = f"{str(self.bridge_host).strip().lower()}:{self.bridge_port or 18812}"
+            else:
+                norm_server = "unknown"
+
+        raw_offset = self._server_utc_offset_hours
+        if raw_offset is not None and not isinstance(raw_offset, bool):
+            try:
+                off_f = float(raw_offset)
+                tz_token = str(int(off_f)) if math.isfinite(off_f) else (default_server.strip().lower() or "unknown")
+            except (TypeError, ValueError):
+                tz_token = default_server.strip().lower() or "unknown"
+        else:
+            tz_token = default_server.strip().lower() or "unknown"
+
+        return f"{norm_server}|mode={trade_mode}|tz={tz_token}"
 
     def _build_symbol_cache(self) -> None:
         symbols = self._mt5.symbols_get()
@@ -930,6 +969,7 @@ class MT5Broker(BaseBroker):
         tp_price: float,
         max_vol: float,
         risk_budget: float,
+        signal_entry_price: Optional[float] = None,
     ) -> Tuple[float, float, float, float, float]:
         """
         Выполняет полную ревалидацию живой котировки, геометрии SL/TP по Bid/Ask,
@@ -993,6 +1033,44 @@ class MT5Broker(BaseBroker):
                 f"(live_spread={live_spread:.6f}, sl_dist={actual_sl_dist:.6f}, "
                 f"ratio={live_spread / actual_sl_dist:.4f} > {max_spread_ratio:.2f})"
             )
+
+        # 1.6. Защита от импульсного дрейфа цены входа относительно исходного сигнала
+        max_drift_ratio = float(getattr(config, "MAX_ENTRY_DRIFT_SL_RATIO", 0.35))
+        if (
+            max_drift_ratio > 0.0
+            and signal_entry_price is not None
+            and not isinstance(signal_entry_price, bool)
+        ):
+            try:
+                sig_entry = float(signal_entry_price)
+            except (TypeError, ValueError):
+                sig_entry = float("nan")
+            if math.isfinite(sig_entry) and sig_entry > 0.0:
+                sig_sl_dist = abs(sig_entry - sl_price)
+                if math.isfinite(sig_sl_dist) and sig_sl_dist > 0.0:
+                    drift = abs(exec_price - sig_entry)
+                    drift_ratio = drift / sig_sl_dist
+                    if drift_ratio > max_drift_ratio + 1e-9:
+                        logger.warning(
+                            "[MT5Broker] entry_price_drift_exceeded для %s (%s): "
+                            "signal_entry=%.5f, exec_price=%.5f, sl=%.5f, drift=%.5f, "
+                            "sl_dist=%.5f, drift/sl=%.4f > %.2f",
+                            sym,
+                            direction,
+                            sig_entry,
+                            exec_price,
+                            sl_price,
+                            drift,
+                            sig_sl_dist,
+                            drift_ratio,
+                            max_drift_ratio,
+                        )
+                        raise _OrderPrecheckRejected(
+                            f"entry_price_drift_exceeded: дрейф цены входа {sym} превышает порог "
+                            f"(signal_entry={sig_entry:.5f}, exec_price={exec_price:.5f}, "
+                            f"drift={drift:.5f}, sl_dist={sig_sl_dist:.5f}, "
+                            f"ratio={drift_ratio:.4f} > {max_drift_ratio:.2f})"
+                        )
 
         # 2. Точный расчёт фактического денежного риска по новой живой цене открытия
         candidate_vol = float(max_vol)
@@ -2976,6 +3054,7 @@ class MT5Broker(BaseBroker):
                     tp_price=tp_price,
                     max_vol=initial_vol,
                     risk_budget=risk_budget,
+                    signal_entry_price=float(entry_price),
                 )
             except _OrderPrecheckRejected as pre_exc:
                 intent_meta["error"] = str(pre_exc)
@@ -3022,6 +3101,7 @@ class MT5Broker(BaseBroker):
                     tp_price=tp_price,
                     max_vol=initial_vol,
                     risk_budget=risk_budget,
+                    signal_entry_price=float(entry_price),
                 )
                 latest_state["exec_price"] = new_px
                 latest_state["vol"] = new_vol

@@ -207,6 +207,12 @@ MODAL_ENDPOINT_URL = os.getenv("MODAL_ENDPOINT_URL", "").strip().rstrip("/")
 MODAL_CONNECT_TIMEOUT_SEC = float(os.getenv("MODAL_CONNECT_TIMEOUT_SEC", "15.0"))
 MODAL_READ_TIMEOUT_SEC = float(os.getenv("MODAL_READ_TIMEOUT_SEC", "145.0"))
 
+# Группировка AI-сканов по уникальному брокерскому фиду и защита от импульсного дрейфа входа
+_ENV_GROUP_SCANS_BY_BROKER = os.getenv("GROUP_SCANS_BY_BROKER", "1").strip().lower()
+GROUP_SCANS_BY_BROKER = _ENV_GROUP_SCANS_BY_BROKER not in ("0", "false", "no", "off")
+_ENV_MAX_ENTRY_DRIFT = os.getenv("MAX_ENTRY_DRIFT_SL_RATIO", "").strip()
+MAX_ENTRY_DRIFT_SL_RATIO = float(_ENV_MAX_ENTRY_DRIFT) if _ENV_MAX_ENTRY_DRIFT else 0.35
+
 # Отчётность, дашборд и внешний мониторинг (Этапы 1–2)
 EQUITY_SNAPSHOT_INTERVAL_MIN = float(os.getenv("EQUITY_SNAPSHOT_INTERVAL_MIN", "15") or "15")
 LIVE_TELEMETRY_OPEN_SEC = float(os.getenv("LIVE_TELEMETRY_OPEN_SEC", "4.0") or "4.0")

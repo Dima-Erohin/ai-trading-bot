@@ -191,6 +191,9 @@ def _make_broker(monkeypatch: pytest.MonkeyPatch, fake_mt5: FakeMT5LiveRevalidat
     monkeypatch.setattr(mt5_broker, "get_mt5_module", lambda **kwargs: fake_mt5)
     monkeypatch.setattr(mt5_broker, "is_mt5_bridge_mode", lambda **kwargs: False)
     monkeypatch.setattr(mt5_broker.time, "sleep", lambda _s: None)
+    # T11 тестирует урезание лота при экстремальном скачке цены +1.30x SL на ретрае после 10020 PRICE_CHANGED;
+    # отключаем drift-гейт локально (сам drift-гейт покрыт отдельными тестами в test_broker_feed_grouping.py).
+    monkeypatch.setattr(mt5_broker.config, "MAX_ENTRY_DRIFT_SL_RATIO", 0.0)
     db = TradeDatabase(db_path=":memory:", initial_balance=10000.0)
     return mt5_broker.MT5Broker(db=db, allow_live=False, dual_demo=False, max_order_retries=3)
 

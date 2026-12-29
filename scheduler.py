@@ -63,6 +63,7 @@ class AccountProfile:
     login: Optional[int] = None
     password: Optional[str] = None
     server: Optional[str] = None
+    feed_group: Optional[str] = None
 
 
 def build_dual_demo_profiles(broker_type: str = "mt5") -> List[AccountProfile]:
@@ -94,6 +95,7 @@ def build_dual_demo_profiles(broker_type: str = "mt5") -> List[AccountProfile]:
         login=_opt_int("MT5_LOGIN_1PCT"),
         password=os.getenv("MT5_PASSWORD_1PCT", "").strip() or None,
         server=os.getenv("MT5_SERVER_1PCT", "").strip() or None,
+        feed_group=os.getenv("MT5_FEED_GROUP_1PCT", "").strip() or None,
     )
     p2 = AccountProfile(
         name="demo_2pct",
@@ -108,6 +110,7 @@ def build_dual_demo_profiles(broker_type: str = "mt5") -> List[AccountProfile]:
         login=_opt_int("MT5_LOGIN_2PCT"),
         password=os.getenv("MT5_PASSWORD_2PCT", "").strip() or None,
         server=os.getenv("MT5_SERVER_2PCT", "").strip() or None,
+        feed_group=os.getenv("MT5_FEED_GROUP_2PCT", "").strip() or None,
     )
     return [p1, p2]
 
@@ -437,7 +440,8 @@ class AutonomousRunner:
         self._last_scan_ok_utc: Optional[datetime] = None
         self._last_error: Optional[str] = None
         self._data_provider: Any = None
-        self._active_data_runtime_name: Optional[str] = None
+        self._active_data_runtime_by_group: Dict[str, str] = {}
+        self._data_failover_lock = threading.Lock()
         self.heartbeat_path: Optional[str] = None
         self.live_state_path: Optional[str] = None
         self.profile_reinit_cooldown_sec: float = float(
@@ -738,16 +742,20 @@ class AutonomousRunner:
             self._refresh_primary_refs()
 
             if self.scheduler.last_scan_slot is None:
+                restored_slots: List[str] = []
+                dbs_checked = 0
                 for acc in self._account_runtimes:
                     db_obj = acc.get("db")
                     if db_obj is not None and hasattr(db_obj, "get_state"):
+                        dbs_checked += 1
                         try:
                             saved_slot = db_obj.get_state("last_scan_slot")
                             if saved_slot:
-                                self.scheduler.mark_scanned(str(saved_slot))
-                                break
+                                restored_slots.append(str(saved_slot))
                         except Exception as exc:
                             logger.debug("Could not restore last_scan_slot from DB: %s", exc)
+                if dbs_checked > 0 and len(restored_slots) == dbs_checked:
+                    self.scheduler.mark_scanned(min(restored_slots))
 
         if self._telegram is None:
             tg_accounts = self._account_runtimes if len(self._account_runtimes) > 1 else None
@@ -817,22 +825,106 @@ class AutonomousRunner:
         acc["data_provider"] = dp
         return dp
 
-    def _get_ordered_data_candidates(self) -> List[Tuple[str, str, Any]]:
-        """Возвращает упорядоченный список кандидатов (name, label, DataProvider) для контролируемого failover."""
-        if self.broker_type == "mt5" and self._account_runtimes:
-            healthy = [acc for acc in self._account_runtimes if self._is_runtime_healthy_for_data(acc)]
+    def _is_group_scans_by_broker_enabled(self) -> bool:
+        return bool(getattr(config, "GROUP_SCANS_BY_BROKER", True))
+
+    def _resolve_runtime_feed_group(self, acc: Dict[str, Any]) -> str:
+        """
+        Определяет детерминированный ключ feed-группы для профиля (без RPyC-вызовов):
+        - при GROUP_SCANS_BY_BROKER=False всегда возвращает 'shared';
+        - при наличии явного profile.feed_group использует его;
+        - иначе использует broker.get_feed_group_key(profile.server) или fallback по server/bridge.
+        """
+        if not self._is_group_scans_by_broker_enabled():
+            return "shared"
+
+        prof = acc.get("profile")
+        explicit = getattr(prof, "feed_group", None) if prof is not None else None
+        if explicit is not None and str(explicit).strip():
+            return str(explicit).strip().lower()
+
+        default_server = str(getattr(prof, "server", "") or "").strip() if prof is not None else ""
+        broker = acc.get("broker")
+        get_key_fn = getattr(broker, "get_feed_group_key", None) if broker is not None else None
+        if callable(get_key_fn):
+            try:
+                key = str(get_key_fn(default_server=default_server) or "").strip()
+                if key:
+                    return key
+            except Exception as exc:
+                logger.debug("Could not resolve feed_group from broker for [%s]: %s", acc.get("name"), exc)
+
+        broker_server = str(getattr(broker, "server", "") or "").strip() if broker is not None else ""
+        eff_server = broker_server or default_server
+        if eff_server:
+            return f"{eff_server.lower()}|mode=0|tz={eff_server.lower()}"
+        if self.broker_type == "mt5" and prof is not None and prof.bridge_host:
+            host_key = f"{str(prof.bridge_host).strip().lower()}:{prof.bridge_port or 18812}"
+            return f"{host_key}|mode=0|tz=unknown"
+        return "shared"
+
+    def _build_feed_groups(self, runtimes: Sequence[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+        """Группирует профили по feed_group с сохранением порядка."""
+        groups: Dict[str, List[Dict[str, Any]]] = {}
+        for acc in runtimes:
+            g_key = self._resolve_runtime_feed_group(acc)
+            groups.setdefault(g_key, []).append(acc)
+        return groups
+
+    def _get_profile_last_scan_slot(self, acc: Dict[str, Any]) -> Optional[str]:
+        db = acc.get("db")
+        if db is not None and callable(getattr(db, "get_state", None)):
+            try:
+                saved = db.get_state("last_scan_slot")
+                if saved:
+                    return str(saved)
+            except Exception as exc:
+                logger.debug("Could not read last_scan_slot from DB [%s]: %s", acc.get("name"), exc)
+        in_mem = acc.get("_last_scan_slot")
+        return str(in_mem) if in_mem else None
+
+    def _get_pending_runtimes_for_slot(self, slot_key: Optional[str]) -> List[Dict[str, Any]]:
+        if not slot_key:
+            return list(self._account_runtimes)
+        pending: List[Dict[str, Any]] = []
+        for acc in self._account_runtimes:
+            if self._get_profile_last_scan_slot(acc) != slot_key:
+                pending.append(acc)
+        return pending
+
+    def _all_runtimes_completed_slot(self, slot_key: str) -> bool:
+        if not self._account_runtimes:
+            return True
+        return all(self._get_profile_last_scan_slot(acc) == slot_key for acc in self._account_runtimes)
+
+    def _get_ordered_data_candidates(
+        self,
+        group_key: Optional[str] = None,
+        group_runtimes: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> List[Tuple[str, str, Any]]:
+        """
+        Возвращает упорядоченный список кандидатов (name, label, DataProvider) для контролируемого failover.
+        При переданном group_runtimes failover строго изолирован внутри этой feed-группы.
+        """
+        eff_group = str(group_key or "shared")
+        runtimes = list(group_runtimes) if group_runtimes is not None else list(self._account_runtimes)
+
+        if self.broker_type == "mt5" and runtimes:
+            healthy = [acc for acc in runtimes if self._is_runtime_healthy_for_data(acc)]
             ordered = list(healthy)
-            # Если уже переключились на рабочий резервный профиль — ставим его первым, пока он здоров
-            if self._active_data_runtime_name:
+            # Если уже переключились на рабочий резервный профиль внутри группы — ставим его первым, пока он здоров
+            with self._data_failover_lock:
+                active_name = self._active_data_runtime_by_group.get(eff_group)
+            if active_name:
                 for idx, acc in enumerate(ordered):
-                    if acc.get("name") == self._active_data_runtime_name:
+                    if acc.get("name") == active_name:
                         if idx > 0:
                             ordered.insert(0, ordered.pop(idx))
                         break
             if not ordered:
                 ordered = [
                     acc
-                    for acc in self._account_runtimes
+                    for acc in runtimes
                     if acc.get("data_provider") is not None or acc.get("broker") is not None or acc.get("profile") is not None
                 ]
             candidates: List[Tuple[str, str, Any]] = []
@@ -843,21 +935,41 @@ class AutonomousRunner:
             if candidates:
                 return candidates
 
-        dp = self._ensure_data_provider()
+        if runtimes:
+            custom_candidates: List[Tuple[str, str, Any]] = []
+            for acc in runtimes:
+                if acc.get("data_provider") is not None:
+                    name = str(acc.get("name") or "account")
+                    label = str(acc.get("label") or name)
+                    custom_candidates.append((name, label, acc["data_provider"]))
+            if custom_candidates:
+                return custom_candidates
+
+        dp = self._ensure_data_provider(group_key=eff_group, group_runtimes=runtimes)
         return [("default", getattr(dp, "source", "default"), dp)]
 
-    def _ensure_data_provider(self) -> Any:
-        if self.broker_type == "mt5" and self._account_runtimes:
-            healthy = [acc for acc in self._account_runtimes if self._is_runtime_healthy_for_data(acc)]
+    def _ensure_data_provider(
+        self,
+        group_key: Optional[str] = None,
+        group_runtimes: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> Any:
+        eff_group = str(group_key or "shared")
+        runtimes = list(group_runtimes) if group_runtimes is not None else list(self._account_runtimes)
+
+        if self.broker_type == "mt5" and runtimes:
+            healthy = [acc for acc in runtimes if self._is_runtime_healthy_for_data(acc)]
             chosen = None
-            if self._active_data_runtime_name:
-                chosen = next((a for a in healthy if a.get("name") == self._active_data_runtime_name), None)
+            with self._data_failover_lock:
+                active_name = self._active_data_runtime_by_group.get(eff_group)
+            if active_name:
+                chosen = next((a for a in healthy if a.get("name") == active_name), None)
             if chosen is None and healthy:
                 chosen = healthy[0]
             if chosen is not None:
                 dp = self._get_data_provider_for_runtime(chosen)
                 self._data_provider = dp
-                self._active_data_runtime_name = str(chosen.get("name") or "")
+                with self._data_failover_lock:
+                    self._active_data_runtime_by_group[eff_group] = str(chosen.get("name") or "")
                 return dp
 
         if self._data_provider is None:
@@ -866,8 +978,8 @@ class AutonomousRunner:
             data_src = "mt5" if self.broker_type == "mt5" else getattr(config, "DATA_SOURCE", "yfinance")
             b_host = None
             b_port = None
-            if self._account_runtimes:
-                prof = self._account_runtimes[0].get("profile")
+            if runtimes:
+                prof = runtimes[0].get("profile")
                 if prof is not None:
                     b_host = prof.bridge_host
                     b_port = prof.bridge_port
@@ -878,16 +990,25 @@ class AutonomousRunner:
             )
         return self._data_provider
 
-    def _fetch_ohlcv_with_failover(
+    def _fetch_ohlcv_with_failover_with_source(
         self,
         symbols: Sequence[str],
         timeframe: str,
         lookback: int,
         drop_incomplete_bar: bool,
         enforce_freshness: bool,
-    ) -> Dict[str, pd.DataFrame]:
-        """Загружает OHLCV через первичный источник с автоматическим failover на следующий здоровый MT5Broker."""
-        candidates = self._get_ordered_data_candidates()
+        group_key: Optional[str] = None,
+        group_runtimes: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> Tuple[Dict[str, pd.DataFrame], str]:
+        """
+        Загружает OHLCV через первичный источник с автоматическим failover строго внутри
+        указанной feed-группы. Возвращает (df_map, data_source_label).
+        """
+        eff_group = str(group_key or "shared")
+        candidates = self._get_ordered_data_candidates(
+            group_key=eff_group,
+            group_runtimes=group_runtimes,
+        )
         failed_sources: List[str] = []
         last_exc: Optional[Exception] = None
 
@@ -903,7 +1024,8 @@ class AutonomousRunner:
                 if data:
                     if failed_sources:
                         logger.warning(
-                            "[DataFailover] Источник данных (%s) переключён с [%s] на [%s] (загружено %d инструментов).",
+                            "[DataFailover][group=%s] Источник данных (%s) переключён с [%s] на [%s] (загружено %d инструментов).",
+                            eff_group,
                             timeframe,
                             ", ".join(failed_sources),
                             label,
@@ -911,11 +1033,13 @@ class AutonomousRunner:
                         )
                     self._data_provider = dp
                     if name != "default":
-                        self._active_data_runtime_name = name
-                    return data
+                        with self._data_failover_lock:
+                            self._active_data_runtime_by_group[eff_group] = name
+                    return data, str(label)
                 failed_sources.append(f"{label} (empty)")
                 logger.warning(
-                    "[DataFailover] Источник [%s] вернул пустые %s свечи — пробуем следующий активный брокер...",
+                    "[DataFailover][group=%s] Источник [%s] вернул пустые %s свечи — пробуем следующий активный брокер группы...",
+                    eff_group,
                     label,
                     timeframe,
                 )
@@ -923,7 +1047,8 @@ class AutonomousRunner:
                 last_exc = exc
                 failed_sources.append(f"{label} ({exc})")
                 logger.warning(
-                    "[DataFailover] Ошибка источника [%s] при загрузке %s свечей: %s — переключение на резервный брокер...",
+                    "[DataFailover][group=%s] Ошибка источника [%s] при загрузке %s свечей: %s — переключение внутри группы...",
+                    eff_group,
                     label,
                     timeframe,
                     exc,
@@ -931,20 +1056,42 @@ class AutonomousRunner:
 
         err_tail = f": {last_exc}" if last_exc is not None else ""
         raise RuntimeError(
-            f"[ModalClient] Не удалось загрузить свежие {timeframe} свечи ни с одного источника "
+            f"[ModalClient][group={eff_group}] Не удалось загрузить свежие {timeframe} свечи ни с одного источника "
             f"({'; '.join(failed_sources)}){err_tail}"
         )
 
-    def _fetch_signals_from_modal(self, force_scan: bool = False) -> Dict[str, Any]:
-        """
-        Собирает свежие 1h + 15m свечи локально (MT5/yfinance), сжимает gzip и отправляет
-        на Modal.com NVIDIA L4 endpoint со строгими таймаутами (connect=15s, read=145s)
-        и максимум 1 ретраем только на транзиентный 502/503/504 (защита квоты GPU).
-        """
-        if not self.modal_endpoint_url:
-            raise RuntimeError("MODAL_ENDPOINT_URL не задан.")
+    def _fetch_ohlcv_with_failover(
+        self,
+        symbols: Sequence[str],
+        timeframe: str,
+        lookback: int,
+        drop_incomplete_bar: bool,
+        enforce_freshness: bool,
+        group_key: Optional[str] = None,
+        group_runtimes: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> Dict[str, pd.DataFrame]:
+        """Загружает OHLCV с автоматическим failover строго внутри указанной feed-группы."""
+        data, _ = self._fetch_ohlcv_with_failover_with_source(
+            symbols=symbols,
+            timeframe=timeframe,
+            lookback=lookback,
+            drop_incomplete_bar=drop_incomplete_bar,
+            enforce_freshness=enforce_freshness,
+            group_key=group_key,
+            group_runtimes=group_runtimes,
+        )
+        return data
 
-        dp = self._ensure_data_provider()
+    def _prefetch_group_ohlcv(
+        self,
+        group_key: str,
+        group_runtimes: Optional[Sequence[Dict[str, Any]]],
+        force_scan: bool = False,
+    ) -> Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame], str, int]:
+        """
+        Фаза A для одной feed-группы: загружает свежие 1h и 15m свечи строго с мостов этой группы.
+        Возвращает (pairs_1h, pairs_15m, data_source_label, target_symbols_count).
+        """
         include_extra = self.broker_type == "mt5"
         universe = config.get_active_trading_universe(include_metals_and_indices=include_extra)
         if self.num_pairs > 0 and self.num_pairs < len(universe):
@@ -953,29 +1100,50 @@ class AutonomousRunner:
             target_symbols = universe
 
         logger.info(
-            "[ModalClient] Подготовка свежих 1h + 15m свечей (%s) для %d инструментов...",
-            getattr(dp, "source", "mt5"),
+            "[ModalClient][group=%s] Подготовка свежих 1h + 15m свечей для %d инструментов...",
+            group_key,
             len(target_symbols),
         )
-        pairs_1h = self._fetch_ohlcv_with_failover(
+        pairs_1h, data_source = self._fetch_ohlcv_with_failover_with_source(
             symbols=target_symbols,
             timeframe=config.MACRO_TIMEFRAME,
             lookback=config.MACRO_LOOKBACK,
             drop_incomplete_bar=config.DROP_INCOMPLETE_BAR,
             enforce_freshness=(not force_scan),
+            group_key=group_key,
+            group_runtimes=group_runtimes,
         )
         self._last_modal_symbols_loaded = len(pairs_1h)
 
         # Для 15m загружаем только те символы, по которым есть свежие 1h бары
         symbols_15m = list(pairs_1h.keys())
-        pairs_15m = self._fetch_ohlcv_with_failover(
+        pairs_15m, data_source_15m = self._fetch_ohlcv_with_failover_with_source(
             symbols=symbols_15m,
             timeframe=config.MICRO_TIMEFRAME,
             lookback=config.MICRO_LOOKBACK,
             drop_incomplete_bar=config.DROP_INCOMPLETE_BAR,
             enforce_freshness=(not force_scan),
+            group_key=group_key,
+            group_runtimes=group_runtimes,
         )
+        return pairs_1h, pairs_15m, (data_source_15m or data_source), len(target_symbols)
 
+    def _post_modal_ohlcv(
+        self,
+        pairs_1h: Dict[str, pd.DataFrame],
+        pairs_15m: Dict[str, pd.DataFrame],
+        force_scan: bool = False,
+        group_key: Optional[str] = None,
+    ) -> Tuple[Dict[str, Any], float]:
+        """
+        Фаза B: сжимает уже загруженные 1h + 15m свечи в gzip и отправляет HTTP POST
+        на Modal.com со строгими таймаутами (connect=15s, read=145s) и максимум 1 ретраем
+        только на транзиентный 502/503/504 или ConnectError. Возвращает (response_dict, elapsed_sec).
+        """
+        if not self.modal_endpoint_url:
+            raise RuntimeError("MODAL_ENDPOINT_URL не задан.")
+
+        grp_tag = f"[group={group_key}]" if group_key else ""
         payload_obj: Dict[str, Any] = {
             "force_scan": bool(force_scan),
             "top_pct": self.top_pct,
@@ -992,7 +1160,8 @@ class AutonomousRunner:
             headers["X-API-Key"] = self.api_key
 
         logger.info(
-            "[ModalClient] Отправка POST %s | 1h=%d, 15m=%d | payload=%.1f КБ (gzip) | timeout=(%.0fs, %.0fs)",
+            "[ModalClient]%s Отправка POST %s | 1h=%d, 15m=%d | payload=%.1f КБ (gzip) | timeout=(%.0fs, %.0fs)",
+            grp_tag,
             self.modal_endpoint_url,
             len(pairs_1h),
             len(pairs_15m),
@@ -1016,20 +1185,22 @@ class AutonomousRunner:
                 if resp.ok:
                     data = resp.json()
                     logger.info(
-                        "[ModalClient] Ответ получен за %.2fs (GPU=%s, signals=%d, actionable=%s, waiting=%s)",
+                        "[ModalClient]%s Ответ получен за %.2fs (GPU=%s, signals=%d, actionable=%s, waiting=%s)",
+                        grp_tag,
                         elapsed,
                         data.get("gpu", "?"),
                         len(data.get("signals", [])),
                         data.get("actionable_signals_count", 0),
                         data.get("waiting_signals_count", 0),
                     )
-                    return data if isinstance(data, dict) else {"signals": []}
+                    return (data if isinstance(data, dict) else {"signals": []}), elapsed
 
                 status = resp.status_code
                 body_preview = resp.text[:300]
                 if status in (502, 503, 504) and attempt == 1:
                     logger.warning(
-                        "[ModalClient] Транзиентный HTTP %d (cold-start?), повтор через 5с: %s",
+                        "[ModalClient]%s Транзиентный HTTP %d (cold-start?), повтор через 5с: %s",
+                        grp_tag,
                         status,
                         body_preview,
                     )
@@ -1044,12 +1215,39 @@ class AutonomousRunner:
             except (requests.ConnectTimeout, requests.ConnectionError) as exc:
                 last_exc = exc
                 if attempt == 1:
-                    logger.warning("[ModalClient] Ошибка подключения к Modal (%s), повтор через 5с...", exc)
+                    logger.warning("[ModalClient]%s Ошибка подключения к Modal (%s), повтор через 5с...", grp_tag, exc)
                     time.sleep(5.0)
                     continue
                 raise RuntimeError(f"Modal connection failed after 2 attempts: {exc}") from exc
 
         raise RuntimeError(f"Modal request failed: {last_exc}")
+
+    def _fetch_signals_from_modal(
+        self,
+        force_scan: bool = False,
+        group_key: Optional[str] = None,
+        group_runtimes: Optional[Sequence[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Собирает свежие 1h + 15m свечи (для указанной группы или всех профилей) и отправляет
+        на Modal.com endpoint.
+        """
+        if not self.modal_endpoint_url:
+            raise RuntimeError("MODAL_ENDPOINT_URL не задан.")
+
+        eff_group = str(group_key or "shared")
+        pairs_1h, pairs_15m, _, _ = self._prefetch_group_ohlcv(
+            group_key=eff_group,
+            group_runtimes=group_runtimes,
+            force_scan=force_scan,
+        )
+        data, _ = self._post_modal_ohlcv(
+            pairs_1h=pairs_1h,
+            pairs_15m=pairs_15m,
+            force_scan=force_scan,
+            group_key=eff_group,
+        )
+        return data
 
     def _ensure_local_bot(self) -> Any:
         if self._local_bot is None:
@@ -1367,6 +1565,7 @@ class AutonomousRunner:
         return {
             "label": str(acc.get("label") or acc.get("name") or "account"),
             "server": server,
+            "feed_group": self._resolve_runtime_feed_group(acc),
             "status": hb_status,
             "mt5_connected": bool(mt5_conn),
             "last_error": last_error_val,
@@ -1682,8 +1881,9 @@ class AutonomousRunner:
                 logger.warning("Could not record equity_snapshot for [%s]: %s", name, exc)
         return written
 
-    def _record_scan_run_all_dbs(
+    def _record_scan_run_for_runtimes(
         self,
+        runtimes: Sequence[Dict[str, Any]],
         *,
         source: str,
         status: str,
@@ -1696,21 +1896,23 @@ class AutonomousRunner:
         error_message: Optional[str] = None,
         details: Optional[Dict[str, Any]] = None,
         now_utc: Optional[datetime] = None,
+        update_summary: bool = True,
     ) -> None:
         now = _normalize_utc(now_utc)
-        self._last_scan_summary = {
-            "timestamp_utc": now.isoformat(),
-            "source": str(source).strip().lower(),
-            "status": str(status).strip().lower(),
-            "duration_sec": round(float(duration_sec), 3) if duration_sec is not None else None,
-            "symbols_loaded": int(symbols_loaded),
-            "candidates_total": int(candidates_total),
-            "candidates_passed": int(candidates_passed),
-            "orders_opened": int(total_orders_opened),
-            "error_message": error_message,
-        }
+        if update_summary:
+            self._last_scan_summary = {
+                "timestamp_utc": now.isoformat(),
+                "source": str(source).strip().lower(),
+                "status": str(status).strip().lower(),
+                "duration_sec": round(float(duration_sec), 3) if duration_sec is not None else None,
+                "symbols_loaded": int(symbols_loaded),
+                "candidates_total": int(candidates_total),
+                "candidates_passed": int(candidates_passed),
+                "orders_opened": int(total_orders_opened),
+                "error_message": error_message,
+            }
         seen_dbs: set = set()
-        for idx, acc in enumerate(self._account_runtimes):
+        for idx, acc in enumerate(runtimes):
             db = acc.get("db")
             if db is None or id(db) in seen_dbs or not callable(getattr(db, "record_scan_run", None)):
                 continue
@@ -1736,6 +1938,37 @@ class AutonomousRunner:
                 )
             except Exception as exc:
                 logger.warning("Could not record scan_run for [%s]: %s", name, exc)
+
+    def _record_scan_run_all_dbs(
+        self,
+        *,
+        source: str,
+        status: str,
+        duration_sec: Optional[float] = None,
+        symbols_loaded: int = 0,
+        candidates_total: int = 0,
+        candidates_passed: int = 0,
+        orders_opened_by_acc: Optional[Dict[str, int]] = None,
+        total_orders_opened: int = 0,
+        error_message: Optional[str] = None,
+        details: Optional[Dict[str, Any]] = None,
+        now_utc: Optional[datetime] = None,
+    ) -> None:
+        self._record_scan_run_for_runtimes(
+            self._account_runtimes,
+            source=source,
+            status=status,
+            duration_sec=duration_sec,
+            symbols_loaded=symbols_loaded,
+            candidates_total=candidates_total,
+            candidates_passed=candidates_passed,
+            orders_opened_by_acc=orders_opened_by_acc,
+            total_orders_opened=total_orders_opened,
+            error_message=error_message,
+            details=details,
+            now_utc=now_utc,
+            update_summary=True,
+        )
 
     def _check_bridge_status_transitions(self, now_utc: Optional[datetime] = None) -> None:
         """
@@ -2197,52 +2430,17 @@ class AutonomousRunner:
             except Exception as exc:
                 logger.debug("Healthchecks ping skipped due to error: %s", exc)
 
-    def run_scan(self, force_scan: bool = False) -> Dict[str, Any]:
-        """Run ONE single Contour 1 AI scan and dispatch identical signals to all accounts (1% / 2%)."""
-        self._ensure_components()
-        t0 = time.monotonic()
-        scan_source = self._get_scan_source()
-        self._last_modal_symbols_loaded = 0
-
-        try:
-            scan_result = self.fetch_ai_signals(force_scan=force_scan)
-        except Exception as exc:
-            dur = time.monotonic() - t0
-            self._record_scan_run_all_dbs(
-                source=scan_source,
-                status="error",
-                duration_sec=dur,
-                symbols_loaded=self._last_modal_symbols_loaded,
-                error_message=str(exc),
-                details={"force_scan": bool(force_scan)},
-            )
-            try:
-                self._write_live_state()
-            except Exception:
-                pass
-            raise
-
-        self._last_scan_ok_utc = datetime.now(timezone.utc)
-        signals = scan_result.get("signals", []) if isinstance(scan_result, dict) else []
-
-        is_skipped = bool(
-            isinstance(scan_result, dict)
-            and (
-                str(scan_result.get("status", "")).strip().lower() == "skipped"
-                or bool(scan_result.get("skipped", False))
-            )
-        )
-
-        multi = len(self._account_runtimes) > 1
-        logger.info(
-            "AI scan returned %d signals. Dispatching to %d account(s)...",
-            len(signals),
-            len(self._account_runtimes),
-        )
+    def _dispatch_signals_to_runtimes(
+        self,
+        runtimes: Sequence[Dict[str, Any]],
+        signals: List[Dict[str, Any]],
+    ) -> Tuple[List[Dict[str, Any]], Dict[str, List[Dict[str, Any]]], Dict[str, int]]:
+        """Параллельно (или последовательно для 1 профиля) передаёт сигналы в TradeManager профилей группы."""
         all_trade_events: List[Dict[str, Any]] = []
         acc_events_by_name: Dict[str, List[Dict[str, Any]]] = {}
         orders_opened_by_acc: Dict[str, int] = {}
         open_event_types = {"ORDER_PLACED", "ORDER_FILLED"}
+        is_global_multi = len(self._account_runtimes) > 1
 
         def _dispatch_to_account(acc: Dict[str, Any], name: str, lbl: Optional[str]) -> Tuple[List[Dict[str, Any]], int]:
             tm = acc.get("trade_manager")
@@ -2274,154 +2472,477 @@ class AutonomousRunner:
                 logger.error("Error dispatching signals to %s: %s", tag, exc, exc_info=True)
                 if self._telegram is not None:
                     self._telegram.send_error_alert(component=tag, error=exc, cooldown_sec=120.0)
-                if not multi:
+                if not is_global_multi:
                     raise
                 return ([], 0)
 
-        if not multi:
-            for idx, acc in enumerate(self._account_runtimes):
+        if len(runtimes) <= 1:
+            for idx, acc in enumerate(runtimes):
                 name = str(acc.get("name") or f"account_{idx + 1}")
-                ev_list, opened_cnt = _dispatch_to_account(acc, name, None)
+                lbl = (acc.get("label") or name) if is_global_multi else None
+                ev_list, opened_cnt = _dispatch_to_account(acc, name, lbl)
                 acc_events_by_name[name] = ev_list
                 orders_opened_by_acc[name] = opened_cnt
                 all_trade_events.extend(ev_list)
-        else:
-            executor = self._get_scan_dispatch_executor(len(self._account_runtimes))
-            submitted_dispatch: List[Tuple[str, Dict[str, Any], concurrent.futures.Future]] = []
-            for idx, acc in enumerate(self._account_runtimes):
-                name = str(acc.get("name") or f"account_{idx + 1}")
-                lbl = acc.get("label") or name
-                if acc.get("trade_manager") is None:
-                    logger.warning(
-                        "Skipping AI signal dispatch for [%s]: profile is currently %s (%s).",
-                        lbl,
-                        acc.get("status", "degraded"),
-                        acc.get("last_error") or "unavailable",
-                    )
-                    acc_events_by_name[name] = []
-                    orders_opened_by_acc[name] = 0
-                    continue
-                fut = executor.submit(_dispatch_to_account, acc, name, lbl)
-                submitted_dispatch.append((name, acc, fut))
+            return all_trade_events, acc_events_by_name, orders_opened_by_acc
 
-            if submitted_dispatch:
-                dispatch_timeout = max(1.0, float(getattr(self, "scan_dispatch_timeout_sec", 60.0)))
-                concurrent.futures.wait(
-                    [f for _, _, f in submitted_dispatch],
-                    timeout=dispatch_timeout,
-                    return_when=concurrent.futures.ALL_COMPLETED,
+        executor = self._get_scan_dispatch_executor(len(self._account_runtimes))
+        submitted_dispatch: List[Tuple[str, Dict[str, Any], concurrent.futures.Future]] = []
+        for idx, acc in enumerate(runtimes):
+            name = str(acc.get("name") or f"account_{idx + 1}")
+            lbl = acc.get("label") or name
+            if acc.get("trade_manager") is None:
+                logger.warning(
+                    "Skipping AI signal dispatch for [%s]: profile is currently %s (%s).",
+                    lbl,
+                    acc.get("status", "degraded"),
+                    acc.get("last_error") or "unavailable",
                 )
-                for name, acc, fut in submitted_dispatch:
-                    lbl = acc.get("label") or name
-                    if fut.done():
-                        try:
-                            ev_list, opened_cnt = fut.result()
-                            acc_events_by_name[name] = ev_list
-                            orders_opened_by_acc[name] = opened_cnt
-                            all_trade_events.extend(ev_list)
-                        except Exception as exc:
-                            tag = f"AI-Dispatch [{lbl}]"
-                            self._last_error = f"[{tag}] {exc}"
-                            acc_events_by_name[name] = []
-                            orders_opened_by_acc[name] = 0
-                            logger.error("Unexpected error collecting %s: %s", tag, exc, exc_info=True)
-                    else:
+                acc_events_by_name[name] = []
+                orders_opened_by_acc[name] = 0
+                continue
+            fut = executor.submit(_dispatch_to_account, acc, name, lbl)
+            submitted_dispatch.append((name, acc, fut))
+
+        if submitted_dispatch:
+            dispatch_timeout = max(1.0, float(getattr(self, "scan_dispatch_timeout_sec", 60.0)))
+            concurrent.futures.wait(
+                [f for _, _, f in submitted_dispatch],
+                timeout=dispatch_timeout,
+                return_when=concurrent.futures.ALL_COMPLETED,
+            )
+            for name, acc, fut in submitted_dispatch:
+                lbl = acc.get("label") or name
+                if fut.done():
+                    try:
+                        ev_list, opened_cnt = fut.result()
+                        acc_events_by_name[name] = ev_list
+                        orders_opened_by_acc[name] = opened_cnt
+                        all_trade_events.extend(ev_list)
+                    except Exception as exc:
                         tag = f"AI-Dispatch [{lbl}]"
-                        timeout_err = TimeoutError(f"AI-Dispatch timeout (>{dispatch_timeout:.1f}s)")
-                        self._last_error = f"[{tag}] {timeout_err}"
+                        self._last_error = f"[{tag}] {exc}"
                         acc_events_by_name[name] = []
                         orders_opened_by_acc[name] = 0
-                        logger.warning(
-                            "%s still running after %.1fs; continuing without blocking other accounts.",
-                            tag,
-                            dispatch_timeout,
-                        )
-                        if self._telegram is not None:
-                            self._telegram.send_error_alert(component=tag, error=timeout_err, cooldown_sec=120.0)
+                        logger.error("Unexpected error collecting %s: %s", tag, exc, exc_info=True)
+                else:
+                    tag = f"AI-Dispatch [{lbl}]"
+                    timeout_err = TimeoutError(f"AI-Dispatch timeout (>{dispatch_timeout:.1f}s)")
+                    self._last_error = f"[{tag}] {timeout_err}"
+                    acc_events_by_name[name] = []
+                    orders_opened_by_acc[name] = 0
+                    logger.warning(
+                        "%s still running after %.1fs; continuing without blocking other accounts.",
+                        tag,
+                        dispatch_timeout,
+                    )
+                    if self._telegram is not None:
+                        self._telegram.send_error_alert(component=tag, error=timeout_err, cooldown_sec=120.0)
 
-        dur = time.monotonic() - t0
-        symbols_loaded = int(
-            (scan_result.get("scanned_pairs_count") if isinstance(scan_result, dict) else 0)
-            or self._last_modal_symbols_loaded
-            or len(signals)
+        return all_trade_events, acc_events_by_name, orders_opened_by_acc
+
+    def run_scan(self, force_scan: bool = False, slot_key: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Выполняет Contour 1 AI-скан с группировкой по уникальному брокерскому фиду (`GROUP_SCANS_BY_BROKER`):
+        - Фаза A: параллельная предзагрузка 1h + 15m OHLCV по каждой ожидающей группе (failover строго внутри группы).
+        - Фаза B: последовательная отправка POST на Modal GPU (переиспользование прогретого контейнера).
+        - Фаза C: диспетчеризация сигналов, запись scan_runs и фиксация last_scan_slot независимо по каждой группе.
+        При частичном сбое успешные группы фиксируют slot_key, а упавшие допрогоняются на ретрае без дублей.
+        """
+        self._ensure_components()
+        t_total_start = time.monotonic()
+        scan_source = self._get_scan_source()
+        self._last_modal_symbols_loaded = 0
+
+        pending_runtimes = self._get_pending_runtimes_for_slot(slot_key)
+        if not pending_runtimes:
+            if slot_key:
+                self.scheduler.mark_scanned(slot_key)
+                logger.info("[Scan] Все профили уже завершили слот %s UTC — пропуск.", slot_key)
+            return {
+                "scan": {"signals": [], "status": "already_completed"},
+                "events": [],
+                "groups": {},
+                "slot_key": slot_key,
+                "completed_groups": [],
+                "failed_groups": {},
+                "partial_failure": False,
+            }
+
+        feed_groups = self._build_feed_groups(pending_runtimes)
+        logger.info(
+            "[Scan] Старт AI-скана (slot=%s, grouped=%s, groups=%d: %s)",
+            slot_key or "manual",
+            self._is_group_scans_by_broker_enabled(),
+            len(feed_groups),
+            ", ".join(
+                f"{g}=[{','.join(str(a.get('name') or '') for a in rts)}]"
+                for g, rts in feed_groups.items()
+            ),
         )
-        candidates_total = int(
-            (scan_result.get("candidates_total") if isinstance(scan_result, dict) else None)
-            if isinstance(scan_result, dict) and scan_result.get("candidates_total") is not None
-            else len(signals)
-        )
-        actionable_cnt = int(scan_result.get("actionable_signals_count", 0) or 0) if isinstance(scan_result, dict) else 0
-        waiting_cnt = int(scan_result.get("waiting_signals_count", 0) or 0) if isinstance(scan_result, dict) else 0
-        candidates_passed = actionable_cnt + waiting_cnt
-        if candidates_passed == 0 and signals:
-            candidates_passed = sum(
-                1
-                for s in signals
-                if isinstance(s, dict) and str(s.get("action", "")).upper() in ("LONG", "SHORT", "WAIT_PULLBACK")
+
+        has_custom_fetch = "fetch_ai_signals" in self.__dict__
+        use_modal_grouped = bool(self.modal_endpoint_url) and not has_custom_fetch
+
+        prefetched: Dict[str, Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame], str, int, float]] = {}
+        modal_results: Dict[str, Tuple[Dict[str, Any], float, int, int, str]] = {}
+        group_errors: Dict[str, Exception] = {}
+
+        if use_modal_grouped:
+            # --- Фаза A: Параллельная предзагрузка OHLCV по группам ---
+            def _fetch_one_group(g_key: str, g_rts: List[Dict[str, Any]]) -> Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame], str, int, float]:
+                t_a = time.monotonic()
+                p1h, p15m, src_lbl, target_cnt = self._prefetch_group_ohlcv(
+                    group_key=g_key,
+                    group_runtimes=g_rts,
+                    force_scan=force_scan,
+                )
+                return p1h, p15m, src_lbl, target_cnt, (time.monotonic() - t_a)
+
+            if len(feed_groups) == 1:
+                only_key, only_rts = next(iter(feed_groups.items()))
+                try:
+                    prefetched[only_key] = _fetch_one_group(only_key, only_rts)
+                except Exception as exc:
+                    group_errors[only_key] = exc
+                    logger.error("[Scan][group=%s] Ошибка сбора OHLCV: %s", only_key, exc, exc_info=True)
+                    self._record_scan_run_for_runtimes(
+                        only_rts,
+                        source=scan_source,
+                        status="error",
+                        duration_sec=time.monotonic() - t_total_start,
+                        symbols_loaded=0,
+                        error_message=str(exc),
+                        details={
+                            "force_scan": bool(force_scan),
+                            "feed_group": only_key,
+                            "stage": "ohlcv",
+                            "slot": slot_key,
+                        },
+                        update_summary=False,
+                    )
+            else:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=len(feed_groups),
+                    thread_name_prefix="OHLCVPrefetch",
+                ) as prefetch_exec:
+                    fut_map = {
+                        g_key: prefetch_exec.submit(_fetch_one_group, g_key, g_rts)
+                        for g_key, g_rts in feed_groups.items()
+                    }
+                    for g_key, fut in fut_map.items():
+                        g_rts = feed_groups[g_key]
+                        try:
+                            prefetched[g_key] = fut.result()
+                        except Exception as exc:
+                            group_errors[g_key] = exc
+                            logger.error("[Scan][group=%s] Ошибка сбора OHLCV: %s", g_key, exc, exc_info=True)
+                            self._record_scan_run_for_runtimes(
+                                g_rts,
+                                source=scan_source,
+                                status="error",
+                                duration_sec=time.monotonic() - t_total_start,
+                                symbols_loaded=0,
+                                error_message=str(exc),
+                                details={
+                                    "force_scan": bool(force_scan),
+                                    "feed_group": g_key,
+                                    "stage": "ohlcv",
+                                    "slot": slot_key,
+                                },
+                                update_summary=False,
+                            )
+
+            # --- Фаза B: Последовательный вызов Modal GPU (переиспользование прогретого контейнера) ---
+            for g_key, (pairs_1h, pairs_15m, data_source, target_cnt, ohlcv_sec) in prefetched.items():
+                g_rts = feed_groups[g_key]
+                t_b = time.monotonic()
+                try:
+                    scan_res, modal_elapsed = self._post_modal_ohlcv(
+                        pairs_1h=pairs_1h,
+                        pairs_15m=pairs_15m,
+                        force_scan=force_scan,
+                        group_key=g_key,
+                    )
+                    modal_results[g_key] = (scan_res, modal_elapsed, len(pairs_1h), target_cnt, data_source)
+                except Exception as exc:
+                    group_errors[g_key] = exc
+                    logger.error("[Scan][group=%s] Ошибка вызова Modal: %s", g_key, exc, exc_info=True)
+                    self._record_scan_run_for_runtimes(
+                        g_rts,
+                        source=scan_source,
+                        status="error",
+                        duration_sec=ohlcv_sec + (time.monotonic() - t_b),
+                        symbols_loaded=len(pairs_1h),
+                        error_message=str(exc),
+                        details={
+                            "force_scan": bool(force_scan),
+                            "feed_group": g_key,
+                            "data_source": data_source,
+                            "stage": "modal",
+                            "slot": slot_key,
+                        },
+                        update_summary=False,
+                    )
+        else:
+            # Non-Modal (local bot / legacy API) или кастомный/подменённый fetch_ai_signals
+            for g_key, g_rts in feed_groups.items():
+                t_g = time.monotonic()
+                try:
+                    scan_res = self.fetch_ai_signals(force_scan=force_scan)
+                    elapsed_g = time.monotonic() - t_g
+                    loaded_cnt = int(
+                        (scan_res.get("scanned_pairs_count") if isinstance(scan_res, dict) else 0)
+                        or self._last_modal_symbols_loaded
+                        or 0
+                    )
+                    target_cnt = loaded_cnt or self.num_pairs
+                    modal_results[g_key] = (scan_res, elapsed_g, loaded_cnt, target_cnt, scan_source)
+                except Exception as exc:
+                    group_errors[g_key] = exc
+                    logger.error("[Scan][group=%s] Ошибка получения AI-сигналов: %s", g_key, exc, exc_info=True)
+                    self._record_scan_run_for_runtimes(
+                        g_rts,
+                        source=scan_source,
+                        status="error",
+                        duration_sec=time.monotonic() - t_g,
+                        symbols_loaded=self._last_modal_symbols_loaded,
+                        error_message=str(exc),
+                        details={
+                            "force_scan": bool(force_scan),
+                            "feed_group": g_key,
+                            "stage": "fetch",
+                            "slot": slot_key,
+                        },
+                        update_summary=False,
+                    )
+
+        # --- Фаза C: Диспетчеризация, запись scan_runs и фиксация слота независимо по каждой успешной группе ---
+        all_trade_events: List[Dict[str, Any]] = []
+        all_acc_events_by_name: Dict[str, List[Dict[str, Any]]] = {}
+        group_summaries: Dict[str, Dict[str, Any]] = {}
+        completed_groups: List[str] = []
+
+        agg_symbols_loaded = 0
+        agg_candidates_total = 0
+        agg_candidates_passed = 0
+        agg_orders_opened = 0
+        any_skipped = False
+        first_scan_result: Optional[Dict[str, Any]] = None
+
+        for g_key, (scan_result, modal_elapsed, loaded_1h, target_cnt, data_source) in modal_results.items():
+            g_rts = feed_groups[g_key]
+            if first_scan_result is None and isinstance(scan_result, dict):
+                first_scan_result = scan_result
+
+            signals = scan_result.get("signals", []) if isinstance(scan_result, dict) else []
+            is_skipped = bool(
+                isinstance(scan_result, dict)
+                and (
+                    str(scan_result.get("status", "")).strip().lower() == "skipped"
+                    or bool(scan_result.get("skipped", False))
+                )
             )
-        total_orders_opened = sum(orders_opened_by_acc.values())
-        skip_reason = (
-            str(scan_result.get("reason") or scan_result.get("message") or "SKIPPED")
-            if is_skipped and isinstance(scan_result, dict)
-            else None
-        )
-        self._record_scan_run_all_dbs(
-            source=scan_source,
-            status="skipped" if is_skipped else "ok",
-            duration_sec=dur,
-            symbols_loaded=symbols_loaded,
-            candidates_total=candidates_total,
-            candidates_passed=candidates_passed,
-            orders_opened_by_acc=orders_opened_by_acc,
-            total_orders_opened=total_orders_opened,
-            error_message=skip_reason,
-            details={
-                "force_scan": bool(force_scan),
-                "gpu": scan_result.get("gpu") if isinstance(scan_result, dict) else None,
+            if is_skipped:
+                any_skipped = True
+
+            g_events, g_acc_events, g_orders_by_acc = self._dispatch_signals_to_runtimes(g_rts, signals)
+            all_trade_events.extend(g_events)
+            all_acc_events_by_name.update(g_acc_events)
+
+            symbols_loaded = int(
+                (scan_result.get("scanned_pairs_count") if isinstance(scan_result, dict) else 0)
+                or loaded_1h
+                or len(signals)
+            )
+            candidates_total = int(
+                (scan_result.get("candidates_total") if isinstance(scan_result, dict) else None)
+                if isinstance(scan_result, dict) and scan_result.get("candidates_total") is not None
+                else len(signals)
+            )
+            actionable_cnt = int(scan_result.get("actionable_signals_count", 0) or 0) if isinstance(scan_result, dict) else 0
+            waiting_cnt = int(scan_result.get("waiting_signals_count", 0) or 0) if isinstance(scan_result, dict) else 0
+            candidates_passed = actionable_cnt + waiting_cnt
+            if candidates_passed == 0 and signals:
+                candidates_passed = sum(
+                    1
+                    for s in signals
+                    if isinstance(s, dict) and str(s.get("action", "")).upper() in ("LONG", "SHORT", "WAIT_PULLBACK")
+                )
+            group_orders_opened = sum(g_orders_by_acc.values())
+            skip_reason = (
+                str(scan_result.get("reason") or scan_result.get("message") or "SKIPPED")
+                if is_skipped and isinstance(scan_result, dict)
+                else None
+            )
+
+            self._record_scan_run_for_runtimes(
+                g_rts,
+                source=scan_source,
+                status="skipped" if is_skipped else "ok",
+                duration_sec=modal_elapsed,
+                symbols_loaded=symbols_loaded,
+                candidates_total=candidates_total,
+                candidates_passed=candidates_passed,
+                orders_opened_by_acc=g_orders_by_acc,
+                total_orders_opened=group_orders_opened,
+                error_message=skip_reason,
+                details={
+                    "force_scan": bool(force_scan),
+                    "feed_group": g_key,
+                    "data_source": data_source,
+                    "gpu": scan_result.get("gpu") if isinstance(scan_result, dict) else None,
+                    "actionable": actionable_cnt,
+                    "waiting": waiting_cnt,
+                    "orders_opened_by_account": g_orders_by_acc,
+                    "modal_elapsed_sec": round(modal_elapsed, 3),
+                    "target_symbols": target_cnt,
+                    "slot": slot_key,
+                },
+                update_summary=False,
+            )
+
+            if slot_key:
+                self._persist_scan_slot_for_runtimes(slot_key, g_rts)
+
+            completed_groups.append(g_key)
+            agg_symbols_loaded += symbols_loaded
+            agg_candidates_total += candidates_total
+            agg_candidates_passed += candidates_passed
+            agg_orders_opened += group_orders_opened
+
+            profile_names = ",".join(str(a.get("name") or "") for a in g_rts)
+            logger.info(
+                "[Scan][group=%s] profiles=%s symbols=%d/%d modal=%.1fs signals=%d(act=%d,wait=%d) opened=%d source=%s",
+                g_key,
+                profile_names,
+                symbols_loaded,
+                max(target_cnt, symbols_loaded),
+                modal_elapsed,
+                len(signals),
+                actionable_cnt,
+                waiting_cnt,
+                group_orders_opened,
+                data_source,
+            )
+
+            group_summaries[g_key] = {
+                "profiles": [str(a.get("name") or "") for a in g_rts],
+                "data_source": data_source,
+                "symbols_loaded": symbols_loaded,
+                "target_symbols": max(target_cnt, symbols_loaded),
+                "modal_elapsed_sec": round(modal_elapsed, 3),
+                "signals_count": len(signals),
                 "actionable": actionable_cnt,
                 "waiting": waiting_cnt,
-                "orders_opened_by_account": orders_opened_by_acc,
-            },
+                "orders_opened": group_orders_opened,
+                "scan": scan_result,
+                "events": g_events,
+            }
+
+            # Отправляем краткую сводку скана только пользователям с can_view_tech=True
+            if self._telegram is not None and isinstance(scan_result, dict):
+                tech_send = getattr(self._telegram, "send_tech_message", None) or getattr(self._telegram, "send_message", None)
+                if callable(tech_send):
+                    elapsed_val = scan_result.get("elapsed_seconds", f"{modal_elapsed:.1f}")
+                    gpu_tag = scan_result.get("gpu")
+                    tg_msg = scan_result.get("telegram_message")
+                    grp_hdr = f" [<code>{html.escape(g_key)}</code>]" if len(feed_groups) > 1 else ""
+                    if tg_msg and (actionable_cnt > 0 or waiting_cnt > 0):
+                        prefix = f"📡 <b>Группа {html.escape(g_key)}</b> ({html.escape(profile_names)})\n" if len(feed_groups) > 1 else ""
+                        tech_send(f"{prefix}{tg_msg}", parse_mode="HTML")
+                    else:
+                        gpu_part = f" | GPU: <code>{html.escape(str(gpu_tag))}</code>" if gpu_tag else ""
+                        acc_part = f" | Профили: <b>{html.escape(profile_names)}</b>" if len(self._account_runtimes) > 1 else ""
+                        tech_send(
+                            f"📡 <b>AI-скан завершён</b>{grp_hdr} ({html.escape(str(elapsed_val))}с{gpu_part}{acc_part})\n"
+                            f"Проверено пар: <b>{symbols_loaded}</b> | Входы: <b>{actionable_cnt}</b> | Лимитки: <b>{waiting_cnt}</b>",
+                            parse_mode="HTML",
+                        )
+
+        total_dur = time.monotonic() - t_total_start
+        now_done = datetime.now(timezone.utc)
+        failed_groups_str = {g: str(exc) for g, exc in group_errors.items()}
+
+        if completed_groups:
+            self._last_scan_ok_utc = now_done
+
+        if not completed_groups and group_errors:
+            first_err_grp, first_exc = next(iter(group_errors.items()))
+            self._last_scan_summary = {
+                "timestamp_utc": now_done.isoformat(),
+                "source": str(scan_source).strip().lower(),
+                "status": "error",
+                "duration_sec": round(total_dur, 3),
+                "symbols_loaded": int(self._last_modal_symbols_loaded),
+                "candidates_total": 0,
+                "candidates_passed": 0,
+                "orders_opened": 0,
+                "error_message": str(first_exc),
+                "failed_groups": failed_groups_str,
+            }
+            try:
+                self._write_live_state(now_utc=now_done)
+            except Exception:
+                pass
+            raise first_exc
+
+        overall_status = (
+            "partial_error"
+            if group_errors
+            else ("skipped" if any_skipped and len(completed_groups) == 1 else "ok")
         )
+        self._last_scan_summary = {
+            "timestamp_utc": now_done.isoformat(),
+            "source": str(scan_source).strip().lower(),
+            "status": overall_status,
+            "duration_sec": round(total_dur, 3),
+            "symbols_loaded": int(agg_symbols_loaded),
+            "candidates_total": int(agg_candidates_total),
+            "candidates_passed": int(agg_candidates_passed),
+            "orders_opened": int(agg_orders_opened),
+            "error_message": (
+                "; ".join(f"{g}: {m}" for g, m in failed_groups_str.items()) if failed_groups_str else None
+            ),
+        }
+
+        if group_errors:
+            self._last_scan_fail_at = time.monotonic()
+            self._last_error = f"[AI-Scan partial] {self._last_scan_summary['error_message']}"
+            if self._telegram is not None:
+                for g_key, exc in group_errors.items():
+                    self._telegram.send_error_alert(
+                        component=f"AI-Scan [{g_key}]",
+                        error=exc,
+                        cooldown_sec=120.0,
+                    )
+        elif slot_key and self._all_runtimes_completed_slot(slot_key):
+            self.scheduler.mark_scanned(slot_key)
+
         try:
-            live_payload = self._write_live_state()
+            live_payload = self._write_live_state(now_utc=now_done)
             self._maybe_record_equity_snapshots(
-                acc_events_by_name=acc_events_by_name,
+                acc_events_by_name=all_acc_events_by_name,
+                now_utc=now_done,
                 live_payload=live_payload,
             )
         except Exception:
             pass
 
-        # Отправляем краткую сводку скана только пользователям с can_view_tech=True
-        if self._telegram is not None and isinstance(scan_result, dict):
-            tech_send = getattr(self._telegram, "send_tech_message", None) or getattr(self._telegram, "send_message", None)
-            if callable(tech_send):
-                actionable = int(scan_result.get("actionable_signals_count", 0) or 0)
-                waiting = int(scan_result.get("waiting_signals_count", 0) or 0)
-                scanned = int(scan_result.get("scanned_pairs_count", 0) or 0)
-                elapsed = scan_result.get("elapsed_seconds", "?")
-                gpu_tag = scan_result.get("gpu")
-                tg_msg = scan_result.get("telegram_message")
-                if tg_msg and (actionable > 0 or waiting > 0):
-                    tech_send(str(tg_msg), parse_mode="HTML")
-                else:
-                    gpu_part = f" | GPU: <code>{html.escape(str(gpu_tag))}</code>" if gpu_tag else ""
-                    acc_part = f" | Счета: <b>{len(self._account_runtimes)}</b>" if multi else ""
-                    tech_send(
-                        f"📡 <b>AI-скан завершён</b> ({html.escape(str(elapsed))}с{gpu_part}{acc_part})\n"
-                        f"Проверено пар: <b>{scanned}</b> | Входы: <b>{actionable}</b> | Лимитки: <b>{waiting}</b>",
-                        parse_mode="HTML",
-                    )
-
         return {
-            "scan": scan_result,
+            "scan": first_scan_result if first_scan_result is not None else {"signals": []},
             "events": all_trade_events,
+            "groups": group_summaries,
+            "slot_key": slot_key,
+            "completed_groups": completed_groups,
+            "failed_groups": failed_groups_str,
+            "partial_failure": bool(group_errors),
         }
 
-    def _persist_scan_slot(self, slot: str) -> None:
-        self.scheduler.mark_scanned(slot)
+    def _persist_scan_slot_for_runtimes(self, slot: str, runtimes: Sequence[Dict[str, Any]]) -> None:
         seen_dbs: set = set()
-        for acc in self._account_runtimes:
+        for acc in runtimes:
+            acc["_last_scan_slot"] = slot
             db = acc.get("db")
             if db is None or id(db) in seen_dbs or not hasattr(db, "set_state"):
                 continue
@@ -2430,7 +2951,11 @@ class AutonomousRunner:
                 db.set_state("last_scan_slot", slot)
             except Exception as exc:
                 logger.debug("Could not persist last_scan_slot to DB [%s]: %s", acc.get("name"), exc)
-        if not seen_dbs and self._db is not None and hasattr(self._db, "set_state"):
+
+    def _persist_scan_slot(self, slot: str) -> None:
+        self.scheduler.mark_scanned(slot)
+        self._persist_scan_slot_for_runtimes(slot, self._account_runtimes)
+        if not self._account_runtimes and self._db is not None and hasattr(self._db, "set_state"):
             try:
                 self._db.set_state("last_scan_slot", slot)
             except Exception as exc:
@@ -2515,10 +3040,20 @@ class AutonomousRunner:
     def _run_scheduled_scan_bg(self, slot: str) -> None:
         """Выполняет плановый AI-скан в отдельном потоке, не замораживая 60s тик сопровождения."""
         try:
-            self.run_scan(force_scan=False)
-            # Фиксируем слот в БД и памяти ТОЛЬКО ПОСЛЕ успешного завершения скана!
-            self._persist_scan_slot(slot)
-            logger.info("Scheduled AI scan for slot %s UTC completed and persisted.", slot)
+            res = self.run_scan(force_scan=False, slot_key=slot)
+            if isinstance(res, dict) and res.get("partial_failure"):
+                self._last_scan_fail_at = time.monotonic()
+                logger.warning(
+                    "Scheduled AI scan for slot %s UTC partially failed (completed=%s, failed=%s); "
+                    "will retry failed group(s) after cooldown.",
+                    slot,
+                    res.get("completed_groups"),
+                    list((res.get("failed_groups") or {}).keys()),
+                )
+            else:
+                if self._all_runtimes_completed_slot(slot):
+                    self.scheduler.mark_scanned(slot)
+                logger.info("Scheduled AI scan for slot %s UTC completed and persisted.", slot)
         except Exception as exc:
             self._last_scan_fail_at = time.monotonic()
             self._last_error = f"[AI-Scan {slot}] {exc}"
@@ -2582,6 +3117,16 @@ class AutonomousRunner:
                 self.scheduler.scan_hours,
                 self.broker_type,
                 ai_backend,
+            )
+            startup_groups = self._build_feed_groups(self._account_runtimes)
+            logger.info(
+                "Feed groups configured (GROUP_SCANS_BY_BROKER=%s, groups=%d): %s",
+                self._is_group_scans_by_broker_enabled(),
+                len(startup_groups),
+                ", ".join(
+                    f"{g}=[{','.join(str(a.get('name') or '') for a in rts)}]"
+                    for g, rts in startup_groups.items()
+                ),
             )
 
             while not self._stop_event.is_set():
