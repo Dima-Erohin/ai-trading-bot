@@ -1778,6 +1778,104 @@ class MT5Broker(BaseBroker):
             }
         return quotes
 
+    def collect_live_spreads_pips(
+        self,
+        symbols: List[str],
+        *,
+        lock_timeout_sec: float = 2.0,
+        max_total_sec: float = 10.0,
+    ) -> Dict[str, float]:
+        """
+        Лёгкий read-only сбор живых спредов брокера в пипсах (в масштабе DataProvider.get_pip_size)
+        для переданного списка канонических символов (например, pairs_1h.keys()).
+
+        Гарантии безопасности:
+        - Не создаёт новых потоков к RPyC-мосту; использует короткое ограниченное ожидание `_ipc_lock`.
+        - Исключает аномальные тики (отсутствующий тик, bid/ask <= 0, ask <= bid, NaN/Inf) —
+          для таких символов Analyzer откатывается на статический SPREAD_PIPS.
+        - Транзиентные ошибки по символу или RPyC логируются и никогда не роняют AI-скан.
+        """
+        spreads: Dict[str, float] = {}
+        if not symbols or not self._connected or getattr(self, "_mt5", None) is None:
+            return spreads
+
+        deadline = time.monotonic() + max(0.5, float(max_total_sec))
+        lock_wait = max(0.05, float(lock_timeout_sec))
+
+        for ticker in symbols:
+            if time.monotonic() > deadline:
+                logger.warning(
+                    "[MT5Broker] collect_live_spreads_pips: превышен лимит времени (%.1fs), собрано %d/%d.",
+                    max_total_sec,
+                    len(spreads),
+                    len(symbols),
+                )
+                break
+            if not self._connected or getattr(self, "_mt5", None) is None:
+                break
+
+            base = _normalize_ticker_base(ticker)
+            if not base:
+                continue
+
+            if not self._ipc_lock.acquire(timeout=lock_wait):
+                logger.debug(
+                    "[MT5Broker] collect_live_spreads_pips: _ipc_lock занят >%.2fs, пропуск оставшихся символов (%d/%d).",
+                    lock_wait,
+                    len(spreads),
+                    len(symbols),
+                )
+                break
+            try:
+                mt5 = getattr(self, "_mt5", None)
+                if not self._connected or mt5 is None:
+                    break
+
+                sym = self._symbol_map.get(base)
+                if not sym:
+                    sym = self.resolve_symbol(ticker)
+                if not sym:
+                    logger.debug("[MT5Broker] collect_live_spreads_pips: символ %s не найден у брокера.", ticker)
+                    continue
+
+                tick = mt5.symbol_info_tick(sym)
+                if tick is None:
+                    continue
+
+                bid = self._safe_float_attr(tick, "bid", None)
+                ask = self._safe_float_attr(tick, "ask", None)
+                if bid is None or ask is None or bid <= 0.0 or ask <= 0.0 or ask <= bid:
+                    continue
+
+                pip_sz = _pip_size(ticker)
+                if not math.isfinite(pip_sz) or pip_sz <= 0.0:
+                    continue
+
+                spread_pips = (ask - bid) / pip_sz
+                if not math.isfinite(spread_pips) or spread_pips <= 0.0:
+                    continue
+
+                spreads[str(ticker)] = round(float(spread_pips), 4)
+            except Exception as exc:
+                if DataProvider._is_mt5_transport_error(exc):
+                    logger.warning(
+                        "[MT5Broker] Транзиентная ошибка RPyC в collect_live_spreads_pips на %s: %s (собрано %d/%d).",
+                        ticker,
+                        exc,
+                        len(spreads),
+                        len(symbols),
+                    )
+                    break
+                logger.debug(
+                    "[MT5Broker] Пропуск живого спреда для %s из-за ошибки: %s",
+                    ticker,
+                    exc,
+                )
+            finally:
+                self._ipc_lock.release()
+
+        return spreads
+
     def reconcile_state(self, now_utc: Optional[Union[datetime, str]] = None) -> List[Dict[str, Any]]:
         """
         Полная синхронизация MT5 -> SQLite по magic_number:

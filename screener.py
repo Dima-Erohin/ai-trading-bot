@@ -59,6 +59,7 @@ class Screener:
             device=self.device,
             max_context=config.MAX_CONTEXT_WINDOW
         )
+        self.last_screen_stats: Dict[str, int] = {}
         logger.info(
             f"[Screener] Kronos-small готова (eval mode, max_context={config.MAX_CONTEXT_WINDOW}, "
             f"samples={config.SCREENER_SAMPLE_COUNT}, T={config.TEMPERATURE})."
@@ -206,6 +207,13 @@ class Screener:
         Батчевый ансамблевый прогон Forex пар через Kronos-small и отбор ТОП-N направленных кандидатов.
         """
         symbols = list(pairs_data_1h.keys())
+        self.last_screen_stats = {
+            "total_loaded": len(symbols),
+            "class_filtered": 0,
+            "low_vol_filtered": 0,
+            "screened_count": 0,
+            "top_selected": 0,
+        }
         if not symbols or top_n <= 0:
             logger.warning("[Screener] Нет данных 1h для анализа или некорректный top_n.")
             return []
@@ -254,6 +262,12 @@ class Screener:
                 f"[Screener] Фильтр сегментов: исключено по классу={skipped_class}, "
                 f"LOW_VOL (<{min_vol_pct:.1f}%)={skipped_low_vol}, осталось={len(valid_symbols)}."
             )
+
+        self.last_screen_stats.update({
+            "class_filtered": skipped_class,
+            "low_vol_filtered": skipped_low_vol,
+            "screened_count": len(valid_symbols),
+        })
 
         if not valid_symbols:
             logger.info(f"[Screener] Нет активных пар после фильтров (из {len(symbols)}).")
@@ -332,6 +346,7 @@ class Screener:
         max_rank = int(getattr(config, "MAX_SCREENER_RANK", 6))
         effective_top_n = min(int(top_n), max_rank) if max_rank > 0 else int(top_n)
         top_candidates = ranked[:effective_top_n]
+        self.last_screen_stats["top_selected"] = len(top_candidates)
         for idx, c in enumerate(top_candidates, 1):
             c["screener_rank"] = idx
             c["rank"] = idx

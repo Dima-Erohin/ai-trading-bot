@@ -35,6 +35,95 @@ def _deterministic_seed(*parts: Any) -> int:
     return int.from_bytes(hashlib.blake2b(raw, digest_size=4).digest(), "little") & 0x7FFFFFFF
 
 
+def _resolve_valid_spread_override(spread_pips_override: Any) -> Optional[float]:
+    if spread_pips_override is None or isinstance(spread_pips_override, bool):
+        return None
+    try:
+        val = float(spread_pips_override)
+    except (TypeError, ValueError):
+        return None
+    return val if (math.isfinite(val) and val > 0.0) else None
+
+
+def build_candidates_summary(
+    signals: List[Dict[str, Any]],
+    max_items: int = 6,
+) -> List[Dict[str, Any]]:
+    """
+    Формирует компактную машиночитаемую сводку по топ-N (по умолчанию топ-6) кандидатам,
+    прошедшим скринер в Analyzer (включая отклонённых на ADX_TOO_HIGH, LOW_R2,
+    MODEL_DISAGREEMENT, SPREAD_TO_SL_TOO_HIGH, LOW_RR и др., а также ACTIONABLE/WAITING).
+    """
+    summary: List[Dict[str, Any]] = []
+    if not signals:
+        return summary
+
+    cap = max(1, int(max_items)) if max_items else len(signals)
+    for pos, sig in enumerate(signals[:cap], 1):
+        if not isinstance(sig, dict):
+            continue
+        action = str(sig.get("action") or "NEUTRAL").strip().upper()
+        raw_dir = str(sig.get("direction") or "NEUTRAL").strip().upper()
+        if raw_dir not in ("LONG", "SHORT"):
+            scr_dir = str(sig.get("screener_direction") or "NEUTRAL").strip().upper()
+            direction = scr_dir if scr_dir in ("LONG", "SHORT") else "NEUTRAL"
+        else:
+            direction = raw_dir
+
+        raw_code = str(sig.get("rejection_code") or "").strip() or None
+        if action in ("LONG", "SHORT"):
+            verdict = "ACTIONABLE"
+            reject_reason = None
+        elif action == "WAIT_PULLBACK":
+            verdict = "WAITING"
+            reject_reason = None
+        elif raw_code and raw_code != "NEUTRAL_MARKET":
+            verdict = "REJECTED"
+            reject_reason = raw_code
+        else:
+            verdict = "NEUTRAL"
+            reject_reason = raw_code
+
+        raw_rank = sig.get("screener_rank", sig.get("rank", pos))
+        try:
+            rank_val = int(raw_rank) if raw_rank is not None else pos
+        except (TypeError, ValueError):
+            rank_val = pos
+
+        def _opt_round(val: Any, digits: int) -> Optional[float]:
+            if val is None or isinstance(val, bool):
+                return None
+            try:
+                f = float(val)
+                return round(f, digits) if math.isfinite(f) else None
+            except (TypeError, ValueError):
+                return None
+
+        r2_val: Optional[float]
+        if raw_code in ("EXCLUDED_ASSET_CLASS", "LOW_VOL", "ADX_TOO_HIGH"):
+            r2_val = None
+        else:
+            r2_val = _opt_round(sig.get("macro_r2"), 3)
+
+        spread_src = str(sig.get("spread_source") or "static").strip().lower()
+        if spread_src not in ("live", "static"):
+            spread_src = "static"
+
+        summary.append({
+            "rank": rank_val,
+            "symbol": str(sig.get("symbol") or sig.get("ticker") or ""),
+            "direction": direction,
+            "verdict": verdict,
+            "reject_reason": reject_reason,
+            "confidence": _opt_round(sig.get("confidence_score"), 1),
+            "adx_1h": _opt_round(sig.get("adx_1h"), 2),
+            "r2": r2_val,
+            "spread_pips": _opt_round(sig.get("spread_pips"), 4),
+            "spread_source": spread_src,
+        })
+    return summary
+
+
 class Analyzer:
     """
     Этап 2 и 3: Двухтаймфреймовый ансамблевый каскад на старшей модели Kronos-base (102.3M параметров).
@@ -64,6 +153,7 @@ class Analyzer:
             device=self.device,
             max_context=config.MAX_CONTEXT_WINDOW
         )
+        self.last_candidates_summary: List[Dict[str, Any]] = []
         logger.info(
             f"[Analyzer] Kronos-base готова (eval mode, max_context={config.MAX_CONTEXT_WINDOW}, "
             f"samples={config.ANALYZER_SAMPLE_COUNT}, T={config.TEMPERATURE})."
@@ -217,12 +307,15 @@ class Analyzer:
             atr_5m = (atr_1h / 2.0) if atr_1h > 0 else float(current_price * 0.0008)
 
         pip_size = DataProvider.get_pip_size(ticker)
-        if spread_pips_override is not None and math.isfinite(float(spread_pips_override)) and float(spread_pips_override) > 0.0:
-            spread_pips = float(spread_pips_override)
+        valid_spread_override = _resolve_valid_spread_override(spread_pips_override)
+        if valid_spread_override is not None:
+            spread_pips = valid_spread_override
             spread_price = spread_pips * pip_size
+            spread_source = "live"
         else:
             spread_pips = get_spread_pips(ticker)
             spread_price = get_spread_price(ticker, pip_size)
+            spread_source = "static"
 
         # Масштабируем стоп под реальный микро-таймфрейм (15m vs 5m) и строго соблюдаем MAX_SL_ATR_1H_MULT
         micro_bar_minutes = max(int(DataProvider._get_timeframe_delta(config.MICRO_TIMEFRAME).total_seconds() // 60), 1)
@@ -288,6 +381,7 @@ class Analyzer:
                 "raw_risk_reward_ratio": 0.0,
                 "spread_pips": spread_pips,
                 "spread_price": spread_price,
+                "spread_source": spread_source,
                 "adr_pips": adr_pips,
                 "atr_5m_pips": DataProvider.calc_pips(ticker, atr_5m),
                 "atr_5m": atr_5m,
@@ -366,6 +460,7 @@ class Analyzer:
             "raw_risk_reward_ratio": raw_rrr,
             "spread_pips": spread_pips,
             "spread_price": spread_price,
+            "spread_source": spread_source,
             "adr_pips": adr_pips,
             "atr_5m_pips": DataProvider.calc_pips(ticker, atr_5m),
             "atr_5m": atr_5m,
@@ -392,6 +487,7 @@ class Analyzer:
         5. Калиброванная уверенность и строгие фильтры по порогам config.py (включая WAIT_PULLBACK).
         """
         final_signals = []
+        self.last_candidates_summary = []
         max_rank = int(getattr(config, "MAX_SCREENER_RANK", 6))
         max_adx_1h = float(getattr(config, "MAX_ADX_1H", 30.0))
         min_sl_atr_1h = float(getattr(config, "MIN_SL_ATR_1H", 0.55))
@@ -420,6 +516,8 @@ class Analyzer:
                 df_1h = pairs_data_1h.get(ticker)
                 df_5m = pairs_data_5m.get(ticker)
                 sp_override = spread_pips_map.get(ticker) if isinstance(spread_pips_map, dict) else None
+                eff_spread_source = "live" if _resolve_valid_spread_override(sp_override) is not None else "static"
+                small_dir_early = str(candidate.get("direction") or "NEUTRAL").strip().upper()
 
                 if df_1h is None or len(df_1h) < config.MACRO_LOOKBACK:
                     logger.warning(f"[Analyzer] Недостаточно {config.MACRO_TIMEFRAME} данных для {ticker}, пропускаем.")
@@ -476,6 +574,7 @@ class Analyzer:
                             reason = f"ADX_TOO_HIGH: невалидное значение ADX 1h ({raw_adx_1h})"
                         else:
                             reason = f"ADX_TOO_HIGH: перегретый тренд 1h (ADX {adx_1h:.2f} >= {max_adx_1h:.1f})"
+                    early_spread_source = str(neutral_levels.get("spread_source") or eff_spread_source)
                     final_signals.append({
                         "rank": idx,
                         "screener_rank": idx,
@@ -484,6 +583,7 @@ class Analyzer:
                         "action": "NEUTRAL",
                         "direction": "NEUTRAL",
                         "macro_direction": "NEUTRAL",
+                        "screener_direction": small_dir_early,
                         "confidence_score": 0.0,
                         "entry_price": neutral_levels["entry_price"],
                         "take_profit": None,
@@ -495,6 +595,7 @@ class Analyzer:
                         "pullback_rrr": 0.0,
                         "micro_timeframe": config.MICRO_TIMEFRAME,
                         "spread_pips": neutral_levels["spread_pips"],
+                        "spread_source": early_spread_source,
                         "adr_pips": neutral_levels["adr_pips"],
                         "macro_expected_pips": 0.0,
                         "macro_return_pct": 0.0,
@@ -515,6 +616,13 @@ class Analyzer:
                         "rejection_code": rejection_code,
                         "reason": reason,
                     })
+                    adx_log_str = f"{adx_1h:.2f}" if math.isfinite(adx_1h) else "NaN"
+                    logger.info(
+                        f"[Analyzer] #{idx} {display_name:<8} => {'NEUTRAL':<13} | "
+                        f"Dir: {small_dir_early:<7} | Вход: {neutral_levels['entry_price']} | "
+                        f"спр {neutral_levels['spread_pips']}p/{early_spread_source} | "
+                        f"ADX_1h:{adx_log_str} VolPct:{vol_pct_1h:.1f}% | [{rejection_code}] {reason}"
+                    )
                     continue
 
                 # -------------------------------------------------------------
@@ -603,34 +711,42 @@ class Analyzer:
                 macro_gate_failed = False
                 if not traj_1h.get("valid", False):
                     macro_gate_failed = True
+                    rejection_code = "INVALID_MACRO_TRAJECTORY"
                     reason = "Невалидная макро-траектория Kronos-base"
                     confidence = 0.0
                 elif not macro_models_agree:
                     macro_gate_failed = True
+                    rejection_code = "MODEL_DISAGREEMENT"
                     reason = "Расхождение макро-моделей (Small vs Base на 1h)"
                     confidence = 20.0
                 elif adverse_drift_against_1h:
                     macro_gate_failed = True
+                    rejection_code = "INTRA_HOUR_DRIFT"
                     reason = "Внутричасовой импульс против закрытия 1h (>0.75 ATR) — прогноз 1h устарел"
                     confidence = 20.0
                 elif abs(macro_return_pct) < config.MIN_MACRO_RETURN_PCT:
                     macro_gate_failed = True
+                    rejection_code = "LOW_MACRO_RETURN"
                     reason = f"Малый {config.MACRO_PRED_LEN}h потенциал ({macro_return_pct:+.2f}%, минимум {config.MIN_MACRO_RETURN_PCT:.2f}%)"
                     confidence = 25.0
                 elif config.ANALYZER_SAMPLE_COUNT > 1 and consensus_1h < config.MIN_SAMPLE_CONSENSUS:
                     macro_gate_failed = True
+                    rejection_code = "LOW_CONSENSUS"
                     reason = f"Низкий консенсус сэмплов Kronos-base ({consensus_1h:.0%} < {config.MIN_SAMPLE_CONSENSUS:.0%})"
                     confidence = 30.0
                 elif config.ANALYZER_SAMPLE_COUNT > 1 and iqr_atr_1h > config.MAX_IQR_ATR_RATIO:
                     macro_gate_failed = True
+                    rejection_code = "HIGH_IQR"
                     reason = f"Высокая неопределённость ансамбля (IQR/ATR {iqr_atr_1h:.2f} > {config.MAX_IQR_ATR_RATIO:.2f})"
                     confidence = 30.0
                 elif mae_atr_1h > config.MAX_MAE_ATR_RATIO:
                     macro_gate_failed = True
+                    rejection_code = "HIGH_MAE"
                     reason = f"Глубокая прогнозируемая просадка MAE/ATR ({mae_atr_1h:.2f} > {config.MAX_MAE_ATR_RATIO:.2f})"
                     confidence = 35.0
                 elif macro_r2 < config.MIN_MACRO_R2:
                     macro_gate_failed = True
+                    rejection_code = "LOW_R2"
                     reason = f"Нелинейная 1h траектория Kronos-base (R² {macro_r2:.2f} < {config.MIN_MACRO_R2:.2f})"
                     confidence = 35.0
 
@@ -691,13 +807,16 @@ class Analyzer:
 
                     if not levels.get("micro_valid", True):
                         action = "NEUTRAL"
+                        rejection_code = "INVALID_MICRO_FORECAST"
                         reason = f"Невалидный {config.MICRO_TIMEFRAME} OHLC-прогноз Kronos-base"
                     elif levels["reward_pips"] <= 0:
                         action = "NEUTRAL"
+                        rejection_code = "NO_REWARD_AFTER_SPREAD"
                         reason = "Цена уже достигла 1h цели или спред перекрывает потенциал"
                     elif levels["predicted_stop_hit"]:
                         # Прогноз прямого сноса стопа ОБЯЗАН блокировать вход, а не ставить лимитку навстречу стопу
                         action = "NEUTRAL"
+                        rejection_code = "PREDICTED_STOP_HIT"
                         reason = (
                             f"Отклонено: {config.MICRO_TIMEFRAME} прогноз предсказывает выбивание Stop-Loss "
                             f"(predicted_stop_hit=True)"
@@ -712,6 +831,7 @@ class Analyzer:
                             )
                         else:
                             action = "NEUTRAL"
+                            rejection_code = "LOW_RR"
                             reason = (
                                 f"Недостаточный Risk/Reward с учётом спреда (с рынка 1:{levels['risk_reward_ratio']:.2f}, "
                                 f"от отката 1:{levels['pullback_rrr']:.2f}, минимум 1:{config.MIN_RISK_REWARD_RATIO:.1f})"
@@ -756,12 +876,14 @@ class Analyzer:
                             )
                     else:
                         action = "NEUTRAL"
+                        rejection_code = "NEUTRAL_MARKET"
                         reason = "Боковой рынок / флэт"
 
                     # Для лимитного входа WAIT_PULLBACK проверяем геометрию и пересчитываем confidence по pullback_rrr
                     if action == "WAIT_PULLBACK":
                         if not levels.get("pullback_valid", True):
                             action = "NEUTRAL"
+                            rejection_code = "INVALID_PULLBACK_GEOMETRY"
                             reason = "Отклонено: нарушена геометрия лимитного ордера (дистанция до SL <= спред)"
                         else:
                             confidence = compute_calibrated_confidence(
@@ -846,6 +968,7 @@ class Analyzer:
                     if action == "NEUTRAL":
                         levels = neutral_levels
 
+                final_spread_source = str(levels.get("spread_source") or eff_spread_source)
                 signal_summary = {
                     "rank": idx,
                     "screener_rank": idx,
@@ -854,6 +977,7 @@ class Analyzer:
                     "action": action,
                     "direction": base_macro_direction,
                     "macro_direction": base_macro_direction,
+                    "screener_direction": small_dir_early,
                     "confidence_score": round(float(confidence), 1),
                     "entry_price": levels["entry_price"],
                     "take_profit": levels["take_profit"],
@@ -865,6 +989,7 @@ class Analyzer:
                     "pullback_rrr": levels["pullback_rrr"],
                     "micro_timeframe": config.MICRO_TIMEFRAME,
                     "spread_pips": levels["spread_pips"],
+                    "spread_source": final_spread_source,
                     "adr_pips": levels["adr_pips"],
                     "macro_expected_pips": macro_pips,
                     "macro_return_pct": round(float(macro_return_pct), 2),
@@ -891,8 +1016,12 @@ class Analyzer:
                 logger.info(
                     f"[Analyzer] #{idx} {display_name:<8} => {action:<13} | "
                     f"Вход: {levels['entry_price']} | TP: {tp_log} | SL: {sl_log} | "
-                    f"R:R 1:{levels['risk_reward_ratio']} (спр {levels['spread_pips']}p) | "
+                    f"R:R 1:{levels['risk_reward_ratio']} (спр {levels['spread_pips']}p/{final_spread_source}) | "
                     f"Cons:{consensus_1h:.0%} R2:{macro_r2:.2f} MAE:{mae_atr_1h:.2f} Conf:{confidence:.0f}% | {reason}"
                 )
 
+        self.last_candidates_summary = build_candidates_summary(
+            final_signals,
+            max_items=max_rank if max_rank > 0 else len(final_signals),
+        )
         return final_signals

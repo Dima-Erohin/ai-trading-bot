@@ -6,6 +6,7 @@ import html
 import inspect
 import json
 import logging
+import math
 import os
 import signal
 import sys
@@ -28,6 +29,59 @@ AI_SCAN_HOURS_UTC: Tuple[int, ...] = tuple(getattr(config, "AI_SCAN_HOURS_UTC", 
 AI_SCAN_SECOND_UTC: int = 15
 AI_SCAN_WINDOW_MINUTES: int = 10
 MSK_TZ = timezone(timedelta(hours=3))
+
+
+def _format_top_candidates_summary(
+    top_candidates: Sequence[Dict[str, Any]],
+    screener_info: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Форматирует компактную однострочную сводку топ-6 кандидатов для docker logs."""
+    parts: List[str] = []
+    for item in list(top_candidates)[:6]:
+        if not isinstance(item, dict):
+            continue
+        sym = str(item.get("symbol") or "?")
+        verdict = str(item.get("verdict") or "NEUTRAL").strip().upper()
+        direction = str(item.get("direction") or "").strip().upper()
+        reason = str(item.get("reject_reason") or "").strip()
+
+        if verdict == "ACTIONABLE":
+            parts.append(f"{sym}:{direction or 'ACTIONABLE'}")
+        elif verdict == "WAITING":
+            parts.append(f"{sym}:WAIT_{direction}" if direction in ("LONG", "SHORT") else f"{sym}:WAITING")
+        elif reason:
+            detail = ""
+            if reason == "ADX_TOO_HIGH" and item.get("adx_1h") is not None:
+                try:
+                    detail = f"({float(item['adx_1h']):.1f})"
+                except (TypeError, ValueError):
+                    detail = ""
+            elif reason == "LOW_R2" and item.get("r2") is not None:
+                try:
+                    detail = f"({float(item['r2']):.2f})"
+                except (TypeError, ValueError):
+                    detail = ""
+            elif reason in ("SPREAD_TO_SL_TOO_HIGH", "SPREAD_TOO_HIGH") and item.get("spread_pips") is not None:
+                try:
+                    detail = f"({float(item['spread_pips']):.1f}p)"
+                except (TypeError, ValueError):
+                    detail = ""
+            elif reason == "LOW_CONFIDENCE" and item.get("confidence") is not None:
+                try:
+                    detail = f"({float(item['confidence']):.0f}%)"
+                except (TypeError, ValueError):
+                    detail = ""
+            parts.append(f"{sym}:{reason}{detail}")
+        else:
+            parts.append(f"{sym}:{verdict}")
+
+    if parts:
+        return ", ".join(parts)
+    if isinstance(screener_info, dict):
+        low_vol = screener_info.get("low_vol_filtered")
+        if low_vol is not None:
+            return f"none (low_vol_filtered={low_vol})"
+    return "none"
 
 
 def _serialize_ohlcv_map(df_map: Dict[str, pd.DataFrame]) -> Dict[str, Dict[str, List[Any]]]:
@@ -1082,15 +1136,83 @@ class AutonomousRunner:
         )
         return data
 
+    def _collect_group_live_spreads(
+        self,
+        group_key: str,
+        group_runtimes: Optional[Sequence[Dict[str, Any]]],
+        symbols: Sequence[str],
+    ) -> Dict[str, float]:
+        """
+        Собирает живые спреды (в пипсах) с активного брокера данной feed-группы.
+        Никогда не роняет скан: при ошибке или отсутствии метода возвращает {}.
+        """
+        if not symbols:
+            return {}
+
+        runtimes = list(group_runtimes) if group_runtimes is not None else list(self._account_runtimes)
+        chosen_broker: Any = None
+        with self._data_failover_lock:
+            active_name = self._active_data_runtime_by_group.get(str(group_key or "shared"))
+
+        if active_name and runtimes:
+            for acc in runtimes:
+                if acc.get("name") == active_name and acc.get("broker") is not None:
+                    chosen_broker = acc.get("broker")
+                    break
+
+        if chosen_broker is None and runtimes:
+            for acc in runtimes:
+                if self._is_runtime_healthy_for_data(acc) and acc.get("broker") is not None:
+                    chosen_broker = acc.get("broker")
+                    break
+            if chosen_broker is None:
+                for acc in runtimes:
+                    if acc.get("broker") is not None:
+                        chosen_broker = acc.get("broker")
+                        break
+
+        if chosen_broker is None:
+            chosen_broker = self._broker
+
+        collect_fn = getattr(chosen_broker, "collect_live_spreads_pips", None) if chosen_broker is not None else None
+        if not callable(collect_fn):
+            return {}
+
+        try:
+            raw_map = collect_fn(list(symbols))
+        except Exception as exc:
+            logger.warning(
+                "[ModalClient][group=%s] Ошибка сбора живых спредов (fallback на SPREAD_PIPS): %s",
+                group_key,
+                exc,
+            )
+            return {}
+
+        if not isinstance(raw_map, dict):
+            return {}
+
+        cleaned: Dict[str, float] = {}
+        for k, v in raw_map.items():
+            if v is None or isinstance(v, bool):
+                continue
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(fv) and fv > 0.0:
+                cleaned[str(k)] = round(fv, 4)
+        return cleaned
+
     def _prefetch_group_ohlcv(
         self,
         group_key: str,
         group_runtimes: Optional[Sequence[Dict[str, Any]]],
         force_scan: bool = False,
-    ) -> Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame], str, int]:
+    ) -> Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame], Dict[str, float], str, int]:
         """
-        Фаза A для одной feed-группы: загружает свежие 1h и 15m свечи строго с мостов этой группы.
-        Возвращает (pairs_1h, pairs_15m, data_source_label, target_symbols_count).
+        Фаза A для одной feed-группы: загружает свежие 1h и 15m свечи строго с мостов этой группы
+        и сразу собирает живые спреды с того же активного брокера группы.
+        Возвращает (pairs_1h, pairs_15m, spread_pips_map, data_source_label, target_symbols_count).
         """
         include_extra = self.broker_type == "mt5"
         universe = config.get_active_trading_universe(include_metals_and_indices=include_extra)
@@ -1126,7 +1248,12 @@ class AutonomousRunner:
             group_key=group_key,
             group_runtimes=group_runtimes,
         )
-        return pairs_1h, pairs_15m, (data_source_15m or data_source), len(target_symbols)
+        spread_pips_map = self._collect_group_live_spreads(
+            group_key=group_key,
+            group_runtimes=group_runtimes,
+            symbols=symbols_15m,
+        )
+        return pairs_1h, pairs_15m, spread_pips_map, (data_source_15m or data_source), len(target_symbols)
 
     def _post_modal_ohlcv(
         self,
@@ -1134,9 +1261,10 @@ class AutonomousRunner:
         pairs_15m: Dict[str, pd.DataFrame],
         force_scan: bool = False,
         group_key: Optional[str] = None,
+        spread_pips_map: Optional[Dict[str, float]] = None,
     ) -> Tuple[Dict[str, Any], float]:
         """
-        Фаза B: сжимает уже загруженные 1h + 15m свечи в gzip и отправляет HTTP POST
+        Фаза B: сжимает уже загруженные 1h + 15m свечи (и опциональные живые спреды) в gzip и отправляет HTTP POST
         на Modal.com со строгими таймаутами (connect=15s, read=145s) и максимум 1 ретраем
         только на транзиентный 502/503/504 или ConnectError. Возвращает (response_dict, elapsed_sec).
         """
@@ -1150,6 +1278,20 @@ class AutonomousRunner:
             "ohlcv_1h": _serialize_ohlcv_map(pairs_1h),
             "ohlcv_15m": _serialize_ohlcv_map(pairs_15m),
         }
+        clean_spreads: Dict[str, float] = {}
+        if isinstance(spread_pips_map, dict):
+            for k, v in spread_pips_map.items():
+                if v is None or isinstance(v, bool):
+                    continue
+                try:
+                    fv = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(fv) and fv > 0.0:
+                    clean_spreads[str(k)] = round(fv, 4)
+        if clean_spreads:
+            payload_obj["spread_pips_map"] = clean_spreads
+
         raw_bytes = json.dumps(payload_obj, separators=(",", ":")).encode("utf-8")
         gz_bytes = gzip.compress(raw_bytes, compresslevel=6)
         headers: Dict[str, str] = {
@@ -1160,11 +1302,13 @@ class AutonomousRunner:
             headers["X-API-Key"] = self.api_key
 
         logger.info(
-            "[ModalClient]%s Отправка POST %s | 1h=%d, 15m=%d | payload=%.1f КБ (gzip) | timeout=(%.0fs, %.0fs)",
+            "[ModalClient]%s Отправка POST %s | 1h=%d, 15m=%d, live_spreads=%d/%d | payload=%.1f КБ (gzip) | timeout=(%.0fs, %.0fs)",
             grp_tag,
             self.modal_endpoint_url,
             len(pairs_1h),
             len(pairs_15m),
+            len(clean_spreads),
+            len(pairs_1h),
             len(gz_bytes) / 1024.0,
             self.modal_connect_timeout,
             self.modal_read_timeout,
@@ -1236,7 +1380,7 @@ class AutonomousRunner:
             raise RuntimeError("MODAL_ENDPOINT_URL не задан.")
 
         eff_group = str(group_key or "shared")
-        pairs_1h, pairs_15m, _, _ = self._prefetch_group_ohlcv(
+        pairs_1h, pairs_15m, spread_pips_map, _, _ = self._prefetch_group_ohlcv(
             group_key=eff_group,
             group_runtimes=group_runtimes,
             force_scan=force_scan,
@@ -1246,6 +1390,7 @@ class AutonomousRunner:
             pairs_15m=pairs_15m,
             force_scan=force_scan,
             group_key=eff_group,
+            spread_pips_map=spread_pips_map,
         )
         return data
 
@@ -2584,20 +2729,23 @@ class AutonomousRunner:
         has_custom_fetch = "fetch_ai_signals" in self.__dict__
         use_modal_grouped = bool(self.modal_endpoint_url) and not has_custom_fetch
 
-        prefetched: Dict[str, Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame], str, int, float]] = {}
-        modal_results: Dict[str, Tuple[Dict[str, Any], float, int, int, str]] = {}
+        prefetched: Dict[str, Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame], Dict[str, float], str, int, float]] = {}
+        modal_results: Dict[str, Tuple[Dict[str, Any], float, int, int, str, int]] = {}
         group_errors: Dict[str, Exception] = {}
 
         if use_modal_grouped:
-            # --- Фаза A: Параллельная предзагрузка OHLCV по группам ---
-            def _fetch_one_group(g_key: str, g_rts: List[Dict[str, Any]]) -> Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame], str, int, float]:
+            # --- Фаза A: Параллельная предзагрузка OHLCV + живые спреды по группам ---
+            def _fetch_one_group(
+                g_key: str,
+                g_rts: List[Dict[str, Any]],
+            ) -> Tuple[Dict[str, pd.DataFrame], Dict[str, pd.DataFrame], Dict[str, float], str, int, float]:
                 t_a = time.monotonic()
-                p1h, p15m, src_lbl, target_cnt = self._prefetch_group_ohlcv(
+                p1h, p15m, sp_map, src_lbl, target_cnt = self._prefetch_group_ohlcv(
                     group_key=g_key,
                     group_runtimes=g_rts,
                     force_scan=force_scan,
                 )
-                return p1h, p15m, src_lbl, target_cnt, (time.monotonic() - t_a)
+                return p1h, p15m, sp_map, src_lbl, target_cnt, (time.monotonic() - t_a)
 
             if len(feed_groups) == 1:
                 only_key, only_rts = next(iter(feed_groups.items()))
@@ -2654,7 +2802,7 @@ class AutonomousRunner:
                             )
 
             # --- Фаза B: Последовательный вызов Modal GPU (переиспользование прогретого контейнера) ---
-            for g_key, (pairs_1h, pairs_15m, data_source, target_cnt, ohlcv_sec) in prefetched.items():
+            for g_key, (pairs_1h, pairs_15m, spread_pips_map, data_source, target_cnt, ohlcv_sec) in prefetched.items():
                 g_rts = feed_groups[g_key]
                 t_b = time.monotonic()
                 try:
@@ -2663,8 +2811,16 @@ class AutonomousRunner:
                         pairs_15m=pairs_15m,
                         force_scan=force_scan,
                         group_key=g_key,
+                        spread_pips_map=spread_pips_map,
                     )
-                    modal_results[g_key] = (scan_res, modal_elapsed, len(pairs_1h), target_cnt, data_source)
+                    modal_results[g_key] = (
+                        scan_res,
+                        modal_elapsed,
+                        len(pairs_1h),
+                        target_cnt,
+                        data_source,
+                        len(spread_pips_map),
+                    )
                 except Exception as exc:
                     group_errors[g_key] = exc
                     logger.error("[Scan][group=%s] Ошибка вызова Modal: %s", g_key, exc, exc_info=True)
@@ -2679,6 +2835,7 @@ class AutonomousRunner:
                             "force_scan": bool(force_scan),
                             "feed_group": g_key,
                             "data_source": data_source,
+                            "live_spreads_count": len(spread_pips_map),
                             "stage": "modal",
                             "slot": slot_key,
                         },
@@ -2697,7 +2854,7 @@ class AutonomousRunner:
                         or 0
                     )
                     target_cnt = loaded_cnt or self.num_pairs
-                    modal_results[g_key] = (scan_res, elapsed_g, loaded_cnt, target_cnt, scan_source)
+                    modal_results[g_key] = (scan_res, elapsed_g, loaded_cnt, target_cnt, scan_source, 0)
                 except Exception as exc:
                     group_errors[g_key] = exc
                     logger.error("[Scan][group=%s] Ошибка получения AI-сигналов: %s", g_key, exc, exc_info=True)
@@ -2730,12 +2887,22 @@ class AutonomousRunner:
         any_skipped = False
         first_scan_result: Optional[Dict[str, Any]] = None
 
-        for g_key, (scan_result, modal_elapsed, loaded_1h, target_cnt, data_source) in modal_results.items():
+        for g_key, (scan_result, modal_elapsed, loaded_1h, target_cnt, data_source, live_spreads_count) in modal_results.items():
             g_rts = feed_groups[g_key]
             if first_scan_result is None and isinstance(scan_result, dict):
                 first_scan_result = scan_result
 
             signals = scan_result.get("signals", []) if isinstance(scan_result, dict) else []
+            raw_top_cands = scan_result.get("candidates_summary") if isinstance(scan_result, dict) else None
+            top_candidates_summary: List[Dict[str, Any]] = (
+                [c for c in raw_top_cands if isinstance(c, dict)][:6]
+                if isinstance(raw_top_cands, list)
+                else []
+            )
+            raw_screener_stats = scan_result.get("screener_stats") if isinstance(scan_result, dict) else None
+            screener_info: Optional[Dict[str, Any]] = (
+                dict(raw_screener_stats) if isinstance(raw_screener_stats, dict) else None
+            )
             is_skipped = bool(
                 isinstance(scan_result, dict)
                 and (
@@ -2791,6 +2958,7 @@ class AutonomousRunner:
                     "force_scan": bool(force_scan),
                     "feed_group": g_key,
                     "data_source": data_source,
+                    "live_spreads_count": int(live_spreads_count),
                     "gpu": scan_result.get("gpu") if isinstance(scan_result, dict) else None,
                     "actionable": actionable_cnt,
                     "waiting": waiting_cnt,
@@ -2798,6 +2966,8 @@ class AutonomousRunner:
                     "modal_elapsed_sec": round(modal_elapsed, 3),
                     "target_symbols": target_cnt,
                     "slot": slot_key,
+                    "screener": screener_info,
+                    "top_candidates": top_candidates_summary,
                 },
                 update_summary=False,
             )
@@ -2813,11 +2983,12 @@ class AutonomousRunner:
 
             profile_names = ",".join(str(a.get("name") or "") for a in g_rts)
             logger.info(
-                "[Scan][group=%s] profiles=%s symbols=%d/%d modal=%.1fs signals=%d(act=%d,wait=%d) opened=%d source=%s",
+                "[Scan][group=%s] profiles=%s symbols=%d/%d live_spreads=%d modal=%.1fs signals=%d(act=%d,wait=%d) opened=%d source=%s",
                 g_key,
                 profile_names,
                 symbols_loaded,
                 max(target_cnt, symbols_loaded),
+                int(live_spreads_count),
                 modal_elapsed,
                 len(signals),
                 actionable_cnt,
@@ -2825,6 +2996,12 @@ class AutonomousRunner:
                 group_orders_opened,
                 data_source,
             )
+            if top_candidates_summary or screener_info is not None:
+                logger.info(
+                    "[Scan][group=%s] top_summary: %s",
+                    g_key,
+                    _format_top_candidates_summary(top_candidates_summary, screener_info=screener_info),
+                )
 
             group_summaries[g_key] = {
                 "profiles": [str(a.get("name") or "") for a in g_rts],

@@ -25,6 +25,7 @@ import gzip
 import hmac
 import json
 import logging
+import math
 import os
 import sys
 import time
@@ -135,6 +136,26 @@ def _deserialize_ohlcv_map(raw_map: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _parse_spread_pips_map(raw_map: Any) -> Optional[Dict[str, float]]:
+    """
+    Валидирует опциональный словарь живых спредов брокера (в пипсах).
+    Отбрасывает нечисловые, NaN/Inf и <= 0 значения (для них Analyzer откатится на SPREAD_PIPS).
+    """
+    if not isinstance(raw_map, dict):
+        return None
+    cleaned: Dict[str, float] = {}
+    for k, v in raw_map.items():
+        if v is None or isinstance(v, bool):
+            continue
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(fv) and fv > 0.0:
+            cleaned[str(k)] = round(fv, 4)
+    return cleaned if cleaned else None
+
+
 def _verify_api_key(request_headers: Any) -> Optional[str]:
     """Возвращает текст ошибки (401/503), если X-API-Key невалиден, иначе None."""
     expected = os.getenv("KRONOS_API_KEY", "").strip()
@@ -224,6 +245,7 @@ class KronosInferenceService:
         from fastapi import Response
         import torch
         import config
+        from analyzer import build_candidates_summary
         from market_regime import is_tradable_session
         from utils import sanitize_for_json
 
@@ -273,11 +295,18 @@ class KronosInferenceService:
                 "actionable_signals_count": 0,
                 "waiting_signals_count": 0,
                 "signals": [],
+                "candidates_summary": [],
+                "screener_stats": {
+                    "total_loaded": 0,
+                    "low_vol_filtered": 0,
+                    "analyzed_count": 0,
+                },
                 "reason": session_reason,
             })
 
         pairs_1h = _deserialize_ohlcv_map(body.get("ohlcv_1h", {}))
         pairs_15m = _deserialize_ohlcv_map(body.get("ohlcv_15m", {}))
+        spread_pips_map: Optional[Dict[str, float]] = _parse_spread_pips_map(body.get("spread_pips_map"))
 
         if not pairs_1h:
             return Response(
@@ -307,6 +336,7 @@ class KronosInferenceService:
                         top_candidates=valid_cands,
                         pairs_data_1h=pairs_1h,
                         pairs_data_5m=pairs_15m,
+                        spread_pips_map=spread_pips_map,
                     )
                 else:
                     final_signals = []
@@ -317,11 +347,23 @@ class KronosInferenceService:
         actionable = [s for s in final_signals if s.get("action") in ("LONG", "SHORT")]
         waiting = [s for s in final_signals if s.get("action") == "WAIT_PULLBACK"]
         elapsed = round(time.time() - t_start, 2)
+        candidates_summary = build_candidates_summary(
+            final_signals,
+            max_items=max_rank if max_rank > 0 else 6,
+        )
+        raw_screen_stats = getattr(self.screener, "last_screen_stats", None)
+        screener_stats: Dict[str, Any] = (
+            dict(raw_screen_stats) if isinstance(raw_screen_stats, dict) else {}
+        )
+        screener_stats.setdefault("total_loaded", len(pairs_1h))
+        screener_stats.setdefault("low_vol_filtered", 0)
+        screener_stats["analyzed_count"] = len(final_signals)
 
         self.logger.info(
-            "Modal L4 scan done in %.2fs | 1h=%d | cands=%d | actionable=%d | waiting=%d",
+            "Modal L4 scan done in %.2fs | 1h=%d | live_spreads=%d | cands=%d | actionable=%d | waiting=%d",
             elapsed,
             len(pairs_1h),
+            len(spread_pips_map) if spread_pips_map else 0,
             len(top_candidates),
             len(actionable),
             len(waiting),
@@ -339,6 +381,8 @@ class KronosInferenceService:
             "actionable_signals_count": len(actionable),
             "waiting_signals_count": len(waiting),
             "signals": final_signals,
+            "candidates_summary": candidates_summary,
+            "screener_stats": screener_stats,
         })
 
 

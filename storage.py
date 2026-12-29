@@ -322,6 +322,8 @@ class TradeDatabase:
             self._migrate_positions_status_check()
             # Безопасная идемпотентная миграция новых колонок отчётности в positions
             self._migrate_positions_columns()
+            # Безопасная идемпотентная миграция колонки details_json в scan_runs
+            self._migrate_scan_runs_columns()
 
             # Защита от дублирования позиции на один order_id (мягкая миграция для старых БД)
             try:
@@ -455,6 +457,21 @@ class TradeDatabase:
             logger.info(
                 "[TradeDatabase] Мигрирована таблица positions: добавлены колонки %s.",
                 ", ".join(added),
+            )
+
+    def _migrate_scan_runs_columns(self) -> None:
+        """
+        Идемпотентная миграция таблицы scan_runs для существующих БД:
+        добавляет details_json TEXT, если колонка отсутствует.
+        """
+        existing_cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(scan_runs)").fetchall()
+        }
+        if "details_json" not in existing_cols:
+            self._conn.execute("ALTER TABLE scan_runs ADD COLUMN details_json TEXT;")
+            logger.info(
+                "[TradeDatabase] Мигрирована таблица scan_runs: добавлена колонка details_json."
             )
 
     @contextmanager
