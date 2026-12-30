@@ -17,6 +17,7 @@ import copy
 import html
 import logging
 import os
+import re
 import sqlite3
 import time
 from datetime import datetime, timezone
@@ -171,67 +172,483 @@ def _stat_reports_signatures(
     return live_sig, tuple(db_entries), users_sig
 
 
-def sanitize_overview_for_user(overview: Dict[str, Any], can_view_tech: bool) -> Dict[str, Any]:
+_API_BROKER_NAME_RE = re.compile(
+    r"\b(pepperstone|fxpro|ic\s*markets|icmarkets|exness|metaquotes|mt5|demo|live|real|server|ecn|raw)\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_signal_symbol(raw_symbol: Any) -> Tuple[str, str]:
+    s = str(raw_symbol or "").strip().upper()
+    if s.endswith("=X"):
+        s = s[:-2]
+    if "/" not in s and len(s) == 6 and s.isalpha():
+        display = f"{s[:3]}/{s[3:]}"
+    else:
+        display = s or "?"
+    norm_key = re.sub(r"[^A-Z0-9]", "", display)
+    return display, norm_key
+
+
+def _clean_account_label_for_viewer(raw_label: Optional[str]) -> str:
+    if not raw_label or not str(raw_label).strip():
+        return "Основной счёт"
+    text = str(raw_label).strip()
+    m_pct = re.search(r"(\d+(?:\.\d+)?)\s*(?:%|pct\b)", text, re.IGNORECASE)
+    if m_pct:
+        return f"Счёт {m_pct.group(1)}%"
+    cleaned = _API_BROKER_NAME_RE.sub("", text)
+    cleaned = re.sub(r"[\[\]()\-_|/]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or "Основной счёт"
+
+
+def _humanize_close_reason(raw_reason: Optional[str]) -> str:
+    r = str(raw_reason or "").strip().upper()
+    r = re.sub(r"\[[^\]]*\]", "", r).strip()
+    if not r or r in ("CLOSED", "SERVER_CLOSED", "MT5_SERVER_CLOSED", "SERVER"):
+        return "Закрыта сервером"
+    if "BREAKEVEN" in r or r in ("BE", "BE_SL", "SL_BE"):
+        return "Безубыток"
+    if r == "TP" or "TAKE_PROFIT" in r or r.startswith("TP_") or r.endswith("_TP"):
+        return "Тейк-профит"
+    if r in ("SL", "STOP_LOSS", "STOP_OUT") or r.startswith("SL_") or r.endswith("_SL"):
+        return "Стоп-лосс"
+    if any(
+        tok in r
+        for tok in ("TIME_EXIT", "REVERSAL", "MANUAL", "EMERGENCY", "CLOSE_ALL", "KILL_SWITCH", "BOT")
+    ):
+        return "Закрыта ботом"
+    return "Закрыта сервером"
+
+
+def _estimate_pips(symbol: str, direction: str, entry_price: Any, other_price: Any) -> Optional[float]:
+    if entry_price is None or other_price is None:
+        return None
+    try:
+        ep = float(entry_price)
+        op = float(other_price)
+        if ep <= 0.0 or op <= 0.0:
+            return None
+    except (TypeError, ValueError):
+        return None
+
+    sym = str(symbol or "").upper()
+    if any(k in sym for k in ("US500", "US30", "US100", "NAS100", "GER40", "DE40", "UK100", "JP225", "FRA40", "EU50", "AUS200", "HK50", "SPX", "NDX", "DJI", "DAX")):
+        pip = 1.0
+    elif any(k in sym for k in ("XAU", "GOLD", "XPT", "XPD")):
+        pip = 0.1
+    elif any(k in sym for k in ("XAG", "SILVER")):
+        pip = 0.01
+    elif "JPY" in sym:
+        pip = 0.01
+    elif ep >= 500.0:
+        pip = 1.0
+    elif ep >= 20.0:
+        pip = 0.01
+    else:
+        pip = 0.0001
+
+    diff = (op - ep) if str(direction or "").upper() in ("LONG", "BUY") else (ep - op)
+    return round(diff / pip, 1)
+
+
+def _dedup_signal_trades(trades: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    deduped: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, str, str]] = set()
+    for tr in trades:
+        if not isinstance(tr, dict):
+            continue
+        _, norm_sym = _normalize_signal_symbol(tr.get("symbol"))
+        ndir = str(tr.get("direction") or "").upper()
+        ts_bucket = str(tr.get("closed_at_utc") or "")[:15]
+        key = (norm_sym, ndir, ts_bucket)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(tr)
+    return deduped
+
+
+def sanitize_overview_for_user(
+    overview: Dict[str, Any],
+    can_view_tech: bool,
+    can_view_account: bool = True,
+    dedup_open_count: Optional[int] = None,
+) -> Dict[str, Any]:
     """
-    Strip technical/infrastructure metadata from /api/overview for users without `can_view_tech`,
-    preserving the exact TypeScript schema and safe financial metrics.
+    Server-side RBAC sanitizer for /api/overview and WS overview payloads:
+    - `can_view_tech=False`: strips infra/bridge/broker metadata
+    - `can_view_account=False`: nulls ALL balance, equity, margin, floating/daily PnL fields
     """
-    if can_view_tech:
+    if can_view_tech and can_view_account:
         return overview
 
     clean = copy.deepcopy(overview)
-    raw_service = str(clean.get("service_status") or "offline").lower()
-    clean["service_status"] = "online" if raw_service in ("online", "degraded") else "offline"
-    clean["heartbeat_age_sec"] = None
-    clean["broker_type"] = None
-    clean["api_target"] = None
-    clean["last_scan"] = None
+    if not can_view_tech:
+        raw_service = str(clean.get("service_status") or "offline").lower()
+        clean["service_status"] = "online" if raw_service in ("online", "degraded") else "offline"
+        clean["heartbeat_age_sec"] = None
+        clean["broker_type"] = None
+        clean["api_target"] = None
+        clean["last_scan"] = None
 
     sanitized_accounts = []
     for acc in clean.get("accounts") or []:
         if not isinstance(acc, dict):
             continue
-        is_connected = bool(acc.get("mt5_connected", False)) and str(acc.get("status") or "").lower() == "ok"
-        sanitized_accounts.append({
-            "account": acc.get("account"),
-            "label": acc.get("label"),
-            "server": None,
-            "status": "ok" if is_connected else "offline",
-            "mt5_connected": is_connected,
-            "last_tick_utc": None,
-            "last_error": None,
-            "balance": acc.get("balance", 0.0),
-            "equity": acc.get("equity", 0.0),
-            "floating_pnl": acc.get("floating_pnl", 0.0),
-            "margin_free": acc.get("margin_free"),
-            "open_positions_count": acc.get("open_positions_count", 0),
-        })
+        if not can_view_tech:
+            is_connected = bool(acc.get("mt5_connected", False)) and str(acc.get("status") or "").lower() == "ok"
+            entry = {
+                "account": acc.get("account"),
+                "label": _clean_account_label_for_viewer(acc.get("label")),
+                "server": None,
+                "status": "ok" if is_connected else "offline",
+                "mt5_connected": is_connected,
+                "last_tick_utc": None,
+                "last_error": None,
+                "balance": acc.get("balance", 0.0),
+                "equity": acc.get("equity", 0.0),
+                "floating_pnl": acc.get("floating_pnl", 0.0),
+                "margin_free": acc.get("margin_free"),
+                "open_positions_count": acc.get("open_positions_count", 0),
+            }
+        else:
+            entry = dict(acc)
+
+        if not can_view_account:
+            entry["server"] = None
+            entry["balance"] = None
+            entry["equity"] = None
+            entry["floating_pnl"] = None
+            entry["margin_free"] = None
+            for extra_money_key in (
+                "initial_balance",
+                "free_margin",
+                "margin",
+                "margin_level",
+                "floating_pnl_usd",
+                "realized_pnl",
+                "pnl_usd",
+                "total_pnl_usd",
+                "daily_pnl_usd",
+                "commission",
+                "swap",
+                "drawdown_usd",
+            ):
+                if extra_money_key in entry:
+                    entry[extra_money_key] = None
+        sanitized_accounts.append(entry)
     clean["accounts"] = sanitized_accounts
+
+    if not can_view_account:
+        totals = clean.get("totals") if isinstance(clean.get("totals"), dict) else {}
+        open_cnt = dedup_open_count if dedup_open_count is not None else int(totals.get("open_positions_count") or 0)
+        clean["totals"] = {
+            "balance": None,
+            "equity": None,
+            "floating_pnl": None,
+            "margin_free": None,
+            "open_positions_count": open_cnt,
+        }
     return clean
+
+
+def sanitize_positions_for_user(
+    payload: Dict[str, Any],
+    can_view_tech: bool,
+    can_view_account: bool,
+) -> Dict[str, Any]:
+    """Server-side RBAC sanitizer for /api/positions and WS positions."""
+    if can_view_tech and can_view_account:
+        return payload
+
+    clean = copy.deepcopy(payload)
+    raw_positions = clean.get("positions") or []
+    out_positions: List[Dict[str, Any]] = []
+    seen_signals: Set[Tuple[str, str]] = set()
+
+    for pos in raw_positions:
+        if not isinstance(pos, dict):
+            continue
+        disp_sym, norm_sym = _normalize_signal_symbol(pos.get("symbol"))
+        ndir = str(pos.get("direction") or "").upper()
+        pips = _estimate_pips(disp_sym, ndir, pos.get("entry_price"), pos.get("current_price"))
+
+        if not can_view_account:
+            sig_key = (norm_sym, ndir)
+            if sig_key in seen_signals:
+                continue
+            seen_signals.add(sig_key)
+            out_positions.append({
+                "account": "signals",
+                "account_label": "Qweser",
+                "position_id": None,
+                "ticket": None,
+                "symbol": disp_sym,
+                "broker_symbol": disp_sym,
+                "direction": ndir,
+                "volume": None,
+                "entry_price": pos.get("entry_price"),
+                "current_price": pos.get("current_price"),
+                "sl": pos.get("sl"),
+                "tp": pos.get("tp"),
+                "floating_pnl_usd": None,
+                "floating_pnl_r": pos.get("floating_pnl_r"),
+                "pips": pips,
+                "swap": None,
+                "commission": None,
+                "opened_at_utc": pos.get("opened_at_utc"),
+            })
+        else:
+            # can_view_account=True, can_view_tech=False: keep financial metrics, strip tech IDs/broker
+            item = dict(pos)
+            item["position_id"] = None
+            item["ticket"] = None
+            item["symbol"] = disp_sym
+            item["broker_symbol"] = disp_sym
+            item["account_label"] = _clean_account_label_for_viewer(pos.get("account_label"))
+            item["pips"] = pips
+            out_positions.append(item)
+
+    clean["positions"] = out_positions
+    clean["count"] = len(out_positions)
+    if not can_view_account:
+        clean["account"] = "all"
+    return clean
+
+
+def sanitize_history_for_user(
+    reader: DashboardDataReader,
+    account: str,
+    result: str,
+    limit: int,
+    offset: int,
+    can_view_tech: bool,
+    can_view_account: bool,
+) -> Dict[str, Any]:
+    """Server-side RBAC sanitizer for /api/history and WS history."""
+    if can_view_tech and can_view_account:
+        return reader.get_history(account=account, result=result, limit=limit, offset=offset)
+
+    if not can_view_account:
+        raw_all = reader.get_history(account="all", result=result, limit=500, offset=0)
+        deduped = _dedup_signal_trades(raw_all.get("trades") or [])
+        total = len(deduped)
+        page = deduped[offset : offset + limit]
+        clean_trades: List[Dict[str, Any]] = []
+        for tr in page:
+            disp_sym, _ = _normalize_signal_symbol(tr.get("symbol"))
+            ndir = str(tr.get("direction") or "").upper()
+            pips_val = tr.get("pips")
+            if pips_val is None:
+                pips_val = _estimate_pips(disp_sym, ndir, tr.get("entry_price"), tr.get("exit_price"))
+            clean_trades.append({
+                "id": tr.get("id"),
+                "account": "signals",
+                "account_label": "Qweser",
+                "symbol": disp_sym,
+                "broker_symbol": disp_sym,
+                "direction": ndir,
+                "volume": None,
+                "entry_price": tr.get("entry_price"),
+                "exit_price": tr.get("exit_price"),
+                "sl": tr.get("sl"),
+                "tp": tr.get("tp"),
+                "pnl_usd": None,
+                "pnl_r": tr.get("pnl_r"),
+                "pips": pips_val,
+                "commission": None,
+                "swap": None,
+                "spread_pips": None,
+                "slippage_pips": None,
+                "close_reason": _humanize_close_reason(tr.get("close_reason")),
+                "opened_at_utc": tr.get("opened_at_utc"),
+                "closed_at_utc": tr.get("closed_at_utc"),
+            })
+        return {
+            "account": "all",
+            "result": raw_all.get("result", result),
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "trades": clean_trades,
+        }
+
+    # can_view_account=True, can_view_tech=False: keep all financials, strip broker & tech exit codes
+    raw = reader.get_history(account=account, result=result, limit=limit, offset=offset)
+    clean_trades = []
+    for tr in raw.get("trades") or []:
+        if not isinstance(tr, dict):
+            continue
+        disp_sym, _ = _normalize_signal_symbol(tr.get("symbol"))
+        item = dict(tr)
+        item["symbol"] = disp_sym
+        item["broker_symbol"] = disp_sym
+        item["account_label"] = _clean_account_label_for_viewer(tr.get("account_label"))
+        item["close_reason"] = _humanize_close_reason(tr.get("close_reason"))
+        if item.get("pips") is None:
+            item["pips"] = _estimate_pips(disp_sym, str(tr.get("direction") or ""), tr.get("entry_price"), tr.get("exit_price"))
+        clean_trades.append(item)
+    raw["trades"] = clean_trades
+    return raw
+
+
+def sanitize_stats_for_user(
+    reader: DashboardDataReader,
+    account: str,
+    can_view_tech: bool,
+    can_view_account: bool,
+) -> Dict[str, Any]:
+    """Server-side RBAC sanitizer for /api/stats and WS stats."""
+    if can_view_account:
+        stats = reader.get_stats(account=account)
+        if not can_view_tech and isinstance(stats.get("accounts"), dict):
+            clean = copy.deepcopy(stats)
+            for acc_st in clean["accounts"].values():
+                if isinstance(acc_st, dict) and "label" in acc_st:
+                    acc_st["label"] = _clean_account_label_for_viewer(acc_st.get("label"))
+            return clean
+        return stats
+
+    # Signal-only stats (deduplicated across accounts, ZERO $, ZERO commissions/swaps/spreads)
+    raw_all = reader.get_history(account="all", result="all", limit=500, offset=0)
+    deduped = _dedup_signal_trades(raw_all.get("trades") or [])
+    chrono = sorted(
+        deduped,
+        key=lambda t: (str(t.get("closed_at_utc") or ""), int(t.get("id") or 0)),
+    )
+    trades_count = len(chrono)
+    r_vals = [float(t.get("pnl_r") or 0.0) for t in chrono]
+    wins = sum(1 for r in r_vals if r > 0.0)
+    losses = sum(1 for r in r_vals if r < 0.0)
+    breakevens = trades_count - wins - losses
+    winrate = round((wins / trades_count) * 100.0, 2) if trades_count > 0 else 0.0
+    total_r = round(sum(r_vals), 4)
+    avg_r = round(total_r / trades_count, 4) if trades_count > 0 else None
+
+    gross_profit_r = sum(r for r in r_vals if r > 0.0)
+    gross_loss_r = abs(sum(r for r in r_vals if r < 0.0))
+    if gross_loss_r > 1e-12:
+        profit_factor: Optional[float] = round(gross_profit_r / gross_loss_r, 4)
+    elif gross_profit_r > 0.0:
+        profit_factor = None
+    else:
+        profit_factor = 0.0
+
+    cum_r = 0.0
+    peak_r = 0.0
+    max_dd_r = 0.0
+    for r in r_vals:
+        cum_r += r
+        if cum_r > peak_r:
+            peak_r = cum_r
+        dd = peak_r - cum_r
+        if dd > max_dd_r:
+            max_dd_r = dd
+
+    # Non-monetary direction breakdown (R only)
+    by_direction: Dict[str, Dict[str, Any]] = {}
+    for side in ("LONG", "SHORT"):
+        side_rs = [float(t.get("pnl_r") or 0.0) for t in chrono if str(t.get("direction") or "").upper() == side]
+        if side_rs:
+            s_wins = sum(1 for r in side_rs if r > 0.0)
+            by_direction[side] = {
+                "trades_count": len(side_rs),
+                "wins": s_wins,
+                "winrate": round((s_wins / len(side_rs)) * 100.0, 1),
+                "total_r": round(sum(side_rs), 2),
+            }
+
+    return {
+        "account": "all",
+        "summary": {
+            "trades_count": trades_count,
+            "wins": wins,
+            "losses": losses,
+            "breakevens": breakevens,
+            "winrate": winrate,
+            "total_r": total_r,
+            "avg_r": avg_r,
+            "total_usd": None,
+            "profit_factor": profit_factor,
+            "max_drawdown_r": round(max_dd_r, 4),
+            "max_drawdown_pct": None,
+            "max_drawdown_usd": None,
+            "avg_spread_pips": None,
+            "avg_slippage_pips": None,
+            "total_commission": None,
+            "total_swap": None,
+            "by_direction": by_direction,
+        },
+        "accounts": {},
+    }
+
+
+def sanitize_equity_for_user(
+    equity_payload: Dict[str, Any],
+    can_view_account: bool,
+) -> Dict[str, Any]:
+    """Server-side RBAC sanitizer for /api/equity and WS equity: empty series when account access is off."""
+    if can_view_account:
+        return equity_payload
+    return {
+        "account": "all",
+        "days": int(equity_payload.get("days") or 30),
+        "series": {},
+        "combined": [],
+    }
 
 
 def _build_ws_full_data(
     reader: DashboardDataReader,
     sub_state: Dict[str, Any],
     can_view_tech: bool,
+    can_view_account: bool = True,
 ) -> Dict[str, Any]:
-    acc = sub_state["account"]
-    overview = sanitize_overview_for_user(reader.get_overview(), can_view_tech=can_view_tech)
+    acc = sub_state["account"] if can_view_account else "all"
+    positions = sanitize_positions_for_user(
+        reader.get_positions(account=acc),
+        can_view_tech=can_view_tech,
+        can_view_account=can_view_account,
+    )
+    overview = sanitize_overview_for_user(
+        reader.get_overview(),
+        can_view_tech=can_view_tech,
+        can_view_account=can_view_account,
+        dedup_open_count=positions["count"] if not can_view_account else None,
+    )
+    equity = sanitize_equity_for_user(
+        reader.get_equity(account=acc, days=sub_state["equity_days"])
+        if can_view_account
+        else {"account": "all", "days": sub_state["equity_days"], "series": {}, "combined": []},
+        can_view_account=can_view_account,
+    )
+    history = sanitize_history_for_user(
+        reader=reader,
+        account=acc,
+        result=sub_state["history_result"],
+        limit=sub_state["history_limit"],
+        offset=sub_state["history_offset"],
+        can_view_tech=can_view_tech,
+        can_view_account=can_view_account,
+    )
+    stats = sanitize_stats_for_user(
+        reader=reader,
+        account=acc,
+        can_view_tech=can_view_tech,
+        can_view_account=can_view_account,
+    )
     if can_view_tech:
         events = reader.get_events(account=acc, limit=sub_state["events_limit"])
     else:
-        events = {"account": acc, "count": 0, "events": []}
+        events = {"account": sub_state["account"], "count": 0, "events": []}
     return {
         "overview": overview,
-        "positions": reader.get_positions(account=acc),
-        "equity": reader.get_equity(account=acc, days=sub_state["equity_days"]),
-        "history": reader.get_history(
-            account=acc,
-            result=sub_state["history_result"],
-            limit=sub_state["history_limit"],
-            offset=sub_state["history_offset"],
-        ),
-        "stats": reader.get_stats(account=acc),
+        "positions": positions,
+        "equity": equity,
+        "history": history,
+        "stats": stats,
         "events": events,
     }
 
@@ -240,11 +657,23 @@ def _build_ws_live_data(
     reader: DashboardDataReader,
     sub_state: Dict[str, Any],
     can_view_tech: bool,
+    can_view_account: bool = True,
 ) -> Dict[str, Any]:
-    acc = sub_state["account"]
+    acc = sub_state["account"] if can_view_account else "all"
+    positions = sanitize_positions_for_user(
+        reader.get_positions(account=acc),
+        can_view_tech=can_view_tech,
+        can_view_account=can_view_account,
+    )
+    overview = sanitize_overview_for_user(
+        reader.get_overview(),
+        can_view_tech=can_view_tech,
+        can_view_account=can_view_account,
+        dedup_open_count=positions["count"] if not can_view_account else None,
+    )
     return {
-        "overview": sanitize_overview_for_user(reader.get_overview(), can_view_tech=can_view_tech),
-        "positions": reader.get_positions(account=acc),
+        "overview": overview,
+        "positions": positions,
     }
 
 
@@ -613,14 +1042,36 @@ def create_app(
         user: Dict[str, Any] = Depends(_auth_dep),
     ) -> Dict[str, Any]:
         can_view_tech = bool(user["permissions"].get("can_view_tech", False))
-        return sanitize_overview_for_user(_get_reader().get_overview(), can_view_tech=can_view_tech)
+        can_view_account = bool(user["permissions"].get("can_view_account", False))
+        reader = _get_reader()
+        dedup_cnt: Optional[int] = None
+        if not can_view_account:
+            dedup_pos = sanitize_positions_for_user(
+                reader.get_positions(account="all"),
+                can_view_tech=can_view_tech,
+                can_view_account=False,
+            )
+            dedup_cnt = dedup_pos["count"]
+        return sanitize_overview_for_user(
+            reader.get_overview(),
+            can_view_tech=can_view_tech,
+            can_view_account=can_view_account,
+            dedup_open_count=dedup_cnt,
+        )
 
     @app.get("/api/positions")
     def positions(
         account: str = Query(default="all"),
-        _user: Dict[str, Any] = Depends(_auth_dep),
+        user: Dict[str, Any] = Depends(_auth_dep),
     ) -> Dict[str, Any]:
-        return _get_reader().get_positions(account=account)
+        can_view_tech = bool(user["permissions"].get("can_view_tech", False))
+        can_view_account = bool(user["permissions"].get("can_view_account", False))
+        eff_acc = account if can_view_account else "all"
+        return sanitize_positions_for_user(
+            _get_reader().get_positions(account=eff_acc),
+            can_view_tech=can_view_tech,
+            can_view_account=can_view_account,
+        )
 
     @app.get("/api/history")
     def history(
@@ -628,28 +1079,43 @@ def create_app(
         result: str = Query(default="all", pattern="^(all|win|loss)$"),
         limit: int = Query(default=50, ge=1, le=500),
         offset: int = Query(default=0, ge=0),
-        _user: Dict[str, Any] = Depends(_auth_dep),
+        user: Dict[str, Any] = Depends(_auth_dep),
     ) -> Dict[str, Any]:
-        return _get_reader().get_history(
+        can_view_tech = bool(user["permissions"].get("can_view_tech", False))
+        can_view_account = bool(user["permissions"].get("can_view_account", False))
+        return sanitize_history_for_user(
+            reader=_get_reader(),
             account=account,
             result=result,
             limit=limit,
             offset=offset,
+            can_view_tech=can_view_tech,
+            can_view_account=can_view_account,
         )
 
     @app.get("/api/stats")
     def stats(
         account: str = Query(default="all"),
-        _user: Dict[str, Any] = Depends(_auth_dep),
+        user: Dict[str, Any] = Depends(_auth_dep),
     ) -> Dict[str, Any]:
-        return _get_reader().get_stats(account=account)
+        can_view_tech = bool(user["permissions"].get("can_view_tech", False))
+        can_view_account = bool(user["permissions"].get("can_view_account", False))
+        return sanitize_stats_for_user(
+            reader=_get_reader(),
+            account=account,
+            can_view_tech=can_view_tech,
+            can_view_account=can_view_account,
+        )
 
     @app.get("/api/equity")
     def equity(
         account: str = Query(default="all"),
         days: int = Query(default=30, ge=1, le=365),
-        _user: Dict[str, Any] = Depends(_auth_dep),
+        user: Dict[str, Any] = Depends(_auth_dep),
     ) -> Dict[str, Any]:
+        can_view_account = bool(user["permissions"].get("can_view_account", False))
+        if not can_view_account:
+            return sanitize_equity_for_user({"account": "all", "days": days}, can_view_account=False)
         return _get_reader().get_equity(account=account, days=days)
 
     @app.get("/api/events")
@@ -689,6 +1155,16 @@ def create_app(
             "invites": invites_out,
             "users": users_out,
         }
+
+    @app.get("/api/access/users")
+    async def list_access_users(
+        user: Dict[str, Any] = Depends(_auth_dep),
+    ) -> Dict[str, Any]:
+        if not user["permissions"].get("can_manage_users"):
+            raise HTTPException(status_code=403, detail="Insufficient permissions to list users")
+        store = await asyncio.to_thread(_ensure_dev_actor_in_store, user)
+        users_out = await asyncio.to_thread(store.list_users)
+        return {"users": users_out}
 
     @app.post("/api/access/invites")
     async def create_access_invite(
@@ -935,12 +1411,14 @@ def create_app(
             snap_cfg = dict(sub_state)
             me_snap = dict(user_state["me"])
             can_view_tech = bool(me_snap["permissions"].get("can_view_tech", False))
+            can_view_account = bool(me_snap["permissions"].get("can_view_account", False))
             live_sig_before, _, users_sig_before = await asyncio.to_thread(_stat_reports_signatures, resolved_reports)
             data = await asyncio.to_thread(
                 _build_ws_full_data,
                 DashboardDataReader(resolved_reports),
                 snap_cfg,
                 can_view_tech,
+                can_view_account,
             )
             _, db_sig_after, _ = await asyncio.to_thread(_stat_reports_signatures, resolved_reports)
             sig_state["live"] = live_sig_before
@@ -1019,6 +1497,7 @@ def create_app(
 
                     snap_cfg = dict(sub_state)
                     can_view_tech = bool(user_state["me"]["permissions"].get("can_view_tech", False))
+                    can_view_account = bool(user_state["me"]["permissions"].get("can_view_account", False))
 
                     if cur_db != sig_state["db"]:
                         data = await asyncio.to_thread(
@@ -1026,6 +1505,7 @@ def create_app(
                             DashboardDataReader(resolved_reports),
                             snap_cfg,
                             can_view_tech,
+                            can_view_account,
                         )
                         _, db_sig_after, _ = await asyncio.to_thread(_stat_reports_signatures, resolved_reports)
                         sig_state["db"] = db_sig_after
@@ -1044,6 +1524,7 @@ def create_app(
                             DashboardDataReader(resolved_reports),
                             snap_cfg,
                             can_view_tech,
+                            can_view_account,
                         )
                         await _send_json_safe({
                             "type": "live",

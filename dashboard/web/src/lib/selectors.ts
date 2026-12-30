@@ -52,6 +52,7 @@ export interface AccountMetricsSummary {
   losses: number;
   winrateDisplay: string;
   totalR: number | null;
+  avgR: number | null;
   totalUsd: number | null;
   profitFactorDisplay: string;
   maxDrawdownR: number | null;
@@ -59,6 +60,7 @@ export interface AccountMetricsSummary {
   maxDrawdownUsd: number | null;
   avgSpreadDisplay: string;
   totalCommission: number | null;
+  byDirection: PerformanceStats['by_direction'];
 }
 
 function safeFinite(value: unknown, fallback = 0): number {
@@ -214,13 +216,27 @@ export function getAccountMetrics(
     losses,
     winrateDisplay,
     totalR: !hasStats ? null : tradesCount > 0 ? safeNullableFinite(summary?.total_r) : 0,
-    totalUsd: !hasStats ? null : tradesCount > 0 ? safeNullableFinite(summary?.total_usd) : 0,
+    avgR:
+      !hasStats || tradesCount === 0
+        ? null
+        : summary?.avg_r !== undefined
+          ? safeNullableFinite(summary.avg_r)
+          : safeNullableFinite(summary?.total_r) !== null
+            ? Number((safeFinite(summary?.total_r, 0) / tradesCount).toFixed(2))
+            : null,
+    totalUsd:
+      !hasStats || summary?.total_usd === null
+        ? null
+        : tradesCount > 0
+          ? safeNullableFinite(summary?.total_usd)
+          : 0,
     profitFactorDisplay,
     maxDrawdownR: hasStats ? safeNullableFinite(summary?.max_drawdown_r) : null,
     maxDrawdownPct: hasStats ? safeNullableFinite(summary?.max_drawdown_pct) : null,
     maxDrawdownUsd: hasStats ? safeNullableFinite(summary?.max_drawdown_usd) : null,
     avgSpreadDisplay,
     totalCommission: hasStats ? safeNullableFinite(summary?.total_commission) : null,
+    byDirection: summary?.by_direction,
   };
 }
 

@@ -48,6 +48,100 @@ BOT_COMMANDS: tuple = (
 _HTML_TAG_RE = re.compile(r"<(/?)(b|i|code|pre|u|s|a)(?:\s[^>]*)?>", re.IGNORECASE)
 _ANY_TAG_RE = re.compile(r"<[^>]+>")
 
+FLAG_ALIASES: Dict[str, str] = {
+    "invite": "can_invite",
+    "pause": "can_pause",
+    "close_all": "can_close_all",
+    "tech": "can_view_tech",
+    "account": "can_view_account",
+}
+
+VIEWER_OPEN_DEDUP_TTL_SEC = 900.0   # 15 minutes
+VIEWER_CLOSE_DEDUP_TTL_SEC = 300.0  # 5 minutes
+
+_BROKER_NAME_RE = re.compile(
+    r"\b(pepperstone|fxpro|ic\s*markets|icmarkets|exness|metaquotes|mt5|demo|live|real|server|ecn|raw)\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_viewer_symbol(raw_symbol: Any) -> Tuple[str, str]:
+    """Return `(display_symbol, norm_key)` for clean viewer signal output & dedup."""
+    s = str(raw_symbol or "").strip().upper()
+    if s.endswith("=X"):
+        s = s[:-2]
+    if "/" not in s and len(s) == 6 and s.isalpha():
+        display = f"{s[:3]}/{s[3:]}"
+    else:
+        display = s or "?"
+    norm_key = re.sub(r"[^A-Z0-9]", "", display)
+    return display, norm_key
+
+
+def _clean_viewer_account_label(raw_label: Optional[str]) -> Optional[str]:
+    """Sanitize account label for viewers: e.g. 'DEMO 1%' -> 'Счёт 1%', never leaks broker names."""
+    if not raw_label or not str(raw_label).strip():
+        return None
+    text = str(raw_label).strip()
+    m_pct = re.search(r"(\d+(?:\.\d+)?)\s*(?:%|pct\b)", text, re.IGNORECASE)
+    if m_pct:
+        num = m_pct.group(1)
+        return f"Счёт {num}%"
+    cleaned = _BROKER_NAME_RE.sub("", text)
+    cleaned = re.sub(r"[\[\]()\-_|/]+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return "Основной счёт"
+    return cleaned
+
+
+def humanize_close_reason(raw_reason: Optional[str]) -> str:
+    """Map technical exit reason codes to concise Russian labels without tech/MT5 tokens."""
+    r = str(raw_reason or "").strip().upper()
+    r = re.sub(r"\[[^\]]*\]", "", r).strip()
+    if not r or r in ("CLOSED", "SERVER_CLOSED", "MT5_SERVER_CLOSED", "SERVER"):
+        return "Закрыта сервером"
+    if "BREAKEVEN" in r or r in ("BE", "BE_SL", "SL_BE"):
+        return "Безубыток"
+    if r == "TP" or "TAKE_PROFIT" in r or r.startswith("TP_") or r.endswith("_TP"):
+        return "Тейк-профит"
+    if r in ("SL", "STOP_LOSS", "STOP_OUT") or r.startswith("SL_") or r.endswith("_SL"):
+        return "Стоп-лосс"
+    if any(
+        tok in r
+        for tok in ("TIME_EXIT", "REVERSAL", "MANUAL", "EMERGENCY", "CLOSE_ALL", "KILL_SWITCH", "BOT")
+    ):
+        return "Закрыта ботом"
+    return "Закрыта сервером"
+
+
+def _fmt_signed_usd(value: float) -> str:
+    if value < 0:
+        return f"-${abs(value):,.2f}"
+    return f"+${value:,.2f}"
+
+
+def _calc_position_pips(
+    symbol: str,
+    direction: str,
+    entry_price: Any,
+    other_price: Any,
+) -> Optional[float]:
+    if entry_price is None or other_price is None:
+        return None
+    try:
+        ep = float(entry_price)
+        op = float(other_price)
+        if ep <= 0.0 or op <= 0.0:
+            return None
+        pip = DataProvider.get_pip_size(symbol)
+        if pip <= 0.0:
+            return None
+        diff = (op - ep) if str(direction or "").upper() in ("LONG", "BUY") else (ep - op)
+        return round(diff / pip, 1)
+    except Exception:
+        return None
+
 
 def _esc(value: Any) -> str:
     """Safely HTML-escape any value for Telegram HTML parse mode."""
@@ -242,6 +336,8 @@ class TelegramController:
         self._update_offset: Optional[int] = self._load_persisted_offset()
         self._error_alert_last_sent: Dict[str, float] = {}
         self._error_alert_lock = threading.Lock()
+        self._viewer_signal_dedup: Dict[Tuple[Any, ...], float] = {}
+        self._viewer_signal_lock = threading.Lock()
 
         if not self.enabled:
             logger.info(
@@ -691,11 +787,17 @@ class TelegramController:
                         time.sleep(min(retry_after, 5.0))
                         continue
 
-                    logger.error(
-                        "Telegram sendMessage failed HTTP %s: %s",
-                        status,
-                        self._mask_secrets(resp.text[:300]),
-                    )
+                    if status == 403:
+                        logger.warning(
+                            "Telegram sendMessage forbidden (HTTP 403, user may have blocked bot): %s",
+                            self._mask_secrets(resp.text[:300]),
+                        )
+                    else:
+                        logger.error(
+                            "Telegram sendMessage failed HTTP %s: %s",
+                            status,
+                            self._mask_secrets(resp.text[:300]),
+                        )
                     return (False, None)
                 except requests.RequestException as exc:
                     safe_err = self._mask_secrets(exc)
@@ -1027,6 +1129,226 @@ class TelegramController:
             return self.send_tech_message(msg, parse_mode="HTML")
         return self.send_message(msg, parse_mode="HTML")
 
+    def _should_send_viewer_signal(
+        self,
+        key: Tuple[Any, ...],
+        ttl_sec: float,
+        now_mono: Optional[float] = None,
+    ) -> bool:
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        prune_age = max(float(ttl_sec), 3600.0)
+        with self._viewer_signal_lock:
+            stale_keys = [k for k, ts in self._viewer_signal_dedup.items() if (now - ts) > prune_age]
+            for k in stale_keys:
+                self._viewer_signal_dedup.pop(k, None)
+            last_ts = self._viewer_signal_dedup.get(key)
+            if last_ts is not None and (now - last_ts) < float(ttl_sec):
+                return False
+            self._viewer_signal_dedup[key] = now
+            return True
+
+    def _get_viewer_recipients(self) -> Tuple[List[int], List[int]]:
+        """
+        Return `(signals_only_ids, account_viewer_ids)` strictly for users with `can_view_tech == False`.
+        Admins, super_admins, and tech-enabled viewers are never included.
+        """
+        if self.user_store is None:
+            return ([], [])
+        signals_only: List[int] = []
+        with_account: List[int] = []
+        for u in self.user_store.list_users():
+            perms = u.get("permissions") or get_effective_permissions(u)
+            if perms.get("can_view_tech"):
+                continue
+            uid = int(u["user_id"])
+            if perms.get("can_view_account"):
+                with_account.append(uid)
+            else:
+                signals_only.append(uid)
+        return (signals_only, with_account)
+
+    def _deliver_to_viewer_group(self, user_ids: List[int], text: str) -> int:
+        delivered = 0
+        for uid in user_ids:
+            try:
+                ok = self.send_message(text, parse_mode="HTML", chat_id=uid)
+                if ok:
+                    delivered += 1
+                else:
+                    logger.warning("Viewer signal delivery returned False for user_id=%s", uid)
+            except Exception as exc:
+                logger.warning(
+                    "Viewer signal delivery error for user_id=%s: %s",
+                    uid,
+                    self._mask_secrets(exc),
+                )
+        return delivered
+
+    def broadcast_viewer_trade_open(
+        self,
+        symbol: str,
+        direction: str,
+        entry_price: Any,
+        stop_loss: Any,
+        take_profit: Any,
+        account_label: Optional[str] = None,
+        equity_usd: Optional[float] = None,
+        dedup_key: Optional[str] = None,
+    ) -> int:
+        """
+        Broadcast a clean trade-open signal to users with `can_view_tech=False`:
+        - `can_view_account=False`: signals-only (no $, lots, broker, ticket), 15m dedup by (symbol, direction)
+        - `can_view_account=True`: signals + clean account label & optional equity (no lots, broker, ticket),
+          15m dedup by (account_label, symbol, direction)
+        """
+        signals_only_ids, account_viewer_ids = self._get_viewer_recipients()
+        if not signals_only_ids and not account_viewer_ids:
+            return 0
+
+        display_sym, norm_sym = _normalize_viewer_symbol(symbol)
+        norm_dir = str(direction or "").strip().upper() or "LONG"
+        icon = "📉" if norm_dir in ("SHORT", "SELL") else "📈"
+
+        entry_f = _as_float(entry_price, 0.0) if entry_price is not None else None
+        sl_f = _as_float(stop_loss, 0.0) if stop_loss is not None else None
+        tp_f = _as_float(take_profit, 0.0) if take_profit is not None else None
+        rr_val: Optional[float] = None
+        if entry_f is not None and sl_f is not None and tp_f is not None:
+            risk_d = abs(entry_f - sl_f)
+            reward_d = abs(tp_f - entry_f)
+            if risk_d > 1e-12 and reward_d > 0.0:
+                rr_val = reward_d / risk_d
+
+        body_lines = [
+            f"🎯 Вход: <code>{_fmt_price(entry_price, display_sym)}</code>",
+            f"🛑 Стоп-лосс: <code>{_fmt_price(stop_loss, display_sym)}</code>",
+            f"✅ Тейк-профит: <code>{_fmt_price(take_profit, display_sym)}</code>",
+        ]
+        if rr_val is not None:
+            body_lines.append(f"⚖️ R:R ≈ <b>1 : {rr_val:.1f}</b>")
+
+        sent_total = 0
+
+        if signals_only_ids:
+            sig_key = ("open", "signals", norm_sym, norm_dir)
+            if self._should_send_viewer_signal(sig_key, VIEWER_OPEN_DEDUP_TTL_SEC):
+                msg_signals = "\n".join([
+                    f"{icon} <b>Сигнал Qweser | {_esc(display_sym)} — {_esc(norm_dir)}</b>",
+                    "",
+                    *body_lines,
+                ])
+                sent_total += self._deliver_to_viewer_group(signals_only_ids, msg_signals)
+
+        if account_viewer_ids:
+            clean_acc = _clean_viewer_account_label(account_label)
+            acc_key = ("open", "account", clean_acc or "default", norm_sym, norm_dir)
+            allow_acc = self._should_send_viewer_signal(acc_key, VIEWER_OPEN_DEDUP_TTL_SEC)
+            if allow_acc and dedup_key:
+                allow_acc = self._should_send_viewer_signal(
+                    ("open_dk", "account", str(dedup_key)),
+                    VIEWER_OPEN_DEDUP_TTL_SEC,
+                )
+            if allow_acc:
+                acc_suffix = f" ({_esc(clean_acc)})" if clean_acc else ""
+                acc_lines = [
+                    f"{icon} <b>Сигнал Qweser | {_esc(display_sym)} — {_esc(norm_dir)}</b>{acc_suffix}",
+                    "",
+                    *body_lines,
+                ]
+                if equity_usd is not None:
+                    acc_lines.append(f"💼 Эквити счёта: <code>${_as_float(equity_usd):,.2f}</code>")
+                sent_total += self._deliver_to_viewer_group(account_viewer_ids, "\n".join(acc_lines))
+
+        return sent_total
+
+    def broadcast_viewer_trade_close(
+        self,
+        symbol: str,
+        direction: str,
+        close_price: Any,
+        r_multiple: Optional[float] = None,
+        pips: Optional[float] = None,
+        pnl_usd: Optional[float] = None,
+        equity_usd: Optional[float] = None,
+        close_reason: Optional[str] = None,
+        account_label: Optional[str] = None,
+        dedup_key: Optional[str] = None,
+    ) -> int:
+        """
+        Broadcast a clean trade-close card to users with `can_view_tech=False`:
+        - `can_view_account=False`: R & pips only (no $, lots, commissions, broker, ticket), 5m dedup by (symbol, direction)
+        - `can_view_account=True`: R, pips, net $ PnL & account equity (no commissions/swaps/tickets/broker),
+          5m dedup by (account_label, symbol, direction)
+        """
+        signals_only_ids, account_viewer_ids = self._get_viewer_recipients()
+        if not signals_only_ids and not account_viewer_ids:
+            return 0
+
+        display_sym, norm_sym = _normalize_viewer_symbol(symbol)
+        norm_dir = str(direction or "").strip().upper() or "LONG"
+        reason_ru = humanize_close_reason(close_reason)
+
+        if r_multiple is not None:
+            is_pos = _as_float(r_multiple) >= 0.0
+        elif pips is not None:
+            is_pos = _as_float(pips) >= 0.0
+        elif pnl_usd is not None:
+            is_pos = _as_float(pnl_usd) >= 0.0
+        else:
+            is_pos = True
+        icon = "✅" if is_pos else "❌"
+
+        if r_multiple is not None and pips is not None:
+            r_pips_text = f"{_as_float(r_multiple):+.2f}R ({_as_float(pips):+.1f} п.)"
+        elif r_multiple is not None:
+            r_pips_text = f"{_as_float(r_multiple):+.2f}R"
+        elif pips is not None:
+            r_pips_text = f"{_as_float(pips):+.1f} п."
+        else:
+            r_pips_text = "—"
+
+        exit_line = f"📍 Выход: <code>{_fmt_price(close_price, display_sym)}</code> ({_esc(reason_ru)})"
+        sent_total = 0
+
+        if signals_only_ids:
+            sig_key = ("close", "signals", norm_sym, norm_dir)
+            if self._should_send_viewer_signal(sig_key, VIEWER_CLOSE_DEDUP_TTL_SEC):
+                msg_signals = "\n".join([
+                    f"{icon} <b>Сделка закрыта | {_esc(display_sym)} — {_esc(norm_dir)}</b>",
+                    "",
+                    exit_line,
+                    f"📊 Результат: <b>{_esc(r_pips_text)}</b>",
+                ])
+                sent_total += self._deliver_to_viewer_group(signals_only_ids, msg_signals)
+
+        if account_viewer_ids:
+            clean_acc = _clean_viewer_account_label(account_label)
+            acc_key = ("close", "account", clean_acc or "default", norm_sym, norm_dir)
+            allow_acc = self._should_send_viewer_signal(acc_key, VIEWER_CLOSE_DEDUP_TTL_SEC)
+            if allow_acc and dedup_key:
+                allow_acc = self._should_send_viewer_signal(
+                    ("close_dk", "account", str(dedup_key)),
+                    VIEWER_CLOSE_DEDUP_TTL_SEC,
+                )
+            if allow_acc:
+                acc_suffix = f" ({_esc(clean_acc)})" if clean_acc else ""
+                if pnl_usd is not None:
+                    usd_str = _fmt_signed_usd(_as_float(pnl_usd))
+                    res_text = f"{r_pips_text} | {usd_str}" if r_pips_text != "—" else usd_str
+                else:
+                    res_text = r_pips_text
+                acc_lines = [
+                    f"{icon} <b>Сделка закрыта | {_esc(display_sym)} — {_esc(norm_dir)}</b>{acc_suffix}",
+                    "",
+                    exit_line,
+                    f"📊 Результат: <b>{_esc(res_text)}</b>",
+                ]
+                if equity_usd is not None:
+                    acc_lines.append(f"💼 Эквити счёта: <code>${_as_float(equity_usd):,.2f}</code>")
+                sent_total += self._deliver_to_viewer_group(account_viewer_ids, "\n".join(acc_lines))
+
+        return sent_total
+
     def _select_target_accounts(self, arg: str = "") -> List[Dict[str, Any]]:
         """Возвращает список целевых аккаунтов (все или один по имени/метке)."""
         if not self.accounts:
@@ -1302,11 +1624,163 @@ class TelegramController:
         opened = int(last_scan.get("orders_opened") or 0)
         return f"📡 Последний скан ({_esc(src)}): {st_icon} <b>{_esc(st)}</b> | <code>{_esc(ts)}</code> | ордеров: <b>{opened}</b>"
 
-    def _cmd_status(self, arg: str = "", can_view_tech: bool = True) -> str:
+    def _collect_signal_only_positions(self, live_state: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], bool]:
+        """
+        Non-blocking collection of deduplicated active & pending signals plus paused state
+        for `can_view_account == False` viewers (zero RPyC calls, zero $, zero lots).
+        """
+        live_accounts = live_state.get("accounts") if isinstance(live_state.get("accounts"), dict) else {}
+        open_items: List[Dict[str, Any]] = []
+        pending_items: List[Dict[str, Any]] = []
+        seen_open: Set[Tuple[str, str]] = set()
+        seen_pending: Set[Tuple[str, str]] = set()
+        any_paused = False
+        any_active = False
+
+        if len(self.accounts) > 1:
+            sources: List[Tuple[str, Any, Any, Dict[str, Any]]] = []
+            for acc in self.accounts:
+                acc_name = str(acc.get("name") or "")
+                le = live_accounts.get(acc_name) if isinstance(live_accounts.get(acc_name), dict) else {}
+                sources.append((acc_name, acc.get("db"), acc.get("trade_manager"), le))
+        else:
+            single_le = next(iter(live_accounts.values()), {}) if live_accounts else {}
+            if not isinstance(single_le, dict):
+                single_le = {}
+            sources = [("primary", self.db, self.trade_manager, single_le)]
+
+        for _, db_obj, tm_obj, le in sources:
+            bridge_st = str(le.get("status") or "ok").lower()
+            snap = self._get_nonblocking_status_snapshot(
+                db_obj,
+                tm_obj,
+                live_entry=le,
+                bridge_degraded=(bridge_st != "ok"),
+            )
+            paused = bool(snap.get("paused", snap.get("is_paused", False)))
+            kill_switch = bool(snap.get("kill_switch", snap.get("kill_switch_active", False)))
+            if paused or kill_switch:
+                any_paused = True
+            else:
+                any_active = True
+
+            raw_open: List[Any] = []
+            if isinstance(le.get("open_positions"), list):
+                raw_open = list(le.get("open_positions") or [])
+            elif db_obj is not None and hasattr(db_obj, "get_open_positions"):
+                try:
+                    raw_open = list(db_obj.get_open_positions() or [])
+                except Exception:
+                    raw_open = []
+
+            for pos in raw_open:
+                raw_sym = str(_extract_field(pos, "symbol", "pair", "ticker", default="?"))
+                disp_sym, norm_sym = _normalize_viewer_symbol(raw_sym)
+                side = str(_extract_field(pos, "direction", "side", "action", default="")).upper()
+                key = (norm_sym, side)
+                if key in seen_open:
+                    continue
+                seen_open.add(key)
+                entry = _extract_field(pos, "entry_price", "open_price", "price")
+                cur_px = _extract_field(pos, "current_price", "mark_price")
+                sl = _extract_field(pos, "current_sl", "stop_loss", "sl")
+                tp = _extract_field(pos, "take_profit", "tp")
+                upnl_r = _extract_field(pos, "floating_pnl_r")
+                if upnl_r is None:
+                    upnl = _extract_field(pos, "unrealized_pnl", "floating_pnl_usd", "floating_pnl", "pnl_usd", "pnl")
+                    risk_amt = _as_float(_extract_field(pos, "risk_amount", default=0.0))
+                    if upnl is not None and risk_amt > 1e-6:
+                        upnl_r = _as_float(upnl) / risk_amt
+                pips = _calc_position_pips(raw_sym, side, entry, cur_px)
+                open_items.append({
+                    "symbol": disp_sym,
+                    "direction": side,
+                    "entry_price": entry,
+                    "current_price": cur_px,
+                    "sl": sl,
+                    "tp": tp,
+                    "r": upnl_r,
+                    "pips": pips,
+                    "be": bool(_extract_field(pos, "breakeven_moved", default=False)),
+                })
+
+            if db_obj is not None and hasattr(db_obj, "get_pending_orders"):
+                try:
+                    raw_pending = list(db_obj.get_pending_orders() or [])
+                except Exception:
+                    raw_pending = []
+                for order in raw_pending:
+                    raw_sym = str(_extract_field(order, "symbol", "pair", "ticker", default="?"))
+                    disp_sym, norm_sym = _normalize_viewer_symbol(raw_sym)
+                    side = str(_extract_field(order, "direction", "side", "action", default="")).upper()
+                    key = (norm_sym, side)
+                    if key in seen_pending:
+                        continue
+                    seen_pending.add(key)
+                    pending_items.append({
+                        "symbol": disp_sym,
+                        "direction": side,
+                        "entry_price": _extract_field(order, "entry_price", "limit_price", "price"),
+                        "sl": _extract_field(order, "stop_loss", "sl"),
+                        "tp": _extract_field(order, "take_profit", "tp"),
+                    })
+
+        is_paused = any_paused and not any_active
+        return open_items, pending_items, is_paused
+
+    @staticmethod
+    def _format_signal_only_item_line(item: Dict[str, Any]) -> str:
+        sym = str(item.get("symbol") or "?")
+        side = str(item.get("direction") or "").upper()
+        entry = item.get("entry_price")
+        cur_px = item.get("current_price")
+        sl = item.get("sl")
+        tp = item.get("tp")
+        r_val = item.get("r")
+        pips_val = item.get("pips")
+        be_tag = " 🛡BE" if item.get("be") else ""
+
+        price_part = (
+            f"<code>{_fmt_price(entry, sym)}</code> → <code>{_fmt_price(cur_px, sym)}</code>"
+            if cur_px is not None
+            else f"<code>{_fmt_price(entry, sym)}</code>"
+        )
+        res_parts: List[str] = []
+        if r_val is not None:
+            res_parts.append(f"{_as_float(r_val):+.2f}R")
+        if pips_val is not None:
+            res_parts.append(f"{_as_float(pips_val):+.1f} п.")
+        res_suffix = f" | <b>{_esc(' / '.join(res_parts))}</b>" if res_parts else ""
+        return (
+            f"• <b>{_esc(sym)}</b> {_esc(side)}{be_tag} @ {price_part} "
+            f"| SL: <code>{_fmt_price(sl, sym)}</code> | TP: <code>{_fmt_price(tp, sym)}</code>{res_suffix}"
+        )
+
+    def _cmd_status(
+        self,
+        arg: str = "",
+        can_view_tech: bool = True,
+        can_view_account: bool = True,
+    ) -> str:
         now_utc = datetime.now(timezone.utc)
         session_name = get_market_session(now_utc)
         live_state = self._get_live_state_safe()
         live_accounts = live_state.get("accounts") if isinstance(live_state.get("accounts"), dict) else {}
+
+        if not can_view_tech and not can_view_account:
+            open_signals, _, is_paused = self._collect_signal_only_positions(live_state)
+            trade_status = "⏸ На паузе" if is_paused else "🟢 Активен"
+            lines = [
+                "📡 <b>Qweser — Статус сигналов</b>",
+                f"Состояние бота: <b>{trade_status}</b>",
+            ]
+            if open_signals:
+                lines.append(f"\n<b>Активные сигналы ({len(open_signals)}):</b>")
+                for item in open_signals:
+                    lines.append(self._format_signal_only_item_line(item))
+            else:
+                lines.append("\nАктивных сигналов сейчас нет.")
+            return "\n".join(lines)
 
         next_scan_str = "N/A"
         if can_view_tech and self.get_next_scan_fn is not None:
@@ -1546,21 +2020,45 @@ class TelegramController:
         arg: str = "",
         _live_entry: Optional[Dict[str, Any]] = None,
         _bridge_degraded: bool = False,
+        can_view_tech: bool = True,
+        can_view_account: bool = True,
     ) -> str:
         live_state = self._get_live_state_safe()
         live_accounts = live_state.get("accounts") if isinstance(live_state.get("accounts"), dict) else {}
+
+        if not can_view_tech and not can_view_account:
+            open_signals, pending_signals, _ = self._collect_signal_only_positions(live_state)
+            lines = ["📡 <b>Активные сигналы</b>"]
+            if open_signals:
+                lines.append(f"\n<b>Открытые сигналы ({len(open_signals)}):</b>")
+                for item in open_signals:
+                    lines.append(self._format_signal_only_item_line(item))
+            else:
+                lines.append("\nАктивных сигналов сейчас нет.")
+            if pending_signals:
+                lines.append(f"\n<b>Ожидающие лимитные сигналы ({len(pending_signals)}):</b>")
+                for item in pending_signals:
+                    sym = str(item.get("symbol") or "?")
+                    side = str(item.get("direction") or "").upper()
+                    lines.append(
+                        f"• ⏳ <b>{_esc(sym)}</b> {_esc(side)} @ <code>{_fmt_price(item.get('entry_price'), sym)}</code> "
+                        f"| SL: <code>{_fmt_price(item.get('sl'), sym)}</code> | TP: <code>{_fmt_price(item.get('tp'), sym)}</code>"
+                    )
+            return "\n".join(lines)
 
         if len(self.accounts) > 1:
             targets = self._select_target_accounts(arg)
             if not targets:
                 return f"❓ Аккаунт <code>{_esc(arg)}</code> не найден."
-            blocks = ["📊 <b>Позиции и Ордера (Dual-Demo)</b>"]
+            header = "📊 <b>Открытые позиции</b>" if not can_view_tech else "📊 <b>Позиции и Ордера (Dual-Demo)</b>"
+            blocks = [header]
             old_db, old_tm, old_accs = self.db, self.trade_manager, self.accounts
             try:
                 self.accounts = []
                 for acc in targets:
                     acc_name = str(acc.get("name") or "")
-                    label = str(acc.get("label") or acc_name or "ACCOUNT")
+                    raw_label = str(acc.get("label") or acc_name or "ACCOUNT")
+                    label = _clean_viewer_account_label(raw_label) or raw_label if not can_view_tech else raw_label
                     live_entry = live_accounts.get(acc_name) if isinstance(live_accounts.get(acc_name), dict) else {}
                     bridge_st = str(
                         live_entry.get("status")
@@ -1572,6 +2070,8 @@ class TelegramController:
                     sub = self._cmd_positions(
                         _live_entry=live_entry,
                         _bridge_degraded=(bridge_st != "ok"),
+                        can_view_tech=can_view_tech,
+                        can_view_account=can_view_account,
                     ).replace("📊 <b>Позиции и Ордера</b>\n", "")
                     blocks.append(f"\n🏷 <b>[{_esc(label)}]</b>\n{sub}")
             finally:
@@ -1654,8 +2154,9 @@ class TelegramController:
                 if upnl is not None:
                     r_sub = f" ({_as_float(upnl_r):+.2f}R)" if upnl_r is not None else ""
                     pnl_part = f" | PnL: <b>{_as_float(upnl):+.2f}${_esc(r_sub)}</b>"
+                lot_part = f" ({lots:.2f} lot)" if can_view_tech else ""
                 lines.append(
-                    f"• <b>{sym}</b> {side} ({lots:.2f} lot){be_tag} @ {price_part} "
+                    f"• <b>{sym}</b> {side}{lot_part}{be_tag} @ {price_part} "
                     f"| SL: <code>{_fmt_price(sl, raw_sym)}</code> | TP: <code>{_fmt_price(tp, raw_sym)}</code>{pnl_part}"
                 )
         else:
@@ -1671,8 +2172,9 @@ class TelegramController:
                 sl = _extract_field(order, "stop_loss", "sl")
                 tp = _extract_field(order, "take_profit", "tp")
                 lots = _as_float(_extract_field(order, "lot_size", "lots", "volume", default=0.0))
+                lot_part = f" ({lots:.2f} lot)" if can_view_tech else ""
                 lines.append(
-                    f"• ⏳ <b>{sym}</b> {side} ({lots:.2f} lot) LIMIT @ <code>{_fmt_price(price, raw_sym)}</code> "
+                    f"• ⏳ <b>{sym}</b> {side}{lot_part} LIMIT @ <code>{_fmt_price(price, raw_sym)}</code> "
                     f"| SL: <code>{_fmt_price(sl, raw_sym)}</code> | TP: <code>{_fmt_price(tp, raw_sym)}</code>"
                 )
         else:
@@ -1680,7 +2182,12 @@ class TelegramController:
 
         return "\n".join(lines)
 
-    def _cmd_history(self, arg: str = "") -> str:
+    def _cmd_history(
+        self,
+        arg: str = "",
+        can_view_tech: bool = True,
+        can_view_account: bool = True,
+    ) -> str:
         """Последние N закрытых сделок (по умолчанию 10, максимум 30) с итогом выборки."""
         limit = 10
         filter_tokens: List[str] = []
@@ -1689,7 +2196,7 @@ class TelegramController:
                 limit = max(1, min(30, int(tok)))
             else:
                 filter_tokens.append(tok)
-        account_filter = " ".join(filter_tokens).strip()
+        account_filter = " ".join(filter_tokens).strip() if (can_view_tech or can_view_account) else ""
 
         rows: List[Dict[str, Any]] = []
         is_multi = len(self.accounts) > 1
@@ -1701,7 +2208,8 @@ class TelegramController:
                 db_obj = acc.get("db")
                 if db_obj is None or not hasattr(db_obj, "get_closed_positions"):
                     continue
-                lbl = str(acc.get("label") or acc.get("name") or "")
+                raw_lbl = str(acc.get("label") or acc.get("name") or "")
+                lbl = _clean_viewer_account_label(raw_lbl) or raw_lbl if not can_view_tech else raw_lbl
                 try:
                     for p in db_obj.get_closed_positions(limit=limit) or []:
                         item = dict(p)
@@ -1710,6 +2218,19 @@ class TelegramController:
                 except Exception as exc:
                     logger.warning("db.get_closed_positions() failed for %s: %s", lbl, exc)
             rows.sort(key=lambda r: (str(r.get("closed_at_utc") or ""), int(r.get("id") or 0)), reverse=True)
+            if not can_view_tech and not can_view_account:
+                deduped: List[Dict[str, Any]] = []
+                seen_sig: Set[Tuple[str, str, str]] = set()
+                for r in rows:
+                    _, nsym = _normalize_viewer_symbol(r.get("symbol") or r.get("ticker"))
+                    ndir = str(r.get("direction") or "").upper()
+                    ts_bucket = str(r.get("closed_at_utc") or "")[:15]
+                    sk = (nsym, ndir, ts_bucket)
+                    if sk in seen_sig:
+                        continue
+                    seen_sig.add(sk)
+                    deduped.append(r)
+                rows = deduped
             rows = rows[:limit]
         else:
             if self.db is not None and hasattr(self.db, "get_closed_positions"):
@@ -1728,11 +2249,13 @@ class TelegramController:
         losses = 0
 
         for pos in rows:
-            sym = _esc(str(pos.get("symbol") or pos.get("ticker") or "?"))
+            disp_sym, _ = _normalize_viewer_symbol(pos.get("symbol") or pos.get("ticker") or "?")
+            sym = _esc(disp_sym) if not can_view_tech else _esc(str(pos.get("symbol") or pos.get("ticker") or "?"))
             side = _esc(str(pos.get("direction") or "").upper())
             pnl_usd = _as_float(pos.get("pnl_usd"), 0.0)
             pnl_r = _as_float(pos.get("pnl_r"), 0.0)
-            reason = _esc(str(pos.get("exit_reason") or pos.get("close_reason") or "CLOSED"))
+            raw_reason = str(pos.get("exit_reason") or pos.get("close_reason") or "CLOSED")
+            reason = _esc(humanize_close_reason(raw_reason)) if not can_view_tech else _esc(raw_reason)
             closed_raw = str(pos.get("closed_at_utc") or "")
             closed_short = closed_raw[5:16].replace("T", " ") if len(closed_raw) >= 16 else closed_raw
             sum_usd += pnl_usd
@@ -1745,31 +2268,64 @@ class TelegramController:
                 losses += 1
             else:
                 icon = "⚪"
-            acc_prefix = f"[{_esc(pos['_account_label'])}] " if is_multi and pos.get("_account_label") else ""
-            lines.append(
-                f"{icon} {acc_prefix}<b>{sym}</b> {side} | <b>{pnl_usd:+.2f}$</b> (<b>{pnl_r:+.2f}R</b>) "
-                f"| <i>{reason}</i> | <code>{_esc(closed_short)}</code>"
-            )
 
-        lines.append(
-            f"\n🧾 <b>Итого ({len(rows)}):</b> <b>{sum_usd:+.2f}$</b> (<b>{sum_r:+.2f}R</b>) | W:{wins} / L:{losses}"
-        )
+            if not can_view_tech and not can_view_account:
+                pips = pos.get("pnl_pips")
+                pips_part = f" ({_as_float(pips):+.1f} п.)" if pips is not None else ""
+                lines.append(
+                    f"{icon} <b>{sym}</b> {side} | <b>{pnl_r:+.2f}R{_esc(pips_part)}</b> "
+                    f"| <i>{reason}</i> | <code>{_esc(closed_short)}</code>"
+                )
+            else:
+                acc_prefix = f"[{_esc(pos['_account_label'])}] " if is_multi and pos.get("_account_label") else ""
+                lines.append(
+                    f"{icon} {acc_prefix}<b>{sym}</b> {side} | <b>{pnl_usd:+.2f}$</b> (<b>{pnl_r:+.2f}R</b>) "
+                    f"| <i>{reason}</i> | <code>{_esc(closed_short)}</code>"
+                )
+
+        if not can_view_tech and not can_view_account:
+            lines.append(f"\n🧾 <b>Итого ({len(rows)}):</b> <b>{sum_r:+.2f}R</b> | W:{wins} / L:{losses}")
+        else:
+            lines.append(
+                f"\n🧾 <b>Итого ({len(rows)}):</b> <b>{sum_usd:+.2f}$</b> (<b>{sum_r:+.2f}R</b>) | W:{wins} / L:{losses}"
+            )
         return "\n".join(lines)
 
-    def _cmd_stats(self, arg: str = "") -> str:
+    def _cmd_stats(
+        self,
+        arg: str = "",
+        can_view_tech: bool = True,
+        can_view_account: bool = True,
+    ) -> str:
         if len(self.accounts) > 1:
+            if not can_view_tech and not can_view_account:
+                # Signal-only stats from primary profile (avoids doubling counts across mirrored accounts)
+                primary_acc = self.accounts[0]
+                old_db, old_tm, old_accs = self.db, self.trade_manager, self.accounts
+                try:
+                    self.accounts = []
+                    self.db = primary_acc.get("db")
+                    self.trade_manager = primary_acc.get("trade_manager")
+                    return self._cmd_stats(can_view_tech=False, can_view_account=False)
+                finally:
+                    self.db, self.trade_manager, self.accounts = old_db, old_tm, old_accs
+
             targets = self._select_target_accounts(arg)
             if not targets:
                 return f"❓ Аккаунт <code>{_esc(arg)}</code> не найден."
-            blocks = ["📈 <b>Сравнение статистики (Dual-Demo)</b>"]
+            blocks = ["📈 <b>Сравнение статистики (Dual-Demo)</b>" if can_view_tech else "📈 <b>Статистика по счетам</b>"]
             old_db, old_tm, old_accs = self.db, self.trade_manager, self.accounts
             try:
                 self.accounts = []
                 for acc in targets:
-                    label = str(acc.get("label") or acc.get("name") or "ACCOUNT")
+                    raw_label = str(acc.get("label") or acc.get("name") or "ACCOUNT")
+                    label = _clean_viewer_account_label(raw_label) or raw_label if not can_view_tech else raw_label
                     self.db = acc.get("db")
                     self.trade_manager = acc.get("trade_manager")
-                    sub = self._cmd_stats().replace("📈 <b>Статистика торговли</b>\n", "").replace("📉 <b>Статистика</b>\n", "")
+                    sub = self._cmd_stats(
+                        can_view_tech=can_view_tech,
+                        can_view_account=can_view_account,
+                    ).replace("📈 <b>Статистика торговли</b>\n", "").replace("📉 <b>Статистика</b>\n", "")
                     blocks.append(f"\n🏷 <b>[{_esc(label)}]</b>\n{sub}")
             finally:
                 self.db, self.trade_manager, self.accounts = old_db, old_tm, old_accs
@@ -1802,6 +2358,16 @@ class TelegramController:
         # Поддерживаем оба формата Max DD: в R и в % (по equity_snapshots / кривой сделок)
         max_dd_r = _extract_field(stats, "max_drawdown_r", "max_dd_r")
         max_dd_pct = _extract_field(stats, "max_drawdown_pct", "max_dd_pct", "max_dd")
+
+        if not can_view_tech and not can_view_account:
+            dd_r_str = f"{_as_float(max_dd_r):.2f}R" if max_dd_r is not None else "0.00R"
+            return "\n".join([
+                "📈 <b>Статистика сигналов Qweser</b>",
+                f"🔢 Всего сигналов: <b>{total_trades}</b> | 🎯 WinRate: <b>{win_rate:.1f}%</b>",
+                f"⚖️ Profit Factor: <b>{_esc(pf_str)}</b> | 📐 Total R: <b>{total_r:+.2f}R</b>",
+                f"📉 Max DD: <b>{_esc(dd_r_str)}</b>",
+            ])
+
         dd_parts: List[str] = []
         if max_dd_r is not None:
             dd_parts.append(f"{_as_float(max_dd_r):.2f}R")
@@ -1821,7 +2387,7 @@ class TelegramController:
         ]
         if total_pnl is not None:
             lines.append(f"💵 Total $: <b>{_as_float(total_pnl):+.2f} USD</b>")
-        if avg_spread is not None or avg_slip is not None:
+        if can_view_tech and (avg_spread is not None or avg_slip is not None):
             sp_s = f"{_as_float(avg_spread):.2f}p" if avg_spread is not None else "—"
             sl_s = f"{_as_float(avg_slip):+.2f}p" if avg_slip is not None else "—"
             lines.append(f"📏 Ср. спред: <code>{_esc(sp_s)}</code> | Ср. проскальзывание: <code>{_esc(sl_s)}</code>")
@@ -2066,6 +2632,7 @@ class TelegramController:
             ROLE_VIEWER: "👤 USER",
         }
         flag_labels = (
+            ("can_view_account", "account"),
             ("can_invite", "invite"),
             ("can_pause", "pause"),
             ("can_close_all", "close_all"),
@@ -2094,9 +2661,13 @@ class TelegramController:
         parts = [p for p in str(arg or "").strip().split() if p]
         if len(parts) != 3:
             allowed_flags = "|".join(GRANULAR_FLAGS)
-            return f"ℹ️ Использование: <code>/flag &lt;user_id&gt; &lt;{allowed_flags}&gt; &lt;on|off&gt;</code>"
+            return (
+                f"ℹ️ Использование: <code>/flag &lt;user_id&gt; &lt;{allowed_flags}&gt; &lt;on|off&gt;</code>\n"
+                "Алиасы: <code>account</code>, <code>invite</code>, <code>pause</code>, <code>close_all</code>, <code>tech</code>"
+            )
         target_id = parse_telegram_id(parts[0])
-        flag_name = parts[1].strip().lower()
+        raw_flag = parts[1].strip().lower()
+        flag_name = FLAG_ALIASES.get(raw_flag, raw_flag)
         raw_val = parts[2].strip().lower()
         if target_id is None:
             return "❌ Некорректный <code>user_id</code>."
@@ -2531,6 +3102,13 @@ class TelegramController:
         lines = ["🧭 <b>Доступные команды Qweser:</b>"]
         for item in cmds:
             lines.append(f"• <code>/{_esc(item['command'])}</code> — {_esc(item['description'])}")
+        if actor is not None:
+            perms = actor.get("permissions") or get_effective_permissions(actor)
+            if perms.get("can_manage_users"):
+                lines.append(
+                    "\n⚙️ Флаги <code>/flag</code>: <code>can_view_account</code> (алиас <code>account</code>), "
+                    "<code>can_invite</code>, <code>can_pause</code>, <code>can_close_all</code>, <code>can_view_tech</code>"
+                )
         return "\n".join(lines)
 
     def _handle_invite_redemption(
@@ -2674,12 +3252,15 @@ class TelegramController:
                 return denied_msg
             return fn()
 
+        can_tech = bool(perms.get("can_view_tech"))
+        can_acc = bool(perms.get("can_view_account"))
+
         handlers: Dict[str, Callable[[], str]] = {
-            "/status": lambda: self._cmd_status(arg, can_view_tech=bool(perms.get("can_view_tech"))),
+            "/status": lambda: self._cmd_status(arg, can_view_tech=can_tech, can_view_account=can_acc),
             "/health": lambda: _require("can_view_tech", self._cmd_health),
-            "/positions": lambda: self._cmd_positions(arg),
-            "/history": lambda: self._cmd_history(arg),
-            "/stats": lambda: self._cmd_stats(arg),
+            "/positions": lambda: self._cmd_positions(arg, can_view_tech=can_tech, can_view_account=can_acc),
+            "/history": lambda: self._cmd_history(arg, can_view_tech=can_tech, can_view_account=can_acc),
+            "/stats": lambda: self._cmd_stats(arg, can_view_tech=can_tech, can_view_account=can_acc),
             "/pause": lambda: _require("can_pause", lambda: self._cmd_pause(arg)),
             "/resume": lambda: _require("can_pause", lambda: self._cmd_resume(arg)),
             "/close_all": lambda: _require("can_close_all", lambda: self._cmd_close_all(arg)),

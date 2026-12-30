@@ -23,6 +23,14 @@ export function formatR(value: number | null | undefined): string {
   return `${sign}${value.toFixed(2)}R`;
 }
 
+export function formatPips(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) {
+    return '—';
+  }
+  const sign = value > 0 ? '+' : '';
+  return `${sign}${value.toFixed(1)} п.`;
+}
+
 export function formatPrice(value: number | null | undefined): string {
   if (value === null || value === undefined || !Number.isFinite(value)) {
     return '—';

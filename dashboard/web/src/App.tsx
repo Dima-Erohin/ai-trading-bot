@@ -8,6 +8,7 @@ import {
   TradeHistorySection,
 } from './components/DashboardSections';
 import { GlassAccountCard } from './components/GlassAccountCard';
+import { SignalsHeroCard } from './components/SignalsHeroCard';
 import { useDashboardData } from './hooks/useDashboardData';
 import { formatAge, formatR, formatShortUtc, formatUsd } from './lib/format';
 import { buildAccountCards, darkPnlTone, getAccountMetrics } from './lib/selectors';
@@ -56,9 +57,17 @@ export function App() {
   const data = useDashboardData();
 
   const canViewTech = Boolean(data.me?.permissions.can_view_tech);
+  const canViewAccount = Boolean(data.me?.permissions.can_view_account);
   const canOpenAccess = Boolean(
     data.me?.permissions.can_invite || data.me?.permissions.can_manage_users,
   );
+
+  // Keep account filter clean when switching into signal-only mode live via WebSocket
+  useEffect(() => {
+    if (!canViewAccount && data.account !== 'all') {
+      data.setAccount('all');
+    }
+  }, [canViewAccount, data.account, data.setAccount]);
 
   const navTabs = useMemo(
     () => ALL_NAV_TABS.filter((tab) => !tab.techOnly || canViewTech),
@@ -274,14 +283,24 @@ export function App() {
           </div>
 
           <div className="relative z-10">
-            <AccountCardCarousel
-              cards={cards}
-              activeAccount={data.account}
-              onSelectAccount={data.setAccount}
-              renderCard={(card, isActive, onSelect) => (
-                <GlassAccountCard card={card} isActive={isActive} onSelect={onSelect} />
-              )}
-            />
+            {canViewAccount ? (
+              <AccountCardCarousel
+                cards={cards}
+                activeAccount={data.account}
+                onSelectAccount={data.setAccount}
+                renderCard={(card, isActive, onSelect) => (
+                  <GlassAccountCard card={card} isActive={isActive} onSelect={onSelect} />
+                )}
+              />
+            ) : (
+              <SignalsHeroCard
+                metrics={metrics}
+                openSignalsCount={
+                  data.positions?.count ?? data.overview?.totals.open_positions_count ?? 0
+                }
+                serviceStatus={status}
+              />
+            )}
           </div>
         </div>
 
@@ -365,7 +384,7 @@ export function App() {
           </div>
         ) : (
           <main className="mt-4 space-y-4">
-            {activeTab === 'overview' && (
+            {activeTab === 'overview' && canViewAccount && (
               <>
                 <section
                   aria-label="Ключевые метрики"
@@ -438,12 +457,103 @@ export function App() {
                   />
                 </Suspense>
 
-                <OpenPositionsSection positions={data.positions?.positions ?? []} />
+                <OpenPositionsSection
+                  positions={data.positions?.positions ?? []}
+                  canViewAccount={true}
+                />
+              </>
+            )}
+
+            {activeTab === 'overview' && !canViewAccount && (
+              <>
+                <section
+                  aria-label="Аналитика сигналов"
+                  className="grid grid-cols-2 gap-3 lg:grid-cols-4"
+                >
+                  <div className="min-w-0 rounded-[22px] bg-[#0A0A0D] p-3.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.07),inset_0_0_0_1px_rgba(255,255,255,0.05)] sm:p-4">
+                    <p className="text-xs text-zinc-400">Суммарный R</p>
+                    <p
+                      className={`mt-1.5 truncate text-lg font-bold tracking-tight tabular-nums sm:text-xl ${
+                        metrics.tradesCount > 0 ? darkPnlTone(metrics.totalR) : 'text-zinc-300'
+                      }`}
+                    >
+                      {metrics.tradesCount > 0 ? formatR(metrics.totalR) : '—'}
+                    </p>
+                    <p className="mt-1 font-mono text-[10px] leading-snug tabular-nums text-zinc-500 sm:text-[11px]">
+                      {metrics.tradesCount} закрыто
+                    </p>
+                  </div>
+
+                  <div className="min-w-0 rounded-[22px] bg-[#0A0A0D] p-3.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.07),inset_0_0_0_1px_rgba(255,255,255,0.05)] sm:p-4">
+                    <p className="text-xs text-zinc-400">Винрейт и PF</p>
+                    <p className="mt-1.5 truncate text-lg font-bold tracking-tight tabular-nums text-white sm:text-xl">
+                      {metrics.winrateDisplay}
+                    </p>
+                    <p className="mt-1 font-mono text-[10px] leading-snug tabular-nums text-zinc-500 sm:text-[11px]">
+                      {metrics.tradesCount === 0
+                        ? 'PF —'
+                        : `PF ${metrics.profitFactorDisplay} · ${metrics.wins}W / ${metrics.losses}L`}
+                    </p>
+                  </div>
+
+                  <div className="min-w-0 rounded-[22px] bg-[#0A0A0D] p-3.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.07),inset_0_0_0_1px_rgba(255,255,255,0.05)] sm:p-4">
+                    <p className="text-xs text-zinc-400">Средний R</p>
+                    <p
+                      className={`mt-1.5 truncate text-lg font-bold tracking-tight tabular-nums sm:text-xl ${
+                        metrics.avgR !== null ? darkPnlTone(metrics.avgR) : 'text-zinc-300'
+                      }`}
+                    >
+                      {metrics.avgR !== null ? formatR(metrics.avgR) : '—'}
+                    </p>
+                    <p className="mt-1 font-mono text-[10px] leading-snug tabular-nums text-zinc-500 sm:text-[11px]">
+                      Просадка:{' '}
+                      {metrics.maxDrawdownR !== null && metrics.tradesCount > 0
+                        ? `${metrics.maxDrawdownR.toFixed(2)}R`
+                        : '—'}
+                    </p>
+                  </div>
+
+                  <div className="min-w-0 rounded-[22px] bg-[#0A0A0D] p-3.5 shadow-[inset_0_1px_0_rgba(255,255,255,0.07),inset_0_0_0_1px_rgba(255,255,255,0.05)] sm:p-4">
+                    <p className="text-xs text-zinc-400">Направления (R)</p>
+                    {metrics.byDirection && (metrics.byDirection.LONG || metrics.byDirection.SHORT) ? (
+                      <div className="mt-1.5 space-y-1 font-mono text-[11px] tabular-nums">
+                        {metrics.byDirection.LONG && (
+                          <p className="flex items-center justify-between gap-2">
+                            <span className="text-emerald-400">LONG</span>
+                            <span className={darkPnlTone(metrics.byDirection.LONG.total_r)}>
+                              {formatR(metrics.byDirection.LONG.total_r)}
+                            </span>
+                          </p>
+                        )}
+                        {metrics.byDirection.SHORT && (
+                          <p className="flex items-center justify-between gap-2">
+                            <span className="text-rose-400">SHORT</span>
+                            <span className={darkPnlTone(metrics.byDirection.SHORT.total_r)}>
+                              {formatR(metrics.byDirection.SHORT.total_r)}
+                            </span>
+                          </p>
+                        )}
+                      </div>
+                    ) : (
+                      <p className="mt-1.5 text-lg font-bold tracking-tight tabular-nums text-zinc-300 sm:text-xl">
+                        —
+                      </p>
+                    )}
+                  </div>
+                </section>
+
+                <OpenPositionsSection
+                  positions={data.positions?.positions ?? []}
+                  canViewAccount={false}
+                />
               </>
             )}
 
             {activeTab === 'positions' && (
-              <OpenPositionsSection positions={data.positions?.positions ?? []} />
+              <OpenPositionsSection
+                positions={data.positions?.positions ?? []}
+                canViewAccount={canViewAccount}
+              />
             )}
 
             {activeTab === 'history' && (
@@ -455,6 +565,7 @@ export function App() {
                 resultFilter={data.historyResult}
                 onResultFilterChange={data.setHistoryResult}
                 onPageChange={data.setHistoryPage}
+                canViewAccount={canViewAccount}
               />
             )}
 

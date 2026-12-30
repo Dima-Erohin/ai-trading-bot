@@ -744,29 +744,37 @@ def test_rbac_me_events_403_and_overview_sanitization_for_viewer(
     assert me_v.json()["role"] == "viewer"
     assert me_v.json()["username"] == "friend_new"
     assert me_v.json()["permissions"]["can_view_tech"] is False
+    assert me_v.json()["permissions"]["can_view_account"] is False
     assert store.get_user(viewer_id)["last_seen_at"] is not None
 
     # 2. /api/events -> 403 for viewer, 200 for super_admin
     assert client.get("/api/events", headers=viewer_headers).status_code == 403
     assert client.get("/api/events", headers=sa_headers).status_code == 200
 
-    # 3. /api/overview -> sanitized for viewer (financial metrics preserved, tech fields nulled)
+    # 3. /api/overview -> sanitized for viewer (tech AND account fields nulled when can_view_account=False)
     ov_v = client.get("/api/overview", headers=viewer_headers).json()
     assert ov_v["api_target"] is None
     assert ov_v["broker_type"] is None
     assert ov_v["heartbeat_age_sec"] is None
     assert ov_v["last_scan"] is None
-    assert ov_v["totals"]["equity"] > 0
+    assert ov_v["totals"]["balance"] is None
+    assert ov_v["totals"]["equity"] is None
+    assert ov_v["totals"]["floating_pnl"] is None
+    assert ov_v["totals"]["margin_free"] is None
     for acc in ov_v["accounts"]:
         assert acc["last_error"] is None
         assert acc["last_tick_utc"] is None
         assert acc["server"] is None
-        assert acc["balance"] > 0
+        assert acc["balance"] is None
+        assert acc["equity"] is None
+        assert acc["floating_pnl"] is None
+        assert acc["margin_free"] is None
 
-    # Super admin still sees full tech fields
+    # Super admin still sees full tech and account fields
     ov_sa = client.get("/api/overview", headers=sa_headers).json()
     assert ov_sa["api_target"] == "modal"
     assert ov_sa["last_scan"] is not None
+    assert ov_sa["totals"]["equity"] > 0
     assert any(a["last_error"] == "RPyC EOFError on 18812" for a in ov_sa["accounts"])
 
     # 4. WebSocket snapshot for viewer includes `me`, empty events, and sanitized overview
@@ -780,10 +788,14 @@ def test_rbac_me_events_403_and_overview_sanitization_for_viewer(
         assert snap["type"] == "snapshot"
         assert snap["me"]["role"] == "viewer"
         assert snap["me"]["permissions"]["can_view_tech"] is False
+        assert snap["me"]["permissions"]["can_view_account"] is False
         assert snap["data"]["events"]["events"] == []
         assert snap["data"]["events"]["count"] == 0
         assert snap["data"]["overview"]["api_target"] is None
         assert snap["data"]["overview"]["last_scan"] is None
+        assert snap["data"]["overview"]["totals"]["equity"] is None
+        assert snap["data"]["equity"]["series"] == {}
+        assert snap["data"]["equity"]["combined"] == []
 
 
 def test_rbac_access_endpoints_and_ws_4003_on_user_removal(
@@ -1433,6 +1445,204 @@ def test_data_reader_scan_details_resilience_legacy_null_and_broken_json(tmp_pat
     # All older NULL / empty / broken / non-dict / gpu-only rows safely produce scan_details=None
     for ev in mixed_events[1:]:
         assert ev["scan_details"] is None
+
+
+# ---------------------------------------------------------------------------
+# 7. Granular `can_view_account` Server-Side Sanitization (REST + WS Live Sync)
+# ---------------------------------------------------------------------------
+
+def test_rbac_can_view_account_rest_and_ws_isolation_and_live_upgrade(
+    seeded_reports_dir: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import os
+    import httpx
+    from storage import TradeDatabase
+    from user_store import UserStore
+
+    viewer_id = 888001122
+    monkeypatch.setenv("REPORTS_DIR", str(seeded_reports_dir))
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", BOT_TOKEN)
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", str(ALLOWED_USER_ID))
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USER_IDS", "")
+    monkeypatch.setenv("TELEGRAM_BOT_USERNAME", "kronos_bot")
+    monkeypatch.setenv("DASHBOARD_DEV_MODE", "0")
+
+    class _NoNetAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def post(self, url, json=None, **kwargs):
+            return httpx.Response(200, json={"ok": True, "result": True})
+
+        async def get(self, url, **kwargs):
+            return httpx.Response(200, json={"ok": True, "result": {"username": "kronos_bot"}})
+
+    monkeypatch.setattr("dashboard.api.httpx.AsyncClient", _NoNetAsyncClient)
+
+    store = UserStore(reports_dir=seeded_reports_dir, auto_seed_env=True)
+    inv = store.create_invite(ALLOWED_USER_ID)
+    store.redeem_invite(inv["token"], viewer_id, username="signal_viewer", first_name="SigViewer")
+
+    client = TestClient(create_app(reports_dir=seeded_reports_dir, ws_poll_interval_sec=0.05))
+    sa_headers = {"X-Telegram-Init-Data": build_telegram_init_data(user_id=ALLOWED_USER_ID)}
+    v_headers = {"X-Telegram-Init-Data": build_telegram_init_data(user_id=viewer_id, username="signal_viewer")}
+
+    # Capture real sensitive values visible to super_admin
+    sa_overview = client.get("/api/overview", headers=sa_headers).json()
+    real_acc1_balance = sa_overview["accounts"][0]["balance"]
+    real_total_equity = sa_overview["totals"]["equity"]
+    assert real_acc1_balance > 0 and real_total_equity > 0
+
+    sa_hist = client.get("/api/history?account=all&limit=5", headers=sa_headers).json()
+    real_pnl_usd = sa_hist["trades"][0]["pnl_usd"]
+
+    # GET /api/access/users returns can_view_account for admin, 403 for viewer
+    assert client.get("/api/access/users", headers=v_headers).status_code == 403
+    users_resp = client.get("/api/access/users", headers=sa_headers)
+    assert users_resp.status_code == 200
+    v_rec = next(u for u in users_resp.json()["users"] if u["user_id"] == viewer_id)
+    assert v_rec["can_view_account"] is False
+    assert v_rec["permissions"]["can_view_account"] is False
+
+    # 1. REST endpoints for viewer with can_view_account=False: ZERO $, balances, equity, lots, commissions
+    v_ov = client.get("/api/overview", headers=v_headers).json()
+    v_eq = client.get("/api/equity?account=all&days=30", headers=v_headers).json()
+    v_pos = client.get("/api/positions?account=all", headers=v_headers).json()
+    v_hist = client.get("/api/history?account=all&limit=20", headers=v_headers).json()
+    v_stats = client.get("/api/stats?account=all", headers=v_headers).json()
+    assert client.get("/api/events", headers=v_headers).status_code == 403
+
+    assert v_ov["totals"]["balance"] is None
+    assert v_ov["totals"]["equity"] is None
+    assert v_ov["totals"]["floating_pnl"] is None
+    assert v_ov["totals"]["margin_free"] is None
+    assert v_eq["series"] == {} and v_eq["combined"] == []
+
+    assert v_pos["count"] > 0
+    for p in v_pos["positions"]:
+        assert p["volume"] is None
+        assert p["floating_pnl_usd"] is None
+        assert p["swap"] is None
+        assert p["commission"] is None
+        assert p["ticket"] is None
+        assert p["position_id"] is None
+        assert p["entry_price"] is not None
+        assert p["sl"] is not None and p["tp"] is not None
+
+    assert len(v_hist["trades"]) > 0
+    for tr in v_hist["trades"]:
+        assert tr["volume"] is None
+        assert tr["pnl_usd"] is None
+        assert tr["commission"] is None
+        assert tr["swap"] is None
+        assert tr["spread_pips"] is None
+        assert tr["slippage_pips"] is None
+        assert tr["pnl_r"] is not None
+        assert tr["close_reason"] in ("Тейк-профит", "Стоп-лосс", "Безубыток", "Закрыта ботом", "Закрыта сервером")
+
+    assert v_stats["accounts"] == {}
+    assert v_stats["summary"]["total_usd"] is None
+    assert v_stats["summary"]["max_drawdown_usd"] is None
+    assert v_stats["summary"]["max_drawdown_pct"] is None
+    assert v_stats["summary"]["total_commission"] is None
+    assert v_stats["summary"]["total_swap"] is None
+    assert v_stats["summary"]["trades_count"] > 0
+    assert v_stats["summary"]["winrate"] >= 0.0
+
+    combined_rest_dump = json.dumps([v_ov, v_eq, v_pos, v_hist, v_stats])
+    assert str(real_acc1_balance) not in combined_rest_dump
+    assert str(real_total_equity) not in combined_rest_dump
+    assert "Pepperstone" not in combined_rest_dump
+    assert "FxPro" not in combined_rest_dump
+    if abs(real_pnl_usd) > 5.0:
+        assert str(real_pnl_usd) not in combined_rest_dump
+
+    # 2. WS snapshot, live, db_update for viewer with can_view_account=False -> ZERO monetary leaks,
+    #    followed by live PATCH flag upgrade -> instant WS snapshot with balances & equity!
+    ls_path = seeded_reports_dir / ".live_state.json"
+    with client.websocket_connect("/api/ws") as ws:
+        ws.send_json({
+            "type": "auth",
+            "init_data": build_telegram_init_data(user_id=viewer_id, username="signal_viewer"),
+            "account": "all",
+        })
+        snap = ws.receive_json()
+        assert snap["type"] == "snapshot"
+        assert snap["me"]["permissions"]["can_view_account"] is False
+        assert snap["data"]["overview"]["totals"]["equity"] is None
+        assert snap["data"]["equity"]["combined"] == []
+        assert snap["data"]["stats"]["summary"]["total_usd"] is None
+        assert all(p["floating_pnl_usd"] is None and p["volume"] is None for p in snap["data"]["positions"]["positions"])
+        assert str(real_total_equity) not in json.dumps(snap)
+
+        # Trigger live update via atomic replace of .live_state.json
+        live_obj = json.loads(ls_path.read_text(encoding="utf-8"))
+        sentinel_equity = 98765.43
+        live_obj["updated_at_utc"] = datetime.now(timezone.utc).isoformat()
+        live_obj["accounts"]["demo_1pct"]["equity"] = sentinel_equity
+        tmp_ls = seeded_reports_dir / ".live_state.json.tmp.rbac_acc"
+        tmp_ls.write_text(json.dumps(live_obj), encoding="utf-8")
+        os.replace(tmp_ls, ls_path)
+
+        live_msg = ws.receive_json()
+        assert live_msg["type"] == "live"
+        assert live_msg["data"]["overview"]["totals"]["equity"] is None
+        assert str(sentinel_equity) not in json.dumps(live_msg)
+
+        # Trigger db_update via SQLite write
+        db = TradeDatabase(seeded_reports_dir / "mt5_demo_1pct.db", initial_balance=10000.0, account_profile="demo_1pct")
+        try:
+            db.log_event("ACCOUNT_ISOLATION_CHECK", "Testing db_update sanitization")
+        finally:
+            db.close()
+
+        db_msg = ws.receive_json()
+        assert db_msg["type"] == "db_update"
+        assert db_msg["data"]["overview"]["totals"]["equity"] is None
+        assert db_msg["data"]["stats"]["summary"]["total_usd"] is None
+        assert db_msg["data"]["events"]["events"] == []
+        assert str(sentinel_equity) not in json.dumps(db_msg)
+
+        # Now admin grants can_view_account=True via PATCH -> viewer receives instant upgraded WS snapshot!
+        patch_res = client.patch(
+            f"/api/access/users/{viewer_id}/flags",
+            json={"flag": "can_view_account", "enabled": True},
+            headers=sa_headers,
+        )
+        assert patch_res.status_code == 200
+        assert patch_res.json()["user"]["permissions"]["can_view_account"] is True
+        assert patch_res.json()["user"]["permissions"]["can_view_tech"] is False
+
+        upgraded_snap = ws.receive_json()
+        assert upgraded_snap["type"] == "snapshot"
+        assert upgraded_snap["me"]["permissions"]["can_view_account"] is True
+        assert upgraded_snap["me"]["permissions"]["can_view_tech"] is False
+        assert upgraded_snap["data"]["overview"]["totals"]["equity"] is not None
+        assert upgraded_snap["data"]["overview"]["totals"]["equity"] > 0
+        assert len(upgraded_snap["data"]["equity"]["combined"]) > 0
+        assert upgraded_snap["data"]["stats"]["summary"]["total_usd"] is not None
+        # Tech isolation STILL enforced!
+        assert upgraded_snap["data"]["events"]["events"] == []
+        assert upgraded_snap["data"]["overview"]["api_target"] is None
+        assert "Pepperstone" not in json.dumps(upgraded_snap)
+        assert "FxPro" not in json.dumps(upgraded_snap)
+
+    # REST endpoints for upgraded viewer now return full financials, while /api/events stays 403!
+    assert client.get("/api/events", headers=v_headers).status_code == 403
+    v_ov_up = client.get("/api/overview", headers=v_headers).json()
+    assert v_ov_up["totals"]["equity"] > 0
+    assert all(a["server"] is None for a in v_ov_up["accounts"])
+    v_eq_up = client.get("/api/equity?account=all&days=30", headers=v_headers).json()
+    assert len(v_eq_up["combined"]) > 0
+    v_stats_up = client.get("/api/stats?account=all", headers=v_headers).json()
+    assert v_stats_up["summary"]["total_usd"] is not None
+
 
 
 

@@ -41,6 +41,11 @@ interface AccessDrawerModalProps {
 }
 
 const FLAG_CONTROLS: Array<{ key: GranularFlag; label: string; hint: string }> = [
+  {
+    key: 'can_view_account',
+    label: 'Счёт и баланс',
+    hint: 'Видит баланс, эквити и PnL в $ в боте и Mini App',
+  },
   { key: 'can_invite', label: 'Приглашать друзей', hint: 'Создание одноразовых ссылок' },
   { key: 'can_pause', label: 'Пауза бота', hint: 'Команды /pause и /resume' },
   { key: 'can_close_all', label: 'Закрытие позиций', hint: 'Экстренный /close_all' },

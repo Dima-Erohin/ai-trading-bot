@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import { Radio, Zap } from 'lucide-react';
-import { formatPrice, formatR, formatShortUtc, formatUsd } from '../lib/format';
+import { formatPips, formatPrice, formatR, formatShortUtc, formatUsd } from '../lib/format';
 import { darkPnlTone, safeFixed } from '../lib/selectors';
 import { ScanDetailsDisclosure } from './ScanDetailsDisclosure';
 import type {
@@ -32,14 +32,22 @@ function DirectionBadge({ direction }: { direction: string }) {
   );
 }
 
-export function OpenPositionsSection({ positions }: { positions: OpenPosition[] }) {
+export function OpenPositionsSection({
+  positions,
+  canViewAccount = true,
+}: {
+  positions: OpenPosition[];
+  canViewAccount?: boolean;
+}) {
   return (
     <section
-      aria-label="Открытые позиции"
+      aria-label={canViewAccount ? 'Открытые позиции' : 'Активные сигналы'}
       className="rounded-[24px] bg-[#08080A] p-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.08),inset_0_0_0_1px_rgba(255,255,255,0.05)]"
     >
       <div className="mb-4 flex items-center justify-between gap-2">
-        <h2 className="text-base font-semibold tracking-tight text-white">Открытые позиции</h2>
+        <h2 className="text-base font-semibold tracking-tight text-white">
+          {canViewAccount ? 'Открытые позиции' : 'Активные сигналы'}
+        </h2>
         <span className="rounded-full bg-white/[0.08] px-2.5 py-0.5 font-mono text-xs tabular-nums text-zinc-200">
           {positions.length}
         </span>
@@ -47,28 +55,36 @@ export function OpenPositionsSection({ positions }: { positions: OpenPosition[] 
 
       {positions.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-white/10 px-4 py-10 text-center">
-          <p className="text-xs font-medium text-zinc-400">Сейчас открытых позиций нет</p>
+          <p className="text-xs font-medium text-zinc-400">
+            {canViewAccount ? 'Сейчас открытых позиций нет' : 'Сейчас активных сигналов нет'}
+          </p>
           <p className="mt-1 text-[11px] text-zinc-600">
-            Активные сделки появятся здесь после срабатывания AI-сигнала
+            {canViewAccount
+              ? 'Активные сделки появятся здесь после срабатывания AI-сигнала'
+              : 'Новые торговые сигналы появятся здесь автоматически'}
           </p>
         </div>
       ) : (
         <div className="divide-y divide-white/[0.07]">
           {positions.map((pos, idx) => (
             <div
-              key={`${pos.account}-${pos.ticket ?? pos.position_id ?? idx}`}
+              key={`${pos.account}-${pos.ticket ?? pos.position_id ?? pos.symbol}-${idx}`}
               className="flex flex-col gap-2 py-3.5 first:pt-1 last:pb-1 sm:flex-row sm:items-center sm:justify-between"
             >
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-sm font-semibold text-white">{pos.symbol}</span>
                   <DirectionBadge direction={pos.direction} />
-                  <span className="font-mono text-[11px] tabular-nums text-zinc-400">
-                    {safeFixed(pos.volume, 2)} lot
-                  </span>
-                  <span className="rounded-full bg-white/[0.06] px-2 py-0.5 text-[10px] text-zinc-400">
-                    {pos.account_label}
-                  </span>
+                  {canViewAccount && pos.volume !== null && (
+                    <span className="font-mono text-[11px] tabular-nums text-zinc-400">
+                      {safeFixed(pos.volume, 2)} lot
+                    </span>
+                  )}
+                  {canViewAccount && pos.account_label && (
+                    <span className="rounded-full bg-white/[0.06] px-2 py-0.5 text-[10px] text-zinc-400">
+                      {pos.account_label}
+                    </span>
+                  )}
                 </div>
                 <p className="mt-1 font-mono text-[11px] tabular-nums text-zinc-500">
                   {formatPrice(pos.entry_price)} → {formatPrice(pos.current_price)} · SL{' '}
@@ -76,21 +92,41 @@ export function OpenPositionsSection({ positions }: { positions: OpenPosition[] 
                 </p>
               </div>
 
-              <div className="flex items-baseline justify-between sm:block sm:text-right">
-                <p
-                  className={`font-mono text-sm font-semibold tabular-nums ${darkPnlTone(
-                    pos.floating_pnl_usd,
-                  )}`}
-                >
-                  {formatUsd(pos.floating_pnl_usd, true)}
-                </p>
-                <p className="font-mono text-[11px] tabular-nums text-zinc-500">
-                  <span className={darkPnlTone(pos.floating_pnl_r)}>
+              {canViewAccount ? (
+                <div className="flex items-baseline justify-between sm:block sm:text-right">
+                  <p
+                    className={`font-mono text-sm font-semibold tabular-nums ${darkPnlTone(
+                      pos.floating_pnl_usd,
+                    )}`}
+                  >
+                    {formatUsd(pos.floating_pnl_usd, true)}
+                  </p>
+                  <p className="font-mono text-[11px] tabular-nums text-zinc-500">
+                    <span className={darkPnlTone(pos.floating_pnl_r)}>
+                      {formatR(pos.floating_pnl_r)}
+                    </span>{' '}
+                    · {formatShortUtc(pos.opened_at_utc)}
+                  </p>
+                </div>
+              ) : (
+                <div className="flex items-baseline justify-between sm:block sm:text-right">
+                  <p
+                    className={`font-mono text-sm font-semibold tabular-nums ${darkPnlTone(
+                      pos.floating_pnl_r,
+                    )}`}
+                  >
                     {formatR(pos.floating_pnl_r)}
-                  </span>{' '}
-                  · {formatShortUtc(pos.opened_at_utc)}
-                </p>
-              </div>
+                  </p>
+                  <p className="font-mono text-[11px] tabular-nums text-zinc-500">
+                    {pos.pips !== null && pos.pips !== undefined ? (
+                      <>
+                        <span className={darkPnlTone(pos.pips)}>{formatPips(pos.pips)}</span> ·{' '}
+                      </>
+                    ) : null}
+                    {formatShortUtc(pos.opened_at_utc)}
+                  </p>
+                </div>
+              )}
             </div>
           ))}
         </div>
@@ -107,6 +143,7 @@ interface TradeHistorySectionProps {
   resultFilter: HistoryResultFilter;
   onResultFilterChange: (next: HistoryResultFilter) => void;
   onPageChange: (nextPage: number) => void;
+  canViewAccount?: boolean;
 }
 
 export function TradeHistorySection({
@@ -117,6 +154,7 @@ export function TradeHistorySection({
   resultFilter,
   onResultFilterChange,
   onPageChange,
+  canViewAccount = true,
 }: TradeHistorySectionProps) {
   const totalPages = Math.max(1, Math.ceil(total / Math.max(1, limit)));
   const safePage = Math.min(Math.max(0, page), totalPages - 1);
@@ -129,16 +167,18 @@ export function TradeHistorySection({
 
   return (
     <section
-      aria-label="История сделок"
+      aria-label={canViewAccount ? 'История сделок' : 'История сигналов'}
       className="rounded-[24px] bg-[#08080A] p-5 shadow-[inset_0_1px_0_rgba(255,255,255,0.08),inset_0_0_0_1px_rgba(255,255,255,0.05)]"
     >
       <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold tracking-tight text-white">
-            История сделок ({total})
+            {canViewAccount ? `История сделок (${total})` : `История сигналов (${total})`}
           </h2>
           <p className="mt-0.5 text-xs text-zinc-500">
-            Чистый результат с комиссией, свопом и проскальзыванием
+            {canViewAccount
+              ? 'Чистый результат с комиссией, свопом и проскальзыванием'
+              : 'Завершённые сигналы в R и пунктах'}
           </p>
         </div>
 
@@ -168,11 +208,15 @@ export function TradeHistorySection({
         <div className="rounded-2xl border border-dashed border-white/10 px-4 py-10 text-center">
           <p className="text-xs font-medium text-zinc-400">
             {resultFilter === 'all'
-              ? 'Закрытых сделок пока нет'
-              : 'Закрытых сделок по выбранному фильтру нет'}
+              ? canViewAccount
+                ? 'Закрытых сделок пока нет'
+                : 'Закрытых сигналов пока нет'
+              : 'Нет записей по выбранному фильтру'}
           </p>
           <p className="mt-1 text-[11px] text-zinc-600">
-            Завершённые сделки будут отображаться с учётом фактических издержек MT5
+            {canViewAccount
+              ? 'Завершённые сделки будут отображаться с учётом фактических издержек MT5'
+              : 'Завершённые сигналы появятся здесь после закрытия'}
           </p>
         </div>
       ) : (
@@ -187,33 +231,66 @@ export function TradeHistorySection({
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="text-sm font-semibold text-white">{tr.symbol}</span>
                     <DirectionBadge direction={tr.direction} />
-                    <span className="font-mono text-[11px] tabular-nums text-zinc-400">
-                      {safeFixed(tr.volume, 2)}
-                    </span>
+                    {canViewAccount && tr.volume !== null && (
+                      <span className="font-mono text-[11px] tabular-nums text-zinc-400">
+                        {safeFixed(tr.volume, 2)}
+                      </span>
+                    )}
                     <span className="rounded-full bg-white/[0.07] px-2 py-0.5 font-mono text-[10px] text-zinc-300">
                       {tr.close_reason}
                     </span>
-                    <span className="text-[11px] text-zinc-500">{tr.account_label}</span>
+                    {canViewAccount && tr.account_label && (
+                      <span className="text-[11px] text-zinc-500">{tr.account_label}</span>
+                    )}
                   </div>
-                  <p className="mt-1 font-mono text-[11px] tabular-nums text-zinc-500">
-                    {formatPrice(tr.entry_price)} → {formatPrice(tr.exit_price)} · Спред{' '}
-                    {safeFixed(tr.spread_pips, 1)}p · Ком. {formatUsd(tr.commission, true)}
-                  </p>
+                  {canViewAccount ? (
+                    <p className="mt-1 font-mono text-[11px] tabular-nums text-zinc-500">
+                      {formatPrice(tr.entry_price)} → {formatPrice(tr.exit_price)} · Спред{' '}
+                      {safeFixed(tr.spread_pips, 1)}p · Ком. {formatUsd(tr.commission, true)}
+                    </p>
+                  ) : (
+                    <p className="mt-1 font-mono text-[11px] tabular-nums text-zinc-500">
+                      {formatPrice(tr.entry_price)} → {formatPrice(tr.exit_price)}
+                      {tr.sl !== null && tr.sl !== undefined && tr.tp !== null && tr.tp !== undefined
+                        ? ` · SL ${formatPrice(tr.sl)} / TP ${formatPrice(tr.tp)}`
+                        : ''}
+                    </p>
+                  )}
                 </div>
 
-                <div className="flex items-baseline justify-between sm:block sm:text-right">
-                  <p
-                    className={`font-mono text-sm font-semibold tabular-nums ${darkPnlTone(
-                      tr.pnl_usd,
-                    )}`}
-                  >
-                    {formatUsd(tr.pnl_usd, true)}
-                  </p>
-                  <p className="font-mono text-[11px] tabular-nums text-zinc-500">
-                    <span className={darkPnlTone(tr.pnl_r)}>{formatR(tr.pnl_r)}</span> ·{' '}
-                    {formatShortUtc(tr.closed_at_utc)}
-                  </p>
-                </div>
+                {canViewAccount ? (
+                  <div className="flex items-baseline justify-between sm:block sm:text-right">
+                    <p
+                      className={`font-mono text-sm font-semibold tabular-nums ${darkPnlTone(
+                        tr.pnl_usd,
+                      )}`}
+                    >
+                      {formatUsd(tr.pnl_usd, true)}
+                    </p>
+                    <p className="font-mono text-[11px] tabular-nums text-zinc-500">
+                      <span className={darkPnlTone(tr.pnl_r)}>{formatR(tr.pnl_r)}</span> ·{' '}
+                      {formatShortUtc(tr.closed_at_utc)}
+                    </p>
+                  </div>
+                ) : (
+                  <div className="flex items-baseline justify-between sm:block sm:text-right">
+                    <p
+                      className={`font-mono text-sm font-semibold tabular-nums ${darkPnlTone(
+                        tr.pnl_r,
+                      )}`}
+                    >
+                      {formatR(tr.pnl_r)}
+                    </p>
+                    <p className="font-mono text-[11px] tabular-nums text-zinc-500">
+                      {tr.pips !== null && tr.pips !== undefined ? (
+                        <>
+                          <span className={darkPnlTone(tr.pips)}>{formatPips(tr.pips)}</span> ·{' '}
+                        </>
+                      ) : null}
+                      {formatShortUtc(tr.closed_at_utc)}
+                    </p>
+                  </div>
+                )}
               </div>
             ))}
           </div>

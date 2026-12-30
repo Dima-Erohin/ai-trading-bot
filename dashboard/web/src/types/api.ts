@@ -24,17 +24,17 @@ export interface AccountOverview {
   mt5_connected: boolean;
   last_tick_utc: string | null;
   last_error: string | null;
-  balance: number;
-  equity: number;
-  floating_pnl: number;
+  balance: number | null;
+  equity: number | null;
+  floating_pnl: number | null;
   margin_free: number | null;
   open_positions_count: number;
 }
 
 export interface OverviewTotals {
-  balance: number;
-  equity: number;
-  floating_pnl: number;
+  balance: number | null;
+  equity: number | null;
+  floating_pnl: number | null;
   margin_free: number | null;
   open_positions_count: number;
 }
@@ -58,15 +58,16 @@ export interface OpenPosition {
   symbol: string;
   broker_symbol: string;
   direction: 'LONG' | 'SHORT' | string;
-  volume: number;
+  volume: number | null;
   entry_price: number;
   current_price: number | null;
   sl: number;
   tp: number;
   floating_pnl_usd: number | null;
   floating_pnl_r: number | null;
-  swap: number;
-  commission: number;
+  pips?: number | null;
+  swap: number | null;
+  commission: number | null;
   opened_at_utc: string | null;
 }
 
@@ -84,15 +85,18 @@ export interface ClosedTrade {
   symbol: string;
   broker_symbol: string;
   direction: 'LONG' | 'SHORT' | string;
-  volume: number;
+  volume: number | null;
   entry_price: number;
   exit_price: number | null;
-  pnl_usd: number;
+  sl?: number | null;
+  tp?: number | null;
+  pnl_usd: number | null;
   pnl_r: number;
-  commission: number;
-  swap: number;
-  spread_pips: number;
-  slippage_pips: number;
+  pips?: number | null;
+  commission: number | null;
+  swap: number | null;
+  spread_pips: number | null;
+  slippage_pips: number | null;
   close_reason: string;
   opened_at_utc: string | null;
   closed_at_utc: string | null;
@@ -107,6 +111,13 @@ export interface HistoryResponse {
   trades: ClosedTrade[];
 }
 
+export interface DirectionPerformance {
+  trades_count: number;
+  wins: number;
+  winrate: number;
+  total_r: number;
+}
+
 export interface PerformanceStats {
   label?: string;
   trades_count: number;
@@ -115,15 +126,17 @@ export interface PerformanceStats {
   breakevens: number;
   winrate: number;
   total_r: number;
-  total_usd: number;
+  avg_r?: number | null;
+  total_usd: number | null;
   profit_factor: number | null;
   max_drawdown_r: number;
-  max_drawdown_pct: number;
-  max_drawdown_usd: number;
-  avg_spread_pips: number;
-  avg_slippage_pips: number;
-  total_commission: number;
-  total_swap: number;
+  max_drawdown_pct: number | null;
+  max_drawdown_usd: number | null;
+  avg_spread_pips: number | null;
+  avg_slippage_pips: number | null;
+  total_commission: number | null;
+  total_swap: number | null;
+  by_direction?: Record<string, DirectionPerformance>;
 }
 
 export interface StatsResponse {
@@ -211,9 +224,15 @@ export interface EventsResponse {
 
 export type UserRole = 'super_admin' | 'admin' | 'viewer';
 
-export type GranularFlag = 'can_invite' | 'can_pause' | 'can_close_all' | 'can_view_tech';
+export type GranularFlag =
+  | 'can_view_account'
+  | 'can_invite'
+  | 'can_pause'
+  | 'can_close_all'
+  | 'can_view_tech';
 
 export interface UserPermissions {
+  can_view_account: boolean;
   can_invite: boolean;
   can_pause: boolean;
   can_close_all: boolean;
@@ -235,6 +254,7 @@ export interface AccessUserRecord {
   username: string | null;
   first_name: string | null;
   role: UserRole;
+  can_view_account: boolean;
   can_invite: boolean;
   can_pause: boolean;
   can_close_all: boolean;

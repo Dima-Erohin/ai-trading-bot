@@ -192,6 +192,7 @@ def build_me_payload(user: Dict[str, Any]) -> Dict[str, Any]:
             "can_pause": bool(perms.get("can_pause", False)),
             "can_close_all": bool(perms.get("can_close_all", False)),
             "can_view_tech": bool(perms.get("can_view_tech", False)),
+            "can_view_account": bool(perms.get("can_view_account", False)),
             "can_manage_users": bool(perms.get("can_manage_users", False)),
             "can_manage_admins": bool(perms.get("can_manage_admins", False)),
         },

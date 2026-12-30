@@ -64,6 +64,7 @@ def test_user_store_wal_busy_timeout_and_auto_seed_super_admin(tmp_path: Path, m
         "can_pause": True,
         "can_close_all": True,
         "can_view_tech": True,
+        "can_view_account": True,
         "can_manage_users": True,
         "can_manage_admins": True,
     }
@@ -101,6 +102,7 @@ def test_user_store_invite_lifecycle_redeem_reuse_expired_revoked_and_existing_u
         "can_pause": False,
         "can_close_all": False,
         "can_view_tech": False,
+        "can_view_account": False,
         "can_manage_users": False,
         "can_manage_admins": False,
     }
@@ -180,6 +182,7 @@ def test_user_store_rbac_hierarchy_and_super_admin_immutability(tmp_path: Path):
         "can_pause": True,
         "can_close_all": True,
         "can_view_tech": True,
+        "can_view_account": True,
         "can_manage_users": True,
         "can_manage_admins": False,
     }
@@ -402,7 +405,24 @@ def test_telegram_viewer_clean_status_help_and_command_permission_gates(
         inv = store.create_invite(SUPER_ADMIN_ID)
         store.redeem_invite(inv["token"], VIEWER_ID, username="viewer1", first_name="Max")
 
-        # 1. Clean /status for viewer: NO modal, NO tick, NO bridge/degraded, NO RPyC/errors
+        # 1. Clean /status for viewer with default can_view_account=False:
+        #    signal-only mode (NO balances/$, NO lots, NO modal/tick/bridge/rpyc)
+        v_status_sig = tg.handle_command("/status", chat_id=VIEWER_ID, user_id=VIEWER_ID)
+        assert v_status_sig is not None
+        assert "Активен" in v_status_sig
+        assert "$" not in v_status_sig
+        assert "10,000" not in v_status_sig
+        assert "10,125" not in v_status_sig
+        for forbidden in ("modal", "тик", "tick", "мост", "degraded", "rpyc", "eof", "http"):
+            assert forbidden not in v_status_sig.lower()
+
+        # Grant can_view_account via alias `account` -> viewer sees clean account summary, still NO tech details
+        flag_acc_res = tg.handle_command(
+            f"/flag {VIEWER_ID} account on",
+            chat_id=SUPER_ADMIN_ID,
+            user_id=SUPER_ADMIN_ID,
+        )
+        assert flag_acc_res is not None and "can_view_account" in flag_acc_res
         v_status = tg.handle_command("/status", chat_id=VIEWER_ID, user_id=VIEWER_ID)
         assert v_status is not None
         assert "10,000.00" in v_status
@@ -864,5 +884,226 @@ def test_telegram_access_request_callback_flow_antispam_block_and_race_safety(
             c["method"] == "editMessageText" and c["json"]["reply_markup"] == {"inline_keyboard": []}
             for c in api_calls
         )
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# 4. `can_view_account` Migration, Flag Management & Dual-Mode Viewer Signals
+# ---------------------------------------------------------------------------
+
+def test_user_store_migration_adds_can_view_account_and_demote_resets(tmp_path: Path):
+    db_path = tmp_path / "legacy_users.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.executescript(
+            f"""
+            CREATE TABLE users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                first_name TEXT,
+                role TEXT NOT NULL CHECK (role IN ('super_admin', 'admin', 'viewer')),
+                can_invite INTEGER NOT NULL DEFAULT 0,
+                can_pause INTEGER NOT NULL DEFAULT 0,
+                can_close_all INTEGER NOT NULL DEFAULT 0,
+                can_view_tech INTEGER NOT NULL DEFAULT 0,
+                invited_by INTEGER,
+                created_at TEXT NOT NULL,
+                last_seen_at TEXT
+            );
+            INSERT INTO users (user_id, username, first_name, role, can_invite, can_pause, can_close_all, can_view_tech, created_at)
+            VALUES
+                ({SUPER_ADMIN_ID}, 'owner', 'Owner', 'super_admin', 1, 1, 1, 1, '2026-12-01T00:00:00+00:00'),
+                ({ADMIN_ID}, 'adm', 'Admin', 'admin', 0, 0, 0, 0, '2026-12-02T00:00:00+00:00'),
+                ({VIEWER_ID}, 'viewer_old', 'Viewer', 'viewer', 0, 0, 0, 0, '2026-12-03T00:00:00+00:00');
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    store = UserStore(db_path=db_path, auto_seed_env=False)
+    # Re-opening must be idempotent
+    store = UserStore(db_path=db_path, auto_seed_env=False)
+
+    with store._connect() as c:
+        cols = {str(r["name"]) for r in c.execute("PRAGMA table_info(users);").fetchall()}
+        assert "can_view_account" in cols
+
+    sa = store.get_user(SUPER_ADMIN_ID)
+    adm = store.get_user(ADMIN_ID)
+    viewer = store.get_user(VIEWER_ID)
+    assert sa is not None and sa["permissions"]["can_view_account"] is True
+    assert adm is not None and adm["permissions"]["can_view_account"] is True
+    assert viewer is not None and viewer["can_view_account"] is False
+    assert viewer["permissions"]["can_view_account"] is False
+
+    # update_user_flags & set_user_flag work for can_view_account
+    upd = store.update_user_flags(ADMIN_ID, VIEWER_ID, {"can_view_account": True})
+    assert upd["can_view_account"] is True
+    assert upd["permissions"]["can_view_account"] is True
+    assert upd["permissions"]["can_view_tech"] is False
+
+    # Promote -> demote resets can_view_account to False
+    store.set_user_role(SUPER_ADMIN_ID, VIEWER_ID, ROLE_ADMIN)
+    demoted = store.set_user_role(SUPER_ADMIN_ID, VIEWER_ID, ROLE_VIEWER)
+    assert demoted["can_view_account"] is False
+    assert demoted["permissions"]["can_view_account"] is False
+
+
+def test_telegram_viewer_trade_signals_dual_mode_dedup_and_403_resilience(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    tg, store, db, _, _ = _make_telegram_fixture(tmp_path, monkeypatch)
+    viewer_blocked_id = 300005
+    try:
+        # Setup: super_admin, admin (can_view_tech=True),
+        # viewer1 (signals only, can_view_account=False),
+        # viewer2 (signals + account, can_view_account=True),
+        # viewer_blocked (signals only, returns HTTP 403 Forbidden)
+        for uid, uname in (
+            (ADMIN_ID, "adm_tech"),
+            (VIEWER_ID, "sig_only"),
+            (VIEWER_2_ID, "sig_plus_acc"),
+            (viewer_blocked_id, "blocked_user"),
+        ):
+            inv = store.create_invite(SUPER_ADMIN_ID)
+            store.redeem_invite(inv["token"], uid, username=uname)
+        store.set_user_role(SUPER_ADMIN_ID, ADMIN_ID, ROLE_ADMIN)
+        store.set_user_flag(SUPER_ADMIN_ID, VIEWER_2_ID, "can_view_account", True)
+
+        # Verify /users and /help mention account / can_view_account for admins
+        users_out = tg.handle_command("/users", chat_id=SUPER_ADMIN_ID, user_id=SUPER_ADMIN_ID)
+        assert users_out is not None and "account" in users_out
+        help_out = tg.handle_command("/help", chat_id=SUPER_ADMIN_ID, user_id=SUPER_ADMIN_ID)
+        assert help_out is not None and "can_view_account" in help_out
+
+        sent_log: List[Dict[str, Any]] = []
+
+        class _MockResp:
+            def __init__(self, status_code: int, text: str):
+                self.status_code = status_code
+                self.ok = 200 <= status_code < 300
+                self.text = text
+
+            def json(self):
+                return {"ok": self.ok, "result": {"message_id": 1}}
+
+        def _fake_post(url, json=None, timeout=None):
+            method = url.rsplit("/", 1)[-1]
+            cid = str((json or {}).get("chat_id", ""))
+            if method == "sendMessage" and cid == str(viewer_blocked_id):
+                return _MockResp(403, '{"ok":false,"description":"Forbidden: bot was blocked by the user"}')
+            sent_log.append({"method": method, "chat_id": cid, "text": (json or {}).get("text", "")})
+            return _MockResp(200, '{"ok":true,"result":{"message_id":1}}')
+
+        monkeypatch.setattr(tg._send_session, "post", _fake_post)
+
+        # 1. Trade OPEN across two demo accounts (Pepperstone DEMO 1% + FxPro DEMO 2%) + repeated MT5 SYNC
+        tg.broadcast_viewer_trade_open(
+            symbol="GBPUSD=X",
+            direction="LONG",
+            entry_price=1.27288,
+            stop_loss=1.27189,
+            take_profit=1.27619,
+            account_label="DEMO 1% Pepperstone",
+            equity_usd=10210.40,
+            dedup_key="demo_1pct:pos:10",
+        )
+        tg.broadcast_viewer_trade_open(
+            symbol="GBP/USD",
+            direction="LONG",
+            entry_price=1.27288,
+            stop_loss=1.27189,
+            take_profit=1.27619,
+            account_label="DEMO 2% FxPro",
+            equity_usd=20420.80,
+            dedup_key="demo_2pct:pos:20",
+        )
+        # Repeat same account (simulating MT5 SYNC duplicate)
+        tg.broadcast_viewer_trade_open(
+            symbol="GBP/USD",
+            direction="LONG",
+            entry_price=1.27288,
+            stop_loss=1.27189,
+            take_profit=1.27619,
+            account_label="DEMO 1% Pepperstone",
+            equity_usd=10210.40,
+            dedup_key="demo_1pct:pos:10",
+        )
+
+        # Admins MUST NOT receive viewer signal broadcasts
+        assert not any(m["chat_id"] in (str(SUPER_ADMIN_ID), str(ADMIN_ID)) for m in sent_log)
+
+        # Signals-only viewer receives EXACTLY 1 deduplicated open message (403 on blocked user didn't break delivery!)
+        v1_opens = [m["text"] for m in sent_log if m["chat_id"] == str(VIEWER_ID)]
+        assert len(v1_opens) == 1
+        open_sig = v1_opens[0]
+        assert "Сигнал Qweser" in open_sig
+        assert "GBP/USD" in open_sig and "LONG" in open_sig
+        assert "1.27288" in open_sig and "1.27189" in open_sig and "1.27619" in open_sig
+        assert "1 : 3.3" in open_sig
+        for forbidden in ("$", "lot", "pepperstone", "fxpro", "ticket", "mt5 sync", "intent", "pos_id"):
+            assert forbidden not in open_sig.lower()
+
+        # Account-enabled viewer receives 2 messages (Счёт 1% and Счёт 2%), zero broker/ticket/lot leaks
+        v2_opens = [m["text"] for m in sent_log if m["chat_id"] == str(VIEWER_2_ID)]
+        assert len(v2_opens) == 2
+        assert any("Счёт 1%" in m and "$10,210.40" in m for m in v2_opens)
+        assert any("Счёт 2%" in m and "$20,420.80" in m for m in v2_opens)
+        for m in v2_opens:
+            for forbidden in ("pepperstone", "fxpro", "ticket", "mt5 sync", "intent", "lot"):
+                assert forbidden not in m.lower()
+
+        sent_log.clear()
+
+        # 2. Trade CLOSE across both demo accounts
+        tg.broadcast_viewer_trade_close(
+            symbol="GBP/USD",
+            direction="LONG",
+            close_price=1.27619,
+            r_multiple=2.50,
+            pips=33.1,
+            pnl_usd=210.40,
+            equity_usd=10210.40,
+            close_reason="TP",
+            account_label="DEMO 1% Pepperstone",
+            dedup_key="demo_1pct:pos:10",
+        )
+        tg.broadcast_viewer_trade_close(
+            symbol="GBP/USD",
+            direction="LONG",
+            close_price=1.27619,
+            r_multiple=2.50,
+            pips=33.1,
+            pnl_usd=420.80,
+            equity_usd=20420.80,
+            close_reason="[MT5 SYNC] TP",
+            account_label="DEMO 2% FxPro",
+            dedup_key="demo_2pct:pos:20",
+        )
+
+        # Admins receive 0 viewer close cards
+        assert not any(m["chat_id"] in (str(SUPER_ADMIN_ID), str(ADMIN_ID)) for m in sent_log)
+
+        # Signals-only viewer receives 1 deduplicated close card with ONLY R and pips (zero $)
+        v1_closes = [m["text"] for m in sent_log if m["chat_id"] == str(VIEWER_ID)]
+        assert len(v1_closes) == 1
+        close_sig = v1_closes[0]
+        assert "Сделка закрыта" in close_sig
+        assert "GBP/USD" in close_sig and "LONG" in close_sig
+        assert "1.27619" in close_sig and "Тейк-профит" in close_sig
+        assert "+2.50R" in close_sig and "+33.1 п." in close_sig
+        for forbidden in ("$", "210.40", "10,210", "комисс", "своп", "pepperstone", "fxpro", "ticket", "mt5 sync"):
+            assert forbidden not in close_sig.lower()
+
+        # Account-enabled viewer receives 2 per-account close cards with $ PnL and equity, still zero tech/broker
+        v2_closes = [m["text"] for m in sent_log if m["chat_id"] == str(VIEWER_2_ID)]
+        assert len(v2_closes) == 2
+        assert any("Счёт 1%" in m and "+$210.40" in m and "$10,210.40" in m and "Тейк-профит" in m for m in v2_closes)
+        assert any("Счёт 2%" in m and "+$420.80" in m and "$20,420.80" in m and "Тейк-профит" in m for m in v2_closes)
+        for m in v2_closes:
+            for forbidden in ("pepperstone", "fxpro", "ticket", "mt5 sync", "intent", "комисс", "своп"):
+                assert forbidden not in m.lower()
     finally:
         db.close()

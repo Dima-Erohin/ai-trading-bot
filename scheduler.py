@@ -1403,8 +1403,190 @@ class AutonomousRunner:
             self._local_bot = ForexTradingBot(device=self.device, data_source=data_src, mt5_broker=mt5_b)
         return self._local_bot
 
-    def _emit_events(self, events: Any, account_label: Optional[str] = None) -> int:
-        """Forward TradeManager events to TelegramController."""
+    def _resolve_account_equity_nonblocking(self, acc: Optional[Dict[str, Any]] = None) -> Optional[float]:
+        """Best-effort non-blocking equity lookup for viewer notifications (never calls live RPyC)."""
+        acc_name = str(acc.get("name") or "") if isinstance(acc, dict) else ""
+        live = getattr(self, "_last_live_state", None)
+        if isinstance(live, dict):
+            live_accs = live.get("accounts")
+            if isinstance(live_accs, dict):
+                entry = live_accs.get(acc_name) if acc_name else (next(iter(live_accs.values()), None))
+                if isinstance(entry, dict) and entry.get("equity") is not None:
+                    try:
+                        return float(entry["equity"])
+                    except (TypeError, ValueError):
+                        pass
+
+        tm = acc.get("trade_manager") if isinstance(acc, dict) else self._trade_manager
+        broker = getattr(tm, "broker", None) if tm is not None else None
+        if broker is not None and callable(getattr(broker, "get_cached_account_info", None)):
+            try:
+                cached = broker.get_cached_account_info()
+                if isinstance(cached, dict) and cached.get("equity") is not None:
+                    return float(cached["equity"])
+            except Exception:
+                pass
+
+        db_obj = acc.get("db") if isinstance(acc, dict) else self._db
+        if db_obj is not None and callable(getattr(db_obj, "get_account_state", None)):
+            try:
+                st = db_obj.get_account_state()
+                if isinstance(st, dict) and st.get("balance") is not None:
+                    return float(st["balance"])
+            except Exception:
+                pass
+        return None
+
+    def _broadcast_viewer_signal_for_event(
+        self,
+        ev: Dict[str, Any],
+        account_label: Optional[str] = None,
+        acc: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Dispatch clean viewer trade open/close notifications without blocking the trading loop."""
+        if self._telegram is None:
+            return
+        ev_type = str(ev.get("type") or ev.get("event_type") or ev.get("event") or "").upper()
+        if ev_type not in ("ORDER_FILLED", "LIMIT_FILLED", "POSITION_CLOSED", "REVERSAL_CLOSE"):
+            return
+
+        data = ev.get("data") if isinstance(ev.get("data"), dict) else {}
+        db_obj = acc.get("db") if isinstance(acc, dict) else self._db
+        pos_id = data.get("position_id") or ev.get("position_id")
+        if pos_id is None and isinstance(data.get("order"), dict):
+            pos_id = data["order"].get("position_id")
+        if pos_id is None and isinstance(data.get("fill_result"), dict):
+            pos_id = data["fill_result"].get("position_id")
+
+        pos_row: Dict[str, Any] = {}
+        if pos_id is not None and db_obj is not None and callable(getattr(db_obj, "get_position", None)):
+            try:
+                fetched = db_obj.get_position(int(pos_id))
+                if isinstance(fetched, dict):
+                    pos_row = fetched
+            except Exception:
+                pos_row = {}
+
+        acc_key = str(acc.get("name") or account_label or "primary") if isinstance(acc, dict) else str(account_label or "primary")
+        dedup_key = f"{acc_key}:pos:{pos_id}" if pos_id is not None else None
+
+        symbol = str(
+            ev.get("symbol")
+            or data.get("symbol")
+            or pos_row.get("symbol")
+            or ev.get("ticker")
+            or pos_row.get("ticker")
+            or ""
+        )
+        direction = str(
+            data.get("direction")
+            or ev.get("direction")
+            or pos_row.get("direction")
+            or ""
+        ).upper()
+        if not symbol:
+            return
+
+        if ev_type in ("ORDER_FILLED", "LIMIT_FILLED"):
+            open_fn = getattr(self._telegram, "broadcast_viewer_trade_open", None)
+            if not callable(open_fn):
+                return
+            entry_price = (
+                data.get("entry_price")
+                if data.get("entry_price") is not None
+                else (data.get("price") if data.get("price") is not None else pos_row.get("entry_price"))
+            )
+            stop_loss = (
+                data.get("stop_loss")
+                if data.get("stop_loss") is not None
+                else (pos_row.get("current_sl") if pos_row.get("current_sl") is not None else pos_row.get("initial_sl"))
+            )
+            take_profit = (
+                data.get("take_profit")
+                if data.get("take_profit") is not None
+                else pos_row.get("take_profit")
+            )
+            equity_usd = self._resolve_account_equity_nonblocking(acc)
+            open_fn(
+                symbol=symbol,
+                direction=direction or "LONG",
+                entry_price=entry_price,
+                stop_loss=stop_loss,
+                take_profit=take_profit,
+                account_label=account_label,
+                equity_usd=equity_usd,
+                dedup_key=dedup_key,
+            )
+            return
+
+        close_fn = getattr(self._telegram, "broadcast_viewer_trade_close", None)
+        if not callable(close_fn):
+            return
+        close_price = (
+            data.get("exit_price")
+            if data.get("exit_price") is not None
+            else (data.get("close_price") if data.get("close_price") is not None else pos_row.get("exit_price"))
+        )
+        r_multiple = data.get("pnl_r") if data.get("pnl_r") is not None else pos_row.get("pnl_r")
+        pips = data.get("pnl_pips") if data.get("pnl_pips") is not None else pos_row.get("pnl_pips")
+        if pips is None and close_price is not None:
+            entry_ref = data.get("entry_price") if data.get("entry_price") is not None else pos_row.get("entry_price")
+            if entry_ref is not None:
+                try:
+                    pip_sz = DataProvider.get_pip_size(str(ev.get("ticker") or pos_row.get("ticker") or symbol))
+                    if pip_sz > 0:
+                        diff = (
+                            (float(close_price) - float(entry_ref))
+                            if (direction or "LONG") == "LONG"
+                            else (float(entry_ref) - float(close_price))
+                        )
+                        pips = round(diff / pip_sz, 1)
+                except Exception:
+                    pass
+        pnl_usd = (
+            data.get("pnl_usd")
+            if data.get("pnl_usd") is not None
+            else (data.get("pnl") if data.get("pnl") is not None else pos_row.get("pnl_usd"))
+        )
+        close_reason = (
+            data.get("exit_reason")
+            or data.get("close_reason")
+            or pos_row.get("exit_reason")
+            or data.get("reason")
+            or "SERVER_CLOSED"
+        )
+        # Prefer freshly updated DB balance right after close, fallback to live_state equity
+        equity_usd: Optional[float] = None
+        if db_obj is not None and callable(getattr(db_obj, "get_account_state", None)):
+            try:
+                st = db_obj.get_account_state()
+                if isinstance(st, dict) and st.get("balance") is not None:
+                    equity_usd = float(st["balance"])
+            except Exception:
+                pass
+        if equity_usd is None:
+            equity_usd = self._resolve_account_equity_nonblocking(acc)
+
+        close_fn(
+            symbol=symbol,
+            direction=direction or "LONG",
+            close_price=close_price,
+            r_multiple=r_multiple,
+            pips=pips,
+            pnl_usd=pnl_usd,
+            equity_usd=equity_usd,
+            close_reason=close_reason,
+            account_label=account_label,
+            dedup_key=dedup_key,
+        )
+
+    def _emit_events(
+        self,
+        events: Any,
+        account_label: Optional[str] = None,
+        acc: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        """Forward TradeManager events to TelegramController (admin alerts + viewer signal cards)."""
         if not events:
             return 0
         if isinstance(events, dict):
@@ -1423,6 +1605,10 @@ class AutonomousRunner:
                 ok = self._telegram.send_event_alert(ev, account_label=account_label)
                 if ok:
                     sent += 1
+                try:
+                    self._broadcast_viewer_signal_for_event(ev, account_label=account_label, acc=acc)
+                except Exception as exc:
+                    logger.warning("Viewer signal broadcast failed (non-fatal): %s", exc)
         return sent
 
     def fetch_ai_signals(self, force_scan: bool = False) -> Dict[str, Any]:
@@ -2446,7 +2632,7 @@ class AutonomousRunner:
                     acc["telemetry_updated_at_utc"] = tick_iso
                     acc["telemetry_fail_count"] = 0
                     acc["telemetry_backoff_until_monotonic"] = 0.0
-            self._emit_events(raw_events, account_label=lbl)
+            self._emit_events(raw_events, account_label=lbl, acc=acc)
             if isinstance(raw_events, list):
                 events_out.extend(raw_events)
             elif isinstance(raw_events, dict) and isinstance(raw_events.get("events"), list):
@@ -2599,7 +2785,7 @@ class AutonomousRunner:
                 return ([], 0)
             try:
                 ev = tm.process_ai_signals(signals)
-                self._emit_events(ev, account_label=lbl)
+                self._emit_events(ev, account_label=lbl, acc=acc)
                 ev_list: List[Dict[str, Any]] = []
                 if isinstance(ev, list):
                     ev_list = ev

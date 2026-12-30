@@ -31,6 +31,7 @@ GRANULAR_FLAGS = (
     "can_pause",
     "can_close_all",
     "can_view_tech",
+    "can_view_account",
 )
 
 DEFAULT_INVITE_TTL_HOURS = 24.0
@@ -60,6 +61,7 @@ def build_telegram_commands_for_user(user: Optional[Dict[str, Any]]) -> List[Dic
 
     perms = user.get("permissions") if isinstance(user.get("permissions"), dict) else get_effective_permissions(user)
     can_view_tech = bool(perms.get("can_view_tech"))
+    can_view_account = bool(perms.get("can_view_account"))
 
     cmds: List[Dict[str, str]] = [
         {"command": "start", "description": "Приветствие и открытие дашборда"},
@@ -68,12 +70,30 @@ def build_telegram_commands_for_user(user: Optional[Dict[str, Any]]) -> List[Dic
             "description": (
                 "Состояние счетов, мостов и последнего скана"
                 if can_view_tech
-                else "Балансы, эквити, плавающий PnL и статус торговли"
+                else (
+                    "Балансы, эквити, плавающий PnL и статус торговли"
+                    if can_view_account
+                    else "Статус бота и активные сигналы"
+                )
             ),
         },
-        {"command": "positions", "description": "Открытые сделки и плавающий PnL"},
+        {
+            "command": "positions",
+            "description": (
+                "Открытые сделки и плавающий PnL"
+                if can_view_account
+                else "Активные сигналы (вход, SL, TP, результат в R)"
+            ),
+        },
         {"command": "history", "description": "Последние закрытые сделки (/history N)"},
-        {"command": "stats", "description": "Сводная статистика по счетам"},
+        {
+            "command": "stats",
+            "description": (
+                "Сводная статистика по счетам"
+                if can_view_account
+                else "Сводная статистика сигналов"
+            ),
+        },
     ]
 
     if can_view_tech:
@@ -190,6 +210,7 @@ def get_effective_permissions(user: Optional[Dict[str, Any]]) -> Dict[str, bool]
             "can_pause": False,
             "can_close_all": False,
             "can_view_tech": False,
+            "can_view_account": False,
             "can_manage_users": False,
             "can_manage_admins": False,
         }
@@ -201,6 +222,7 @@ def get_effective_permissions(user: Optional[Dict[str, Any]]) -> Dict[str, bool]
             "can_pause": True,
             "can_close_all": True,
             "can_view_tech": True,
+            "can_view_account": True,
             "can_manage_users": True,
             "can_manage_admins": True,
         }
@@ -210,6 +232,7 @@ def get_effective_permissions(user: Optional[Dict[str, Any]]) -> Dict[str, bool]
             "can_pause": True,
             "can_close_all": True,
             "can_view_tech": True,
+            "can_view_account": True,
             "can_manage_users": True,
             "can_manage_admins": False,
         }
@@ -218,12 +241,15 @@ def get_effective_permissions(user: Optional[Dict[str, Any]]) -> Dict[str, bool]
         "can_pause": bool(user.get("can_pause", 0)),
         "can_close_all": bool(user.get("can_close_all", 0)),
         "can_view_tech": bool(user.get("can_view_tech", 0)),
+        "can_view_account": bool(user.get("can_view_account", 0)),
         "can_manage_users": False,
         "can_manage_admins": False,
     }
 
 
 def _row_to_user_dict(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = row.keys()
+    can_view_account = bool(row["can_view_account"]) if "can_view_account" in keys else False
     d: Dict[str, Any] = {
         "user_id": int(row["user_id"]),
         "username": row["username"],
@@ -233,6 +259,7 @@ def _row_to_user_dict(row: sqlite3.Row) -> Dict[str, Any]:
         "can_pause": bool(row["can_pause"]),
         "can_close_all": bool(row["can_close_all"]),
         "can_view_tech": bool(row["can_view_tech"]),
+        "can_view_account": can_view_account,
         "invited_by": int(row["invited_by"]) if row["invited_by"] is not None else None,
         "created_at": str(row["created_at"]),
         "last_seen_at": row["last_seen_at"],
@@ -351,12 +378,21 @@ class UserStore:
                     can_pause INTEGER NOT NULL DEFAULT 0,
                     can_close_all INTEGER NOT NULL DEFAULT 0,
                     can_view_tech INTEGER NOT NULL DEFAULT 0,
+                    can_view_account INTEGER NOT NULL DEFAULT 0,
                     invited_by INTEGER,
                     created_at TEXT NOT NULL,
                     last_seen_at TEXT
                 );
                 """
             )
+            user_cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(users);").fetchall()
+            }
+            if "can_view_account" not in user_cols:
+                conn.execute(
+                    "ALTER TABLE users ADD COLUMN can_view_account INTEGER NOT NULL DEFAULT 0;"
+                )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS invites (
@@ -423,9 +459,9 @@ class UserStore:
                     """
                     INSERT INTO users (
                         user_id, username, first_name, role,
-                        can_invite, can_pause, can_close_all, can_view_tech,
+                        can_invite, can_pause, can_close_all, can_view_tech, can_view_account,
                         invited_by, created_at, last_seen_at
-                    ) VALUES (?, ?, ?, ?, 1, 1, 1, 1, NULL, ?, ?)
+                    ) VALUES (?, ?, ?, ?, 1, 1, 1, 1, 1, NULL, ?, ?)
                     """,
                     (uid, username, first_name, ROLE_SUPER_ADMIN, now_iso, now_iso),
                 )
@@ -440,6 +476,7 @@ class UserStore:
                         can_pause = 1,
                         can_close_all = 1,
                         can_view_tech = 1,
+                        can_view_account = 1,
                         username = ?,
                         first_name = ?
                     WHERE user_id = ?
@@ -947,9 +984,9 @@ class UserStore:
                 """
                 INSERT INTO users (
                     user_id, username, first_name, role,
-                    can_invite, can_pause, can_close_all, can_view_tech,
+                    can_invite, can_pause, can_close_all, can_view_tech, can_view_account,
                     invited_by, created_at, last_seen_at
-                ) VALUES (?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, ?, ?, ?)
                 """,
                 (uid, clean_username, clean_first, ROLE_VIEWER, inv["created_by"], now_iso, now_iso),
             )
@@ -1036,6 +1073,60 @@ class UserStore:
         finally:
             conn.close()
 
+    def update_user_flags(
+        self,
+        actor_id: Union[int, str],
+        target_id: Union[int, str],
+        flags: Dict[str, bool],
+    ) -> Dict[str, Any]:
+        """Atomically update one or more granular flags on a viewer user."""
+        if not isinstance(flags, dict) or not flags:
+            raise ValueError("flags must be a non-empty dict")
+
+        normalized: Dict[str, int] = {}
+        for raw_key, raw_val in flags.items():
+            flag = str(raw_key or "").strip().lower()
+            if flag not in GRANULAR_FLAGS:
+                raise ValueError(f"Unknown flag: {raw_key!r}. Allowed: {', '.join(GRANULAR_FLAGS)}")
+            normalized[flag] = 1 if bool(raw_val) else 0
+
+        aid = parse_telegram_id(actor_id)
+        tid = parse_telegram_id(target_id)
+        if aid is None or tid is None:
+            raise ValueError("Invalid actor_id or target_id")
+
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+            actor_row = conn.execute("SELECT * FROM users WHERE user_id = ?", (aid,)).fetchone()
+            if actor_row is None or str(actor_row["role"]) not in (ROLE_ADMIN, ROLE_SUPER_ADMIN):
+                raise PermissionDeniedError("Только администратор может изменять права пользователей")
+
+            target_row = conn.execute("SELECT * FROM users WHERE user_id = ?", (tid,)).fetchone()
+            if target_row is None:
+                raise NotFoundError(f"Пользователь {tid} не найден")
+
+            target_role = str(target_row["role"])
+            if target_role == ROLE_SUPER_ADMIN:
+                raise PermissionDeniedError("Нельзя изменять права super_admin")
+            if target_role == ROLE_ADMIN:
+                raise PermissionDeniedError("Нельзя изменять флаги администратора (у admin все операционные права активны)")
+
+            assignments = ", ".join(f"{col} = ?" for col in normalized.keys())
+            params = list(normalized.values()) + [tid]
+            conn.execute(f"UPDATE users SET {assignments} WHERE user_id = ?", params)
+            updated = conn.execute("SELECT * FROM users WHERE user_id = ?", (tid,)).fetchone()
+            conn.execute("COMMIT;")
+            return _row_to_user_dict(updated)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
     def set_user_role(
         self,
         actor_id: Union[int, str],
@@ -1073,7 +1164,8 @@ class UserStore:
                         can_invite = 0,
                         can_pause = 0,
                         can_close_all = 0,
-                        can_view_tech = 0
+                        can_view_tech = 0,
+                        can_view_account = 0
                     WHERE user_id = ?
                     """,
                     (role, tid),
@@ -1455,9 +1547,9 @@ class UserStore:
                     """
                     INSERT INTO users (
                         user_id, username, first_name, role,
-                        can_invite, can_pause, can_close_all, can_view_tech,
+                        can_invite, can_pause, can_close_all, can_view_tech, can_view_account,
                         invited_by, created_at, last_seen_at
-                    ) VALUES (?, ?, ?, ?, 0, 0, 0, 0, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, ?, ?, ?)
                     """,
                     (tid, req_row["username"], req_row["first_name"], ROLE_VIEWER, aid, now_iso, now_iso),
                 )
