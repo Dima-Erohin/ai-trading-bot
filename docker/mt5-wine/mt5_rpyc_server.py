@@ -3,9 +3,24 @@ RPyC Classic SlaveService внутри Windows Python (под Wine), 100% сов
 Слушает порт 18812 ТОЛЬКО внутри приватной Docker-сети `kronos-net` (НЕ пробрасывается на хост!).
 """
 
+import datetime
 import os
 from rpyc.core.service import SlaveService
 from rpyc.utils.server import ThreadedServer
+
+
+class MT5SlaveService(SlaveService):
+    """
+    SlaveService с предзагруженным модулем `datetime` в namespace каждой RPyC-сессии.
+    Устраняет `NameError: name 'datetime' is not defined` в `mt5linux==0.1.9` при вызовах
+    `history_deals_get(date_from, date_to)` и аналогичных методов с `datetime`-аргументами.
+    """
+
+    __slots__ = ()
+
+    def on_connect(self, conn):
+        super().on_connect(conn)
+        self.namespace.setdefault("datetime", datetime)
 
 
 def main() -> None:
@@ -17,7 +32,7 @@ def main() -> None:
 
     print(f"[mt5-wine] RPyC Classic SlaveService (mt5linux) listening on {host}:{port}", flush=True)
     server = ThreadedServer(
-        SlaveService,
+        MT5SlaveService,
         hostname=host,
         port=port,
         protocol_config={

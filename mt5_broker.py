@@ -1290,6 +1290,41 @@ class MT5Broker(BaseBroker):
             return round(loss, 2)
         return 0.0
 
+    def _get_server_offset_sec_safe(self) -> int:
+        """Безопасно возвращает смещение сервера MT5 относительно UTC в секундах (best-effort)."""
+        try:
+            return int(self._get_server_offset_sec())
+        except Exception:
+            return int(round(float(getattr(self, "_server_utc_offset_hours", 0.0) or 0.0) * 3600))
+
+    def _history_deals_get_range(
+        self,
+        date_from_utc: Union[datetime, str],
+        date_to_utc: Union[datetime, str],
+    ) -> Any:
+        """
+        Безопасный запрос `history_deals_get(date_from, date_to)` с выравниванием окна
+        под серверное время брокера MT5 (`UTC + server_offset_sec`, без сдвига на 2ч).
+
+        Сначала использует серверные Unix-timestamp (`int`), что исключает зависимость от
+        `datetime` в RPyC-namespace `mt5linux==0.1.9` и от локальной TZ ОС.
+        При `TypeError` (если обёртка/мок требует `datetime`) делает фолбэк на серверные naive `datetime`.
+        """
+        utc_from = _to_utc_dt(date_from_utc)
+        utc_to = _to_utc_dt(date_to_utc)
+        offset_sec = self._get_server_offset_sec_safe()
+        ts_from = int(utc_from.timestamp()) + offset_sec
+        ts_to = int(utc_to.timestamp()) + offset_sec
+        try:
+            return self._mt5.history_deals_get(ts_from, ts_to)
+        except TypeError:
+            dt_from = (utc_from + timedelta(seconds=offset_sec)).replace(tzinfo=None)
+            dt_to = (utc_to + timedelta(seconds=offset_sec)).replace(tzinfo=None)
+            try:
+                return self._mt5.history_deals_get(dt_from, dt_to)
+            except TypeError:
+                return None
+
     def _get_deals_for_order(
         self,
         order_ticket: int,
@@ -1330,12 +1365,10 @@ class MT5Broker(BaseBroker):
                 return matched
 
         ref_now = _to_utc_dt(now)
-        date_from = (ref_now - timedelta(days=7)).replace(tzinfo=None)
-        date_to = (ref_now + timedelta(days=1)).replace(tzinfo=None)
-        try:
-            raw_range = self._mt5.history_deals_get(date_from, date_to)
-        except TypeError:
-            raw_range = None
+        raw_range = self._history_deals_get_range(
+            ref_now - timedelta(days=7),
+            ref_now + timedelta(days=1),
+        )
         return _filter_deals(raw_range, allow_untyped_stub=False)
 
     def _get_deals_for_position(
@@ -1378,12 +1411,10 @@ class MT5Broker(BaseBroker):
                 return matched
 
         ref_now = _to_utc_dt(now)
-        date_from = (ref_now - timedelta(days=30)).replace(tzinfo=None)
-        date_to = (ref_now + timedelta(days=1)).replace(tzinfo=None)
-        try:
-            raw_range = self._mt5.history_deals_get(date_from, date_to)
-        except TypeError:
-            raw_range = None
+        raw_range = self._history_deals_get_range(
+            ref_now - timedelta(days=30),
+            ref_now + timedelta(days=1),
+        )
         return _filter_pos_deals(raw_range, allow_untyped_stub=False)
 
     def _resolve_position_identity_from_result(
@@ -1400,15 +1431,35 @@ class MT5Broker(BaseBroker):
         deal_ticket = int(getattr(result, "deal", 0) or 0)
 
         pos_identifier = 0
-        deals = self._get_deals_for_order(order_ticket, deal_ticket=deal_ticket, now=now)
+        try:
+            deals = self._get_deals_for_order(order_ticket, deal_ticket=deal_ticket, now=now)
+        except Exception as exc:
+            logger.warning(
+                "[MT5Broker] Ошибка post-fill чтения сделок _get_deals_for_order(order=%s, deal=%s): %s. "
+                "Продолжаем определение позиции через positions_get/result.",
+                order_ticket,
+                deal_ticket,
+                exc,
+            )
+            deals = []
         if deals:
             pos_identifier = int(getattr(deals[0], "position_id", 0) or 0)
 
         live_raw = None
-        if broker_symbol:
-            live_raw = self._mt5.positions_get(symbol=broker_symbol)
-        if not live_raw:
-            live_raw = self._mt5.positions_get()
+        try:
+            if broker_symbol:
+                live_raw = self._mt5.positions_get(symbol=broker_symbol)
+            if not live_raw:
+                live_raw = self._mt5.positions_get()
+        except Exception as exc:
+            logger.warning(
+                "[MT5Broker] Ошибка post-fill positions_get(symbol=%s) для order=%s: %s. "
+                "Используем тикет из result.",
+                broker_symbol,
+                order_ticket,
+                exc,
+            )
+            live_raw = None
 
         if live_raw:
             candidates = [
@@ -1432,7 +1483,7 @@ class MT5Broker(BaseBroker):
                 resolved_ident = lp_ident if lp_ident > 0 else (pos_identifier if pos_identifier > 0 else live_ticket)
                 return (live_ticket, resolved_ident)
 
-        fallback_id = pos_identifier if pos_identifier > 0 else order_ticket
+        fallback_id = pos_identifier if pos_identifier > 0 else (order_ticket if order_ticket > 0 else deal_ticket)
         return (fallback_id, fallback_id)
 
     def _resolve_position_ticket_from_deal(self, result: Any) -> int:
@@ -2528,12 +2579,10 @@ class MT5Broker(BaseBroker):
         if not intent_comment:
             return []
 
-        date_from = (now - timedelta(days=7)).replace(tzinfo=None)
-        date_to = (now + timedelta(days=1)).replace(tzinfo=None)
-        try:
-            raw_range = self._mt5.history_deals_get(date_from, date_to)
-        except TypeError:
-            raw_range = None
+        raw_range = self._history_deals_get_range(
+            now - timedelta(days=7),
+            now + timedelta(days=1),
+        )
         if not raw_range:
             return []
 
@@ -3264,21 +3313,48 @@ class MT5Broker(BaseBroker):
                 else:
                     fill_price = float(result.price) if getattr(result, "price", 0.0) > 0 else latest_state["exec_price"]
                     filled_vol = float(getattr(result, "volume", latest_state["vol"]) or latest_state["vol"])
-                    recalc_loss = self._calc_exact_loss_locked(
-                        sym=sym,
-                        sym_info=sym_info,
-                        direction=direction.upper(),
-                        entry_price=fill_price,
-                        sl_price=sl_price,
-                        lot_size=filled_vol,
-                    )
+                    try:
+                        recalc_loss = self._calc_exact_loss_locked(
+                            sym=sym,
+                            sym_info=sym_info,
+                            direction=direction.upper(),
+                            entry_price=fill_price,
+                            sl_price=sl_price,
+                            lot_size=filled_vol,
+                        )
+                    except Exception as post_exc:
+                        logger.warning(
+                            "[MT5Broker] Post-fill пересчёт риска для %s (order=%s) завершился ошибкой: %s. "
+                            "Используем pre-trade risk=%.2f.",
+                            sym,
+                            getattr(result, "order", 0),
+                            post_exc,
+                            latest_state["actual_risk"],
+                        )
+                        recalc_loss = None
                     final_risk_amount = (
                         round(recalc_loss, 2)
                         if (recalc_loss is not None and math.isfinite(recalc_loss) and recalc_loss > 0.0)
                         else latest_state["actual_risk"]
                     )
                     final_risk_pips = max(round(abs(fill_price - sl_price) / _pip_size(ticker), 2), 0.1)
-                    mt5_ticket, mt5_pos_ident = self._resolve_position_identity_from_result(result, broker_symbol=sym, now=now)
+                    try:
+                        mt5_ticket, mt5_pos_ident = self._resolve_position_identity_from_result(
+                            result, broker_symbol=sym, now=now
+                        )
+                    except Exception as post_exc:
+                        fallback_id = int(getattr(result, "order", 0) or 0) or int(getattr(result, "deal", 0) or 0)
+                        logger.warning(
+                            "[MT5Broker] Post-fill _resolve_position_identity_from_result для %s "
+                            "(order=%s, deal=%s) завершился ошибкой: %s. "
+                            "Продолжаем регистрацию ORDER_FILLED с fallback ticket=%s.",
+                            sym,
+                            getattr(result, "order", 0),
+                            getattr(result, "deal", 0),
+                            post_exc,
+                            fallback_id,
+                        )
+                        mt5_ticket, mt5_pos_ident = fallback_id, fallback_id
 
         if ambiguous_reason is not None:
             try:
@@ -4108,7 +4184,18 @@ class MT5Broker(BaseBroker):
                     return res_dict
 
             # Читаем фактический PnL + комиссию + своп из истории сделок MT5 по POSITION_IDENTIFIER
-            deals = self._get_deals_for_position(resolved_ident, fallback_ticket=resolved_ticket, now=now)
+            try:
+                deals = self._get_deals_for_position(resolved_ident, fallback_ticket=resolved_ticket, now=now)
+            except Exception as post_exc:
+                logger.warning(
+                    "[MT5Broker] Post-close чтение истории сделок для позиции #%s (%s, ident=%s) "
+                    "завершилось ошибкой: %s. Используем расчёт PnL по цене закрытия.",
+                    position_id,
+                    sym,
+                    resolved_ident,
+                    post_exc,
+                )
+                deals = []
             if deals:
                 out_deals = [d for d in deals if int(getattr(d, "entry", -1)) in (1, 2)]
                 if out_deals and not was_live:

@@ -86,6 +86,51 @@ def _apply_rpyc_timeout(client: Any, timeout_sec: float) -> None:
         client_cfg["sync_request_timeout"] = float(timeout_sec)
 
 
+def _bootstrap_rpyc_namespace(client: Any) -> bool:
+    """
+    Предзагружает `import datetime` в RPyC-namespace клиента `mt5linux==0.1.9`.
+
+    В `mt5linux==0.1.9` методы вроде `history_deals_get(date_from, date_to)` и
+    `history_orders_get(...)` сериализуют аргументы через `eval(f"mt5.xxx(*{args},**{kwargs})")`,
+    где `repr(datetime(...))` требует наличия `datetime` в namespace сервера.
+    """
+    for attr in ("_MetaTrader5__conn", "conn", "_conn", "_connection", "connection"):
+        conn = getattr(client, attr, None)
+        if conn is None:
+            continue
+        exec_fn = getattr(conn, "execute", None)
+        if callable(exec_fn):
+            try:
+                exec_fn("import datetime")
+                return True
+            except Exception as exc:
+                logger.warning(
+                    "[MT5Bridge] Не удалось выполнить 'import datetime' через %s.execute(): %s",
+                    attr,
+                    exc,
+                )
+                return False
+
+    client_exec = getattr(client, "execute", None)
+    if callable(client_exec):
+        try:
+            client_exec("import datetime")
+            return True
+        except Exception as exc:
+            logger.warning(
+                "[MT5Bridge] Не удалось выполнить 'import datetime' через client.execute(): %s",
+                exc,
+            )
+            return False
+
+    logger.warning(
+        "[MT5Bridge] Не найдено внутреннее RPyC-соединение с execute() у %s — "
+        "'import datetime' не выполнен (возможен NameError при вызовах с datetime).",
+        type(client).__name__,
+    )
+    return False
+
+
 def _close_rpyc_client(client: Any) -> None:
     """Best-effort закрытие внутреннего RPyC-соединения клиента mt5linux без утечки сокетов."""
     if client is None:
@@ -175,6 +220,7 @@ def get_mt5_module(
                     pass
                 client = RemoteMT5(**kwargs)
                 _apply_rpyc_timeout(client, timeout_sec)
+                _bootstrap_rpyc_namespace(client)
                 with _clients_registry_lock:
                     _bridge_clients[key] = client
             return client
