@@ -118,6 +118,7 @@ class AccountProfile:
     password: Optional[str] = None
     server: Optional[str] = None
     feed_group: Optional[str] = None
+    commission_enabled: bool = True
 
 
 def build_dual_demo_profiles(broker_type: str = "mt5") -> List[AccountProfile]:
@@ -132,6 +133,12 @@ def build_dual_demo_profiles(broker_type: str = "mt5") -> List[AccountProfile]:
     def _opt_int(env_key: str) -> Optional[int]:
         raw = os.getenv(env_key, "").strip()
         return int(raw) if raw.isdigit() else None
+
+    def _opt_bool(env_key: str, default: bool = True) -> bool:
+        raw = os.getenv(env_key, "").strip().lower()
+        if not raw:
+            return default
+        return raw not in ("0", "false", "no", "off")
 
     r1 = float(os.getenv("RISK_PCT_1", "1.0") or "1.0")
     r2 = float(os.getenv("RISK_PCT_2", "2.0") or "2.0")
@@ -150,6 +157,7 @@ def build_dual_demo_profiles(broker_type: str = "mt5") -> List[AccountProfile]:
         password=os.getenv("MT5_PASSWORD_1PCT", "").strip() or None,
         server=os.getenv("MT5_SERVER_1PCT", "").strip() or None,
         feed_group=os.getenv("MT5_FEED_GROUP_1PCT", "").strip() or None,
+        commission_enabled=_opt_bool("COMMISSION_ENABLED_1PCT", True),
     )
     p2 = AccountProfile(
         name="demo_2pct",
@@ -165,6 +173,7 @@ def build_dual_demo_profiles(broker_type: str = "mt5") -> List[AccountProfile]:
         password=os.getenv("MT5_PASSWORD_2PCT", "").strip() or None,
         server=os.getenv("MT5_SERVER_2PCT", "").strip() or None,
         feed_group=os.getenv("MT5_FEED_GROUP_2PCT", "").strip() or None,
+        commission_enabled=_opt_bool("COMMISSION_ENABLED_2PCT", True),
     )
     return [p1, p2]
 
@@ -547,6 +556,7 @@ class AutonomousRunner:
         self._last_daily_report_date_utc: Optional[str] = None
         self._last_scan_summary: Optional[Dict[str, Any]] = None
         self._skipped_scan_slots_logged: set = set()
+        self._paused_scan_slots_logged: set = set()
         self._last_modal_symbols_loaded: int = 0
         self._tick_state_lock = threading.RLock()
         self._tick_executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
@@ -608,6 +618,7 @@ class AutonomousRunner:
                 risk_per_trade_pct=prof.risk_per_trade_pct,
                 max_total_open_risk_pct=prof.max_total_open_risk_pct,
                 daily_max_loss_pct=prof.daily_max_loss_pct,
+                commission_enabled=bool(getattr(prof, "commission_enabled", True)),
             )
 
         if self.broker_type == "mt5":
@@ -624,6 +635,7 @@ class AutonomousRunner:
                 bridge_host=prof.bridge_host,
                 bridge_port=prof.bridge_port,
                 dual_demo=(self.dual_demo or is_multi),
+                commission_enabled=bool(getattr(prof, "commission_enabled", True)),
             )
         else:
             from broker import PaperBroker
@@ -756,6 +768,7 @@ class AutonomousRunner:
                         risk_per_trade_pct=prof.risk_per_trade_pct,
                         max_total_open_risk_pct=prof.max_total_open_risk_pct,
                         daily_max_loss_pct=prof.daily_max_loss_pct,
+                        commission_enabled=bool(getattr(prof, "commission_enabled", True)),
                     )
                     acc_db, acc_broker, acc_rm, acc_tm = self._build_profile_components(
                         prof=prof,
@@ -945,6 +958,40 @@ class AutonomousRunner:
             if self._get_profile_last_scan_slot(acc) != slot_key:
                 pending.append(acc)
         return pending
+
+    def _is_runtime_paused(self, acc: Dict[str, Any]) -> bool:
+        """
+        Проверяет (без RPyC-вызовов), находится ли профиль на паузе (/pause или Kill-Switch):
+        1) TradeManager._manual_paused / is_paused
+        2) SQLite account_state.is_paused
+        """
+        tm = acc.get("trade_manager")
+        if tm is not None:
+            raw_manual = getattr(tm, "_manual_paused", None)
+            if isinstance(raw_manual, bool) and raw_manual:
+                return True
+            raw_tm_paused = getattr(tm, "is_paused", None)
+            if isinstance(raw_tm_paused, bool) and raw_tm_paused:
+                return True
+            if callable(raw_tm_paused) and not type(raw_tm_paused).__module__.startswith("unittest.mock"):
+                try:
+                    res = raw_tm_paused()
+                    if isinstance(res, bool) and res:
+                        return True
+                except Exception:
+                    pass
+
+        db = acc.get("db")
+        if db is not None and callable(getattr(db, "get_account_state", None)):
+            try:
+                st = db.get_account_state()
+                if isinstance(st, dict):
+                    val = st.get("is_paused")
+                    if isinstance(val, (bool, int)) and bool(val):
+                        return True
+            except Exception as exc:
+                logger.debug("Could not read is_paused from DB [%s]: %s", acc.get("name"), exc)
+        return False
 
     def _all_runtimes_completed_slot(self, slot_key: str) -> bool:
         if not self._account_runtimes:
@@ -2900,7 +2947,59 @@ class AutonomousRunner:
                 "partial_failure": False,
             }
 
-        feed_groups = self._build_feed_groups(pending_runtimes)
+        paused_runtimes = [acc for acc in pending_runtimes if self._is_runtime_paused(acc)]
+        active_runtimes = [acc for acc in pending_runtimes if not self._is_runtime_paused(acc)]
+
+        if not active_runtimes:
+            paused_names = tuple(
+                str(a.get("name") or f"account_{idx + 1}")
+                for idx, a in enumerate(paused_runtimes)
+            )
+            log_key = ("all", slot_key, paused_names)
+            if log_key not in self._paused_scan_slots_logged:
+                if len(self._paused_scan_slots_logged) > 64:
+                    self._paused_scan_slots_logged.clear()
+                self._paused_scan_slots_logged.add(log_key)
+                logger.info(
+                    "[Scan] Slot %s skipped: all active profiles are paused (%s) — 0 OHLCV, 0 Modal calls",
+                    slot_key or "manual",
+                    ", ".join(paused_names),
+                )
+            return {
+                "scan": {"signals": [], "status": "skipped_paused"},
+                "events": [],
+                "groups": {},
+                "slot_key": slot_key,
+                "completed_groups": [],
+                "failed_groups": {},
+                "paused_profiles": list(paused_names),
+                "skipped_paused": True,
+                "partial_failure": False,
+            }
+
+        # Сброс антиспам-кэша для данного слота, если хотя бы один профиль активен (например, после /resume)
+        self._paused_scan_slots_logged = {
+            k for k in self._paused_scan_slots_logged
+            if not (len(k) >= 2 and k[0] == "all" and k[1] == slot_key)
+        }
+        if paused_runtimes:
+            paused_names = tuple(
+                str(a.get("name") or f"account_{idx + 1}")
+                for idx, a in enumerate(paused_runtimes)
+            )
+            partial_log_key = ("partial", slot_key, paused_names)
+            if partial_log_key not in self._paused_scan_slots_logged:
+                if len(self._paused_scan_slots_logged) > 64:
+                    self._paused_scan_slots_logged.clear()
+                self._paused_scan_slots_logged.add(partial_log_key)
+                logger.info(
+                    "[Scan] Slot %s: skipping paused profile(s) (%s); scanning active profile(s) (%s)",
+                    slot_key or "manual",
+                    ", ".join(paused_names),
+                    ", ".join(str(a.get("name") or "") for a in active_runtimes),
+                )
+
+        feed_groups = self._build_feed_groups(active_runtimes)
         logger.info(
             "[Scan] Старт AI-скана (slot=%s, grouped=%s, groups=%d: %s)",
             slot_key or "manual",
@@ -3404,7 +3503,9 @@ class AutonomousRunner:
         """Выполняет плановый AI-скан в отдельном потоке, не замораживая 60s тик сопровождения."""
         try:
             res = self.run_scan(force_scan=False, slot_key=slot)
-            if isinstance(res, dict) and res.get("partial_failure"):
+            if isinstance(res, dict) and res.get("skipped_paused"):
+                pass
+            elif isinstance(res, dict) and res.get("partial_failure"):
                 self._last_scan_fail_at = time.monotonic()
                 logger.warning(
                     "Scheduled AI scan for slot %s UTC partially failed (completed=%s, failed=%s); "
@@ -3514,7 +3615,10 @@ class AutonomousRunner:
                     trigger, slot = self.scheduler.should_trigger(now_scan_utc)
                     in_retry_cooldown = (time.monotonic() - self._last_scan_fail_at) < self._scan_retry_cooldown_sec
                     if trigger and not in_retry_cooldown:
-                        if self._scan_lock.acquire(blocking=False):
+                        pending_for_slot = self._get_pending_runtimes_for_slot(slot)
+                        if pending_for_slot and all(self._is_runtime_paused(acc) for acc in pending_for_slot):
+                            self.run_scan(force_scan=False, slot_key=slot)
+                        elif self._scan_lock.acquire(blocking=False):
                             logger.info("Scheduled AI scan triggered for slot %s UTC (background thread)", slot)
                             self._scan_thread = threading.Thread(
                                 target=self._run_scheduled_scan_bg,

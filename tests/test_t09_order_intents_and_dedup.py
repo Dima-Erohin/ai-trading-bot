@@ -188,7 +188,7 @@ def _make_broker(monkeypatch, tmp_path, fake_mt5, db_name="t09.db"):
     monkeypatch.setattr(mt5_broker, "get_mt5_module", lambda **kwargs: fake_mt5)
     monkeypatch.setattr(mt5_broker, "is_mt5_bridge_mode", lambda **kwargs: False)
     monkeypatch.setattr(mt5_broker.time, "sleep", lambda *_: None)
-    broker = MT5Broker(db=db, magic_number=20261209, max_order_retries=3)
+    broker = MT5Broker(db=db, magic_number=20261209, max_order_retries=3, commission_enabled=False)
     return db, broker
 
 
@@ -265,8 +265,8 @@ def test_ambiguous_send_reconciles_before_retry(monkeypatch, tmp_path, case_name
     # Сервер ещё не показал позицию -> UNKNOWN intent сохраняется и блокирует повторный вход!
     db.close()
     db2 = TradeDatabase(db_path=str(tmp_path / f"{case_name}.db"), initial_balance=10000.0)
-    broker2 = MT5Broker(db=db2, magic_number=20261209, max_order_retries=3)
-    rm2 = RiskManager(risk_per_trade_pct=1.0, max_open_positions=3, max_per_currency=2)
+    broker2 = MT5Broker(db=db2, magic_number=20261209, max_order_retries=3, commission_enabled=False)
+    rm2 = RiskManager(risk_per_trade_pct=1.0, max_open_positions=3, max_per_currency=2, commission_enabled=False)
     tm2 = TradeManager(broker=broker2, risk_manager=rm2)
 
     # После рестарта intent всё ещё UNKNOWN

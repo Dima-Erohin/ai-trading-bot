@@ -188,11 +188,13 @@ class MT5Broker(BaseBroker):
         bridge_host: Optional[str] = None,
         bridge_port: Optional[int] = None,
         dual_demo: bool = False,
+        commission_enabled: bool = True,
     ):
         self.bridge_host = bridge_host
         self.bridge_port = bridge_port
         self.allow_live = bool(allow_live)
         self.dual_demo = bool(dual_demo) or is_dual_demo_env_enabled()
+        self.commission_enabled = bool(commission_enabled)
 
         # Немедленная проверка двухключевой защиты Live и безусловного запрета Live в Dual-Demo
         validate_live_trading_guard(allow_live=self.allow_live, dual_demo=self.dual_demo)
@@ -959,6 +961,154 @@ class MT5Broker(BaseBroker):
                     f"требуется {margin_req:.2f}, свободно {float(acc.margin_free):.2f}"
                 )
 
+    def _get_commission_per_lot_usd(self, symbol: str) -> float:
+        """Возвращает round-trip комиссию за 1.00 лот (USD) с учётом флага профиля commission_enabled."""
+        return config.get_round_trip_commission_per_lot_usd(
+            symbol,
+            enabled=bool(getattr(self, "commission_enabled", True)),
+        )
+
+    def _fit_volume_to_risk_budget_locked(
+        self,
+        *,
+        sym: str,
+        sym_info: Any,
+        direction: str,
+        exec_price: float,
+        sl_price: float,
+        max_vol: float,
+        risk_budget: float,
+        order_kind: str = "MARKET",
+    ) -> Tuple[float, float, float, float]:
+        """
+        Проверяет суммарный денежный риск (exact_price_loss + abs(vol) * comm_per_lot) против risk_budget
+        и при превышении безопасно масштабирует объём ВНИЗ по volume_step (без округления вверх сверх бюджета).
+        Возвращает (validated_vol, total_risk, price_loss, est_commission).
+        """
+        comm_per_lot = self._get_commission_per_lot_usd(sym)
+        candidate_vol = float(max_vol)
+        price_loss = self._calc_exact_loss_locked(
+            sym=sym,
+            sym_info=sym_info,
+            direction=direction,
+            entry_price=exec_price,
+            sl_price=sl_price,
+            lot_size=candidate_vol,
+        )
+        if price_loss is None or not math.isfinite(price_loss) or price_loss <= 0.0:
+            raise _OrderPrecheckRejected(
+                f"Не удалось достоверно рассчитать фактический денежный риск для {sym} по цене {exec_price}"
+            )
+
+        est_comm = abs(candidate_vol) * comm_per_lot
+        actual_total_risk = price_loss + est_comm
+
+        budget = float(risk_budget)
+        if math.isfinite(budget) and budget > 0.0 and actual_total_risk > budget + 1e-6:
+            price_loss_per_lot = self._calc_exact_loss_locked(
+                sym=sym,
+                sym_info=sym_info,
+                direction=direction,
+                entry_price=exec_price,
+                sl_price=sl_price,
+                lot_size=1.0,
+            )
+            if price_loss_per_lot is None or not math.isfinite(price_loss_per_lot) or price_loss_per_lot <= 0.0:
+                raise _OrderPrecheckRejected(
+                    f"Не удалось рассчитать loss_per_lot для пересчёта лота {sym} по цене {exec_price}"
+                )
+            total_loss_per_lot = price_loss_per_lot + comm_per_lot
+
+            vmin = float(getattr(sym_info, "volume_min", 0.01) or 0.01)
+            vmax = float(getattr(sym_info, "volume_max", 100.0) or 100.0)
+            vstep = float(getattr(sym_info, "volume_step", 0.01) or 0.01)
+            safe_step = vstep if (math.isfinite(vstep) and vstep > 0.0) else 0.01
+            decimals = max(0, len(f"{safe_step:.8f}".rstrip("0").split(".")[-1]))
+
+            raw_lot = budget / total_loss_per_lot
+            if raw_lot < vmin - 1e-12:
+                vmin_price_loss = self._calc_exact_loss_locked(
+                    sym=sym,
+                    sym_info=sym_info,
+                    direction=direction,
+                    entry_price=exec_price,
+                    sl_price=sl_price,
+                    lot_size=vmin,
+                )
+                vmin_comm = abs(vmin) * comm_per_lot
+                vmin_total_risk = (
+                    (vmin_price_loss + vmin_comm)
+                    if (vmin_price_loss is not None and math.isfinite(vmin_price_loss) and vmin_price_loss > 0.0)
+                    else None
+                )
+                if vmin_total_risk is None or vmin_total_risk > budget + 1e-6:
+                    raise _OrderPrecheckRejected(
+                        f"Фактический риск {sym} при цене {exec_price} превышает бюджет {budget:.2f} "
+                        f"даже при минимальном лоте {vmin} "
+                        f"(price_loss={vmin_price_loss}, est_comm={vmin_comm:.2f}, total={vmin_total_risk})"
+                    )
+                candidate_vol = vmin
+                price_loss = float(vmin_price_loss)
+                est_comm = vmin_comm
+                actual_total_risk = float(vmin_total_risk)
+            else:
+                clamped = min(raw_lot, candidate_vol, vmax)
+                steps = math.floor(((clamped - vmin) + 1e-12) / safe_step)
+                candidate_vol = round(max(vmin, min(vmin + max(0, steps) * safe_step, candidate_vol, vmax)), decimals)
+                price_loss = self._calc_exact_loss_locked(
+                    sym=sym,
+                    sym_info=sym_info,
+                    direction=direction,
+                    entry_price=exec_price,
+                    sl_price=sl_price,
+                    lot_size=candidate_vol,
+                )
+                if price_loss is None or not math.isfinite(price_loss) or price_loss <= 0.0:
+                    raise _OrderPrecheckRejected(
+                        f"Повторная проверка убытка для {sym} ({candidate_vol} lot) вернула невалидное значение"
+                    )
+                est_comm = abs(candidate_vol) * comm_per_lot
+                actual_total_risk = price_loss + est_comm
+                while actual_total_risk > budget + 1e-6:
+                    next_vol = round(candidate_vol - safe_step, decimals)
+                    if next_vol < vmin - 1e-12:
+                        raise _OrderPrecheckRejected(
+                            f"Фактический риск {sym} (price_loss={price_loss:.2f} + est_comm={est_comm:.2f} = "
+                            f"{actual_total_risk:.2f}) превышает бюджет ({budget:.2f}) даже при минимальном лоте {vmin}"
+                        )
+                    candidate_vol = next_vol
+                    price_loss = self._calc_exact_loss_locked(
+                        sym=sym,
+                        sym_info=sym_info,
+                        direction=direction,
+                        entry_price=exec_price,
+                        sl_price=sl_price,
+                        lot_size=candidate_vol,
+                    )
+                    if price_loss is None or not math.isfinite(price_loss) or price_loss <= 0.0:
+                        raise _OrderPrecheckRejected(
+                            f"Повторная проверка убытка для {sym} ({candidate_vol} lot) вернула невалидное значение"
+                        )
+                    est_comm = abs(candidate_vol) * comm_per_lot
+                    actual_total_risk = price_loss + est_comm
+
+        if comm_per_lot > 0.0:
+            budget_part = f" <= budget=${budget:.2f}" if (math.isfinite(budget) and budget > 0.0) else ""
+            logger.info(
+                "[MT5Broker] Pre-send ревалидация %s %s (%s): vol=%.2f | "
+                "price_loss=$%.2f + est_comm=$%.2f = $%.2f%s",
+                order_kind,
+                sym,
+                direction,
+                candidate_vol,
+                price_loss,
+                est_comm,
+                actual_total_risk,
+                budget_part,
+            )
+
+        return candidate_vol, actual_total_risk, float(price_loss), float(est_comm)
+
     def _revalidate_market_attempt_locked(
         self,
         sym: str,
@@ -1072,96 +1222,17 @@ class MT5Broker(BaseBroker):
                             f"ratio={drift_ratio:.4f} > {max_drift_ratio:.2f})"
                         )
 
-        # 2. Точный расчёт фактического денежного риска по новой живой цене открытия
-        candidate_vol = float(max_vol)
-        actual_loss = self._calc_exact_loss_locked(
+        # 2. Точный расчёт фактического денежного риска (SL + round-trip комиссия) по новой живой цене открытия
+        candidate_vol, actual_loss, _, _ = self._fit_volume_to_risk_budget_locked(
             sym=sym,
             sym_info=sym_info,
             direction=direction,
-            entry_price=exec_price,
+            exec_price=exec_price,
             sl_price=sl_price,
-            lot_size=candidate_vol,
+            max_vol=float(max_vol),
+            risk_budget=float(risk_budget),
+            order_kind="MARKET",
         )
-        if actual_loss is None or not math.isfinite(actual_loss) or actual_loss <= 0.0:
-            raise _OrderPrecheckRejected(
-                f"Не удалось достоверно рассчитать фактический денежный риск для {sym} по цене {exec_price}"
-            )
-
-        budget = float(risk_budget)
-        if math.isfinite(budget) and budget > 0.0 and actual_loss > budget + 1e-6:
-            # Безопасно уменьшаем объём вниз по volume_step до укладывания в бюджет риска
-            loss_per_lot = self._calc_exact_loss_locked(
-                sym=sym,
-                sym_info=sym_info,
-                direction=direction,
-                entry_price=exec_price,
-                sl_price=sl_price,
-                lot_size=1.0,
-            )
-            if loss_per_lot is None or not math.isfinite(loss_per_lot) or loss_per_lot <= 0.0:
-                raise _OrderPrecheckRejected(
-                    f"Не удалось рассчитать loss_per_lot для пересчёта лота {sym} по цене {exec_price}"
-                )
-
-            vmin = float(getattr(sym_info, "volume_min", 0.01) or 0.01)
-            vmax = float(getattr(sym_info, "volume_max", 100.0) or 100.0)
-            vstep = float(getattr(sym_info, "volume_step", 0.01) or 0.01)
-            safe_step = vstep if (math.isfinite(vstep) and vstep > 0.0) else 0.01
-            decimals = max(0, len(f"{safe_step:.8f}".rstrip("0").split(".")[-1]))
-
-            raw_lot = budget / loss_per_lot
-            if raw_lot < vmin - 1e-12:
-                vmin_loss = self._calc_exact_loss_locked(
-                    sym=sym,
-                    sym_info=sym_info,
-                    direction=direction,
-                    entry_price=exec_price,
-                    sl_price=sl_price,
-                    lot_size=vmin,
-                )
-                if vmin_loss is None or not math.isfinite(vmin_loss) or vmin_loss > budget + 1e-6:
-                    raise _OrderPrecheckRejected(
-                        f"Фактический риск {sym} при живой цене {exec_price} превышает бюджет {budget:.2f} "
-                        f"даже при минимальном лоте {vmin} (риск={vmin_loss})"
-                    )
-                candidate_vol = vmin
-                actual_loss = vmin_loss
-            else:
-                clamped = min(raw_lot, candidate_vol, vmax)
-                steps = math.floor(((clamped - vmin) + 1e-12) / safe_step)
-                candidate_vol = round(max(vmin, min(vmin + max(0, steps) * safe_step, candidate_vol, vmax)), decimals)
-                actual_loss = self._calc_exact_loss_locked(
-                    sym=sym,
-                    sym_info=sym_info,
-                    direction=direction,
-                    entry_price=exec_price,
-                    sl_price=sl_price,
-                    lot_size=candidate_vol,
-                )
-                if actual_loss is None or not math.isfinite(actual_loss) or actual_loss <= 0.0:
-                    raise _OrderPrecheckRejected(
-                        f"Повторная проверка убытка для {sym} ({candidate_vol} lot) вернула невалидное значение"
-                    )
-                while actual_loss > budget + 1e-6:
-                    next_vol = round(candidate_vol - safe_step, decimals)
-                    if next_vol < vmin - 1e-12:
-                        raise _OrderPrecheckRejected(
-                            f"Фактический риск {sym} ({actual_loss:.2f}) превышает бюджет ({budget:.2f}) "
-                            f"даже при минимальном лоте {vmin}"
-                        )
-                    candidate_vol = next_vol
-                    actual_loss = self._calc_exact_loss_locked(
-                        sym=sym,
-                        sym_info=sym_info,
-                        direction=direction,
-                        entry_price=exec_price,
-                        sl_price=sl_price,
-                        lot_size=candidate_vol,
-                    )
-                    if actual_loss is None or not math.isfinite(actual_loss) or actual_loss <= 0.0:
-                        raise _OrderPrecheckRejected(
-                            f"Повторная проверка убытка для {sym} ({candidate_vol} lot) вернула невалидное значение"
-                        )
 
         # 3. Финальная проверка геометрии и свободной маржи для итогового объёма candidate_vol
         try:
@@ -1287,7 +1358,8 @@ class MT5Broker(BaseBroker):
             lot_size=float(volume),
         )
         if loss is not None and math.isfinite(loss) and loss > 0.0:
-            return round(loss, 2)
+            est_comm = abs(float(volume)) * self._get_commission_per_lot_usd(broker_symbol)
+            return round(loss + est_comm, 2)
         return 0.0
 
     def _get_server_offset_sec_safe(self) -> int:
@@ -3332,8 +3404,10 @@ class MT5Broker(BaseBroker):
                             latest_state["actual_risk"],
                         )
                         recalc_loss = None
+                    comm_per_lot = self._get_commission_per_lot_usd(sym)
+                    est_comm_filled = abs(filled_vol) * comm_per_lot
                     final_risk_amount = (
-                        round(recalc_loss, 2)
+                        round(recalc_loss + est_comm_filled, 2)
                         if (recalc_loss is not None and math.isfinite(recalc_loss) and recalc_loss > 0.0)
                         else latest_state["actual_risk"]
                     )
@@ -3387,6 +3461,7 @@ class MT5Broker(BaseBroker):
         expected_exec_price = float(latest_state["exec_price"])
         slippage_pips = _compute_slippage_pips(direction, expected_exec_price, fill_price, pip_sz)
         actual_risk_usd = round(float(final_risk_amount), 2)
+        est_comm_usd = round(abs(float(filled_vol)) * self._get_commission_per_lot_usd(sym), 2)
 
         full_meta = dict(meta or {})
         full_meta.update({
@@ -3399,6 +3474,7 @@ class MT5Broker(BaseBroker):
             "partial_fill": bool(result.retcode == getattr(self._mt5, "TRADE_RETCODE_DONE_PARTIAL", 10010)),
             "planned_risk_usd": planned_risk_usd,
             "actual_risk_usd": actual_risk_usd,
+            "estimated_commission_usd": est_comm_usd,
             "actual_spread_pips": actual_spread_pips,
             "signal_spread_pips": float(spread_pips),
             "slippage_pips": slippage_pips,
@@ -3535,11 +3611,14 @@ class MT5Broker(BaseBroker):
                 raise RuntimeError(f"Нет symbol_info/tick MT5 для {sym}")
 
             digits = int(sym_info.digits)
-            vol = self._normalize_volume(sym_info, lot_size)
+            initial_vol = self._normalize_volume(sym_info, lot_size)
+            vol = initial_vol
             lim_price = _round_to_tick(float(limit_price), sym_info)
             sl_price = _round_to_tick(float(stop_loss), sym_info)
             tp_price = _round_to_tick(float(take_profit), sym_info)
             pip_sz = _pip_size(ticker)
+            risk_budget = float(risk_amount)
+            actual_limit_risk = round(risk_budget, 2)
 
             intent_id, intent_comment = self._make_intent_id_and_comment("LIMIT")
             intent_meta: Dict[str, Any] = {
@@ -3550,6 +3629,8 @@ class MT5Broker(BaseBroker):
                 "stop_loss": sl_price,
                 "take_profit": tp_price,
                 "lot_size": vol,
+                "risk_amount": actual_limit_risk,
+                "planned_risk_usd": round(risk_budget, 2),
                 "risk_pips": float(risk_pips),
                 "spread_pips": float(spread_pips),
                 "expires_at_utc": exp_utc.isoformat(),
@@ -3561,7 +3642,7 @@ class MT5Broker(BaseBroker):
                 direction=direction.upper(),
                 order_kind="LIMIT",
                 status="PREPARED",
-                reserved_risk=float(risk_amount),
+                reserved_risk=float(risk_budget),
                 comment=intent_comment,
                 created_at=now,
                 meta=intent_meta,
@@ -3570,6 +3651,7 @@ class MT5Broker(BaseBroker):
             latest_limit_tick: Dict[str, float] = {"bid": float(tick.bid), "ask": float(tick.ask)}
 
             def _validate_limit_live_tick(cur_tick: Any) -> Tuple[float, float]:
+                nonlocal vol, actual_limit_risk
                 if cur_tick is None:
                     raise _OrderPrecheckRejected(f"Нет живой котировки MT5 для лимитного ордера {sym}")
                 cur_bid = float(getattr(cur_tick, "bid", 0.0) or 0.0)
@@ -3582,6 +3664,31 @@ class MT5Broker(BaseBroker):
                     raise _OrderPrecheckRejected(f"BUY LIMIT {sym} ({lim_price}) >= текущего Ask ({cur_ask})")
                 if (not is_long) and lim_price <= cur_bid:
                     raise _OrderPrecheckRejected(f"SELL LIMIT {sym} ({lim_price}) <= текущего Bid ({cur_bid})")
+
+                # Pre-send проверка суммарного риска (SL + round-trip комиссия) с масштабированием объёма вниз
+                probe_price_loss = self._calc_exact_loss_locked(
+                    sym=sym,
+                    sym_info=sym_info,
+                    direction=direction.upper(),
+                    entry_price=lim_price,
+                    sl_price=sl_price,
+                    lot_size=initial_vol,
+                )
+                if probe_price_loss is not None and math.isfinite(probe_price_loss) and probe_price_loss > 0.0:
+                    fitted_vol, fitted_risk, _, _ = self._fit_volume_to_risk_budget_locked(
+                        sym=sym,
+                        sym_info=sym_info,
+                        direction=direction.upper(),
+                        exec_price=lim_price,
+                        sl_price=sl_price,
+                        max_vol=initial_vol,
+                        risk_budget=risk_budget,
+                        order_kind="LIMIT",
+                    )
+                    vol = fitted_vol
+                    actual_limit_risk = round(fitted_risk, 2)
+                    intent_meta["lot_size"] = vol
+                    intent_meta["risk_amount"] = actual_limit_risk
 
                 try:
                     self._validate_stops_and_margin(
@@ -3652,10 +3759,23 @@ class MT5Broker(BaseBroker):
             def _refresh_limit_request(req_to_update: Dict[str, Any]) -> Dict[str, Any]:
                 fresh_tick = self._mt5.symbol_info_tick(sym)
                 _validate_limit_live_tick(fresh_tick)
-                self.db.update_order_intent(intent_id, updated_at=now, meta=intent_meta)
-                return dict(req_to_update)
+                self.db.update_order_intent(
+                    intent_id,
+                    reserved_risk=float(actual_limit_risk),
+                    updated_at=now,
+                    meta=intent_meta,
+                )
+                updated = dict(req_to_update)
+                updated["volume"] = vol
+                return updated
 
-            self.db.update_order_intent(intent_id, status="SUBMITTED", updated_at=now, meta=intent_meta)
+            self.db.update_order_intent(
+                intent_id,
+                status="SUBMITTED",
+                reserved_risk=float(actual_limit_risk),
+                updated_at=now,
+                meta=intent_meta,
+            )
             placed_codes = (
                 self._mt5.TRADE_RETCODE_DONE,
                 getattr(self._mt5, "TRADE_RETCODE_PLACED", 10008),
@@ -3716,12 +3836,15 @@ class MT5Broker(BaseBroker):
             )
 
         placed_spread_pips = round(max(0.0, latest_limit_tick["ask"] - latest_limit_tick["bid"]) / pip_sz, 4)
+        est_limit_comm_usd = round(abs(float(vol)) * self._get_commission_per_lot_usd(sym), 2)
         full_meta = dict(meta or {})
         full_meta.update({
             "mt5_order_ticket": mt5_order_ticket,
             "broker_symbol": sym,
             "intent_id": intent_id,
             "planned_risk_usd": round(float(risk_amount), 2),
+            "actual_risk_usd": round(float(actual_limit_risk), 2),
+            "estimated_commission_usd": est_limit_comm_usd,
             "placed_spread_pips": placed_spread_pips,
         })
 
@@ -3736,7 +3859,7 @@ class MT5Broker(BaseBroker):
                 stop_loss=sl_price,
                 take_profit=tp_price,
                 lot_size=vol,
-                risk_amount=risk_amount,
+                risk_amount=actual_limit_risk,
                 risk_pips=risk_pips,
                 spread_pips=spread_pips,
                 created_at_utc=now,

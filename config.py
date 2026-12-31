@@ -1,3 +1,4 @@
+import math
 import os
 import threading
 from pathlib import Path
@@ -174,6 +175,14 @@ MAX_CONSECUTIVE_LOSSES = 3       # Kill-Switch по серии стопов по
 MIN_SL_PIPS = 3.0                # Минимальный допустимый SL (защита от 50-лотового входа на микро-SL)
 MAX_LOT_RISK_OVERSHOOT = 1.35    # Макс. допустимое превышение риска из-за volume_min (иначе отказ)
 
+# Round-trip комиссия Raw/Razor-счёта (USD за 1.00 стандартный лот) по классам активов; 0.0 = отключено
+_ENV_COMM_FX = os.getenv("COMMISSION_PER_LOT_FX_USD", "").strip()
+COMMISSION_PER_LOT_FX_USD = float(_ENV_COMM_FX) if _ENV_COMM_FX else 7.0
+_ENV_COMM_METAL = os.getenv("COMMISSION_PER_LOT_METAL_USD", "").strip()
+COMMISSION_PER_LOT_METAL_USD = float(_ENV_COMM_METAL) if _ENV_COMM_METAL else 7.0
+_ENV_COMM_INDEX = os.getenv("COMMISSION_PER_LOT_INDEX_USD", "").strip()
+COMMISSION_PER_LOT_INDEX_USD = float(_ENV_COMM_INDEX) if _ENV_COMM_INDEX else 0.0
+
 LIMIT_ORDER_TTL_HOURS = 4.0      # Срок жизни отложенной лимитки WAIT_PULLBACK (торговые часы)
 LIMIT_CANCEL_PROGRESS_PCT = 0.50 # Отмена неисполненной лимитки, если цена прошла >50% к TP
 BREAKEVEN_TRIGGER_R = 1.0        # Перевод SL в безубыток при достижении +1.0 R
@@ -220,6 +229,38 @@ LIVE_TELEMETRY_IDLE_SEC = float(os.getenv("LIVE_TELEMETRY_IDLE_SEC", "20.0") or 
 DAILY_REPORT_UTC_HOUR = int(os.getenv("DAILY_REPORT_UTC_HOUR", "21") or "21")
 DASHBOARD_URL = os.getenv("DASHBOARD_URL", "").strip()
 HEALTHCHECKS_PING_URL = os.getenv("HEALTHCHECKS_PING_URL", "").strip()
+
+
+def get_round_trip_commission_per_lot_usd(symbol: str, enabled: bool = True) -> float:
+    """
+    Возвращает round-trip комиссию Raw/Razor-счёта (USD за 1.00 стандартный лот) по классу актива:
+    - FOREX_MAJOR / FOREX_EXOTIC / FOREX_CROSS -> COMMISSION_PER_LOT_FX_USD
+    - METAL -> COMMISSION_PER_LOT_METAL_USD
+    - INDEX -> COMMISSION_PER_LOT_INDEX_USD
+    - неизвестный класс, пустой тикер, enabled=False или отрицательное значение -> 0.0
+    """
+    if not enabled or not symbol or not isinstance(symbol, str) or not symbol.strip():
+        return 0.0
+
+    from market_regime import classify_asset_class
+
+    asset_class = classify_asset_class(symbol)
+    if asset_class in ("FOREX_MAJOR", "FOREX_EXOTIC", "FOREX_CROSS"):
+        raw_rate = COMMISSION_PER_LOT_FX_USD
+    elif asset_class == "METAL":
+        raw_rate = COMMISSION_PER_LOT_METAL_USD
+    elif asset_class == "INDEX":
+        raw_rate = COMMISSION_PER_LOT_INDEX_USD
+    else:
+        return 0.0
+
+    try:
+        rate = float(raw_rate)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(rate) or rate <= 0.0:
+        return 0.0
+    return rate
 
 
 def get_active_trading_universe(include_metals_and_indices: bool = True) -> list:

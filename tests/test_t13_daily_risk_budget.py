@@ -110,6 +110,7 @@ def test_no_double_counting_floating_loss_in_daily_budget() -> None:
         max_total_open_risk_pct=5.0,  # $500 open-risk cap
         max_open_positions=5,
         max_per_currency=2,
+        commission_enabled=False,
     )
     account_state = {
         "balance": 10000.0,

@@ -243,7 +243,7 @@ def test_exact_loss_sizing_and_invalid_specs(monkeypatch: pytest.MonkeyPatch) ->
 
     fake_usd = FakeMT5ExactLoss(account_currency="USD", balance=10000.0, profit_fn=usd_profit)
     broker_usd = _make_broker(monkeypatch, fake_usd)
-    rm = RiskManager(risk_per_trade_pct=1.0, max_total_open_risk_pct=5.0)
+    rm = RiskManager(risk_per_trade_pct=1.0, max_total_open_risk_pct=5.0, commission_enabled=False)
     target_risk = 100.0  # 1% of 10,000
 
     # 1) Forex EURUSD LONG: entry=1.10010, sl=1.09777 -> diff=-0.00233 -> loss_per_lot=$233
@@ -442,7 +442,7 @@ def test_t12_fallback_and_paper_broker_compatibility(monkeypatch: pytest.MonkeyP
     # PaperBroker compatibility (no MT5)
     paper_db = TradeDatabase(db_path=":memory:", initial_balance=10000.0)
     paper = PaperBroker(db=paper_db)
-    rm = RiskManager(risk_per_trade_pct=1.0, max_total_open_risk_pct=5.0)
+    rm = RiskManager(risk_per_trade_pct=1.0, max_total_open_risk_pct=5.0, commission_enabled=False)
     paper_approval = rm.evaluate_trade_approval(
         ticker="EURUSD=X",
         entry_price=1.10000,

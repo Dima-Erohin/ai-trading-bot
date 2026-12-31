@@ -302,7 +302,7 @@ def make_broker(monkeypatch, tmp_path):
         monkeypatch.setattr(mt5_broker, "get_mt5_module", lambda **kwargs: fake_mt5)
         monkeypatch.setattr(mt5_broker.DataProvider, "detect_mt5_server_utc_offset_hours", lambda self, mt5: 0.0)
         db = TradeDatabase(db_path=str(tmp_path / "t04.db"), initial_balance=10000.0)
-        broker = MT5Broker(db=db, magic_number=20261209)
+        broker = MT5Broker(db=db, magic_number=20261209, commission_enabled=False)
         return broker, fake_mt5, db
 
     return _factory

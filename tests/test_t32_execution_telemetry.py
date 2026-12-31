@@ -131,7 +131,7 @@ def _make_broker(fake_mt5: _FakeMT5Execution, monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(mt5_broker_mod, "get_mt5_module", lambda **kwargs: fake_mt5)
     monkeypatch.setattr(MT5Broker, "connect", lambda self: {})
     db = TradeDatabase(db_path=":memory:", initial_balance=10000.0)
-    broker = MT5Broker(db=db, allow_live=False)
+    broker = MT5Broker(db=db, allow_live=False, commission_enabled=False)
     broker._connected = True
     broker._bound_account = (777001, "Demo-Server", fake_mt5.ACCOUNT_TRADE_MODE_DEMO)
     broker._symbol_map = {"EURUSD": "EURUSD"}

@@ -3,6 +3,7 @@ import math
 from typing import Any, Dict, List, Optional, Tuple
 
 import config
+from config import get_round_trip_commission_per_lot_usd
 from market_regime import KNOWN_INDICES, KNOWN_METALS, strip_broker_suffix
 
 try:
@@ -112,6 +113,7 @@ class RiskManager:
         max_consecutive_losses: Optional[int] = None,
         max_per_currency: Optional[int] = None,
         max_total_open_risk_pct: Optional[float] = None,
+        commission_enabled: bool = True,
     ):
         self.risk_per_trade_pct: float = float(
             getattr(config, "RISK_PER_TRADE_PCT", 1.0)
@@ -145,6 +147,7 @@ class RiskManager:
         )
         self.min_sl_pips: float = float(getattr(config, "MIN_SL_PIPS", 3.0))
         self.max_lot_risk_overshoot: float = float(getattr(config, "MAX_LOT_RISK_OVERSHOOT", 1.35))
+        self.commission_enabled: bool = bool(commission_enabled)
 
     @staticmethod
     def extract_currencies(ticker: str) -> Tuple[str, str]:
@@ -314,6 +317,10 @@ class RiskManager:
         calc_per_lot_fn = getattr(broker, "calc_exact_loss_per_lot", None) if broker is not None else None
         calc_exact_loss_fn = getattr(broker, "calc_exact_loss", None) if broker is not None else None
         strict_mt5_mode = bool(specs.get("require_exact_specs", False)) or callable(calc_per_lot_fn)
+        comm_per_lot = config.get_round_trip_commission_per_lot_usd(
+            ticker,
+            enabled=self.commission_enabled,
+        )
 
         # Ветка T12: точный денежный сайзинг через MT5 order_calc_profit / calc_exact_loss_per_lot
         if callable(calc_per_lot_fn) and direction is not None and _is_pos_finite(sl_price):
@@ -323,7 +330,8 @@ class RiskManager:
                     f"Не удалось достоверно рассчитать денежный риск для {ticker} через MT5 "
                     f"(order_calc_profit / серверные tick_value недоступны или невалидны)"
                 )
-            loss_per_lot_f = float(loss_per_lot)
+            price_loss_per_lot_f = float(loss_per_lot)
+            total_loss_per_lot_f = price_loss_per_lot_f + comm_per_lot
 
             def _verify_lot_loss(candidate_lot: float) -> float:
                 if callable(calc_exact_loss_fn):
@@ -338,16 +346,18 @@ class RiskManager:
                         raise ValueError(
                             f"Повторная проверка order_calc_profit для {ticker} ({candidate_lot} lot) вернула невалидное значение"
                         )
-                    return float(verified)
-                return candidate_lot * loss_per_lot_f
+                    price_loss = float(verified)
+                else:
+                    price_loss = candidate_lot * price_loss_per_lot_f
+                return price_loss + abs(candidate_lot) * comm_per_lot
 
-            raw_lots = risk_amount / loss_per_lot_f
-            if raw_lots < vol_min:
+            raw_lots = risk_amount / total_loss_per_lot_f
+            if raw_lots < vol_min - 1e-12:
                 actual_min_risk = _verify_lot_loss(vol_min)
                 if actual_min_risk > risk_amount + 1e-9:
                     raise ValueError(
                         f"Минимальный лот {vol_min} превышает целевой бюджет риска "
-                        f"({actual_min_risk:.2f} > {risk_amount:.2f})"
+                        f"({actual_min_risk:.2f} > {risk_amount:.2f}, comm_per_lot={comm_per_lot:.2f})"
                     )
                 lot_size = vol_min
                 effective_risk_amount = actual_min_risk
@@ -356,7 +366,7 @@ class RiskManager:
                 steps = math.floor(((clamped - vol_min) + 1e-12) / safe_step)
                 lot_size = round(max(vol_min, min(vol_min + max(0, steps) * safe_step, vol_max)), decimals)
                 effective_risk_amount = _verify_lot_loss(lot_size)
-                # Если повторная проверка order_calc_profit дала риск > бюджета — уменьшаем вниз по volume_step
+                # Если повторная проверка order_calc_profit + комиссия дала риск > бюджета — уменьшаем вниз по volume_step
                 while effective_risk_amount > risk_amount + 1e-9:
                     next_lot = round(lot_size - safe_step, decimals)
                     if next_lot < vol_min - 1e-12:
@@ -368,12 +378,14 @@ class RiskManager:
                     effective_risk_amount = _verify_lot_loss(lot_size)
 
             sl_dist_pips = abs(float(entry_price) - float(sl_price)) / self._get_pip_size(ticker)
-            pip_value_per_lot = (loss_per_lot_f / sl_dist_pips) if sl_dist_pips > 1e-12 else 0.0
+            pip_value_per_lot = (price_loss_per_lot_f / sl_dist_pips) if sl_dist_pips > 1e-12 else 0.0
             return {
                 "lot_size": lot_size,
                 "risk_amount": round(effective_risk_amount, 2),
                 "pip_value_per_lot": round(pip_value_per_lot, 4),
-                "loss_per_lot": round(loss_per_lot_f, 4),
+                "loss_per_lot": round(total_loss_per_lot_f, 4),
+                "commission_per_lot": round(comm_per_lot, 4),
+                "estimated_commission": round(lot_size * comm_per_lot, 2),
             }
 
         if strict_mt5_mode and not symbol_specs:
@@ -393,26 +405,39 @@ class RiskManager:
         if not _is_pos_finite(pip_value_per_lot):
             raise ValueError(f"Некорректная стоимость пипса для {ticker}: {pip_value_per_lot}")
 
-        raw_lots = risk_amount / (float(sl_pips) * pip_value_per_lot)
-        if raw_lots < vol_min:
-            actual_min_risk = vol_min * float(sl_pips) * pip_value_per_lot
-            limit = risk_amount + 1e-9 if strict_mt5_mode else risk_amount * self.max_lot_risk_overshoot
-            if actual_min_risk > limit:
+        price_loss_per_lot = float(sl_pips) * pip_value_per_lot
+        total_loss_per_lot = price_loss_per_lot + comm_per_lot
+        raw_lots = risk_amount / total_loss_per_lot
+        if raw_lots < vol_min - 1e-12:
+            actual_min_risk = vol_min * total_loss_per_lot
+            if actual_min_risk > risk_amount + 1e-9:
                 raise ValueError(
                     f"Минимальный лот {vol_min} превышает лимит риска "
-                    f"(${actual_min_risk:.2f} > ${limit:.2f})"
+                    f"(${actual_min_risk:.2f} > ${risk_amount:.2f}, comm_per_lot=${comm_per_lot:.2f})"
                 )
             lot_size = vol_min
             effective_risk_amount = actual_min_risk
         else:
             clamped = min(raw_lots, vol_max)
-            lot_size = max(vol_min, _floor_lot(clamped, safe_step))
-            effective_risk_amount = lot_size * float(sl_pips) * pip_value_per_lot
+            steps = math.floor(((clamped - vol_min) + 1e-12) / safe_step)
+            lot_size = round(max(vol_min, min(vol_min + max(0, steps) * safe_step, vol_max)), decimals)
+            effective_risk_amount = lot_size * total_loss_per_lot
+            while effective_risk_amount > risk_amount + 1e-9:
+                next_lot = round(lot_size - safe_step, decimals)
+                if next_lot < vol_min - 1e-12:
+                    raise ValueError(
+                        f"Расчётный риск (${effective_risk_amount:.2f}) превышает бюджет "
+                        f"(${risk_amount:.2f}) даже при минимальном лоте {vol_min}"
+                    )
+                lot_size = next_lot
+                effective_risk_amount = lot_size * total_loss_per_lot
 
         return {
             "lot_size": lot_size,
             "risk_amount": round(effective_risk_amount, 2),
             "pip_value_per_lot": round(pip_value_per_lot, 4),
+            "commission_per_lot": round(comm_per_lot, 4),
+            "estimated_commission": round(lot_size * comm_per_lot, 2),
         }
 
     def check_currency_correlation(

@@ -195,7 +195,9 @@ def _make_broker(monkeypatch: pytest.MonkeyPatch, fake_mt5: FakeMT5LiveRevalidat
     # отключаем drift-гейт локально (сам drift-гейт покрыт отдельными тестами в test_broker_feed_grouping.py).
     monkeypatch.setattr(mt5_broker.config, "MAX_ENTRY_DRIFT_SL_RATIO", 0.0)
     db = TradeDatabase(db_path=":memory:", initial_balance=10000.0)
-    return mt5_broker.MT5Broker(db=db, allow_live=False, dual_demo=False, max_order_retries=3)
+    return mt5_broker.MT5Broker(
+        db=db, allow_live=False, dual_demo=False, max_order_retries=3, commission_enabled=False
+    )
 
 
 def test_price_refresh_revalidates_risk_and_stops(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -487,7 +489,7 @@ def test_t11_trade_manager_records_actual_risk_and_lot(monkeypatch: pytest.Monke
         send_handler=retry_handler,
     )
     broker = _make_broker(monkeypatch, fake_tm)
-    rm = RiskManager(risk_per_trade_pct=1.0, max_total_open_risk_pct=5.0)
+    rm = RiskManager(risk_per_trade_pct=1.0, max_total_open_risk_pct=5.0, commission_enabled=False)
     tm = TradeManager(broker=broker, risk_manager=rm)
 
     events = tm.process_ai_signals(
